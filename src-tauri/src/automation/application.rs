@@ -431,8 +431,11 @@ pub(crate) async fn run_bot_node(
                     purpose: "handoff".to_string(),
                     subject,
                     body: prompt.to_string(),
-                    item_number: None,
-                    new_topic: request.new_topic,
+                    destination: if request.new_topic {
+                        crate::bots::routing::SendDestination::NewTopic
+                    } else {
+                        crate::bots::routing::SendDestination::Home
+                    },
                 },
             )
             .await?;
@@ -480,6 +483,12 @@ pub(crate) async fn run_agent_node(
         }
         let (bot_runtime, bot_provider, bot_model, bot_thinking) =
             crate::bots::resolve_effective_bot_runtime_and_model(app, &bot);
+        let activity_id = if bot_runtime.is_external() {
+            workspace::external_conversation_id(&request.automation_id, &request.node_id)
+        } else {
+            workspace::bot_conversation_id(&request.automation_id, &bot.id)
+        };
+        let _bot_activity = bots.begin_activity(&bot.id, &activity_id)?;
         let bot_home = bots.store.bot_home_dir(&bot);
         if bot_runtime.is_external() {
             return run_external_agent_node(

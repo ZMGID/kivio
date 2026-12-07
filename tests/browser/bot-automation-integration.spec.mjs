@@ -27,8 +27,8 @@ test.beforeEach(async ({ page }) => {
     const outgoing = { messageId: 'msg_dm_question', threadId: 'msg_dm_question', senderBotId: botId, recipientBotId: peerId }
     const incoming = { messageId: 'msg_dm_answer', threadId: outgoing.threadId, senderBotId: peerId, recipientBotId: botId }
     const emails = [
-      { ...outgoing, sequence: 1, subject: '确认注册邮件', body: '今天的注册邮件到了吗？', createdAt: 1700000200, deliveryState: 'delivered', hasReply: true },
-      { ...incoming, sequence: 2, replyTo: outgoing.messageId, subject: '确认注册邮件', body: '工作邮箱十点收到确认信。', createdAt: 1700000201, deliveryState: 'delivered' },
+      { ...outgoing, sequence: 1, targetConversationId: 'peer_inbox', subject: '确认注册邮件', body: '今天的注册邮件到了吗？', createdAt: 1700000200, deliveryState: 'delivered', hasReply: true },
+      { ...incoming, sequence: 2, targetConversationId: homeConvId, replyTo: outgoing.messageId, subject: '确认注册邮件', body: '工作邮箱十点收到确认信。', createdAt: 1700000201, deliveryState: 'delivered' },
       { ...outgoing, messageId: 'msg_dm_weekly', threadId: 'msg_dm_weekly', sequence: 3, subject: '核对周报', body: '周报草稿也需要确认。', createdAt: 1700000202, deliveryState: 'failed' },
       { ...outgoing, messageId: 'msg_dm_archived', threadId: 'msg_dm_archived', sequence: 4, subject: '已归档的话题', body: '请更新这件事的接收话题。', createdAt: 1700000203, deliveryState: 'needs_topic', targetConversationId: 'archived_target', bindingVersion: 1 },
     ]
@@ -79,6 +79,13 @@ test.beforeEach(async ({ page }) => {
     const conversations = new Map([
       [homeConv.id, homeConv],
       [topicConv.id, topicConv],
+      ['peer_inbox', {
+        ...topicConv, id: 'peer_inbox', bot_id: peerId, title: '接收新话题',
+        messages: [{
+          id: outgoing.messageId, role: 'user', content: '今天的注册邮件到了吗？',
+          botDirectMessage: outgoing, timestamp: 1700000200,
+        }, { id: 'peer_handled', role: 'assistant', content: '已在接收话题核对注册邮件。', timestamp: 1700000201 }],
+      }],
     ])
 
     const botRecord = {
@@ -214,13 +221,13 @@ test.beforeEach(async ({ page }) => {
             },
           },
           {
-            id: 'tc_legacy_design',
+            id: 'tc_dm_design',
             name: 'bot_send',
             source: 'native',
             status: 'completed',
             arguments: JSON.stringify({ action: 'send', purpose: 'question', to: '@visual-designer', subject: '海报尺寸' }),
             structured_content: {
-              status: 'queued',
+              botDirectMessage: { messageId: 'msg_dm_design', threadId: 'msg_dm_design', senderBotId: botId, recipientBotId: 'bot_design_4' },
               toBotName: '视觉设计师',
               purpose: 'question',
               targetConversationId: 'conv_bot_home_4',
@@ -242,7 +249,7 @@ test.beforeEach(async ({ page }) => {
           { id: 'seg_q2', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: 'tc_query_bot_list' },
           { id: 'seg_t1', kind: 'text', phase: 'plain', order: 2, text: '好，你去睡。这几天我自己推进，有实质性进展再短报你。' },
           { id: 'seg_dm_w', kind: 'tool', phase: 'tool_loop', order: 3, tool_call_id: 'tc_dm_writer' },
-          { id: 'seg_dm_d', kind: 'tool', phase: 'tool_loop', order: 4, tool_call_id: 'tc_legacy_design' },
+          { id: 'seg_dm_d', kind: 'tool', phase: 'tool_loop', order: 4, tool_call_id: 'tc_dm_design' },
           { id: 'seg_sc_c', kind: 'tool', phase: 'tool_loop', order: 5, tool_call_id: 'tc_sched_create' },
         ],
       },
@@ -691,6 +698,11 @@ test.beforeEach(async ({ page }) => {
                 structuredClone(bot4Record),
               ],
             }
+          case 'bot_dm_receiving_topics':
+            return args.botId === peerId ? [
+              { id: 'peer_home', title: '执行跟进专员', isHome: true },
+              { id: 'peer_inbox', title: '接收新话题', isHome: false },
+            ] : []
           case 'bot_dm_contacts':
             return [{ botId: peerId, name: '执行跟进专员' }]
           case 'bot_dm_rebind': {
@@ -720,8 +732,16 @@ test.beforeEach(async ({ page }) => {
             return structuredClone(botItems)
           case 'bots_get_item_detail':
             return { item: structuredClone(botItems[0]), events: [] }
-          case 'bots_mark_items_seen':
+          case 'bots_mark_items_seen': {
+            window.__markedItemsSeen = (window.__markedItemsSeen || []).concat([args])
+            for (const rec of [botRecord, bot2Record, bot3Record, bot4Record]) {
+              if (rec.id === args.botId) {
+                rec.unseenItemActivity = false
+                if (args.seenEventId) rec.itemsSeenEventId = args.seenEventId
+              }
+            }
             return { success: true }
+          }
 
           // ===== Automation IPC =====
           case 'automation_list':
@@ -838,6 +858,11 @@ test('Bot chat receipts open the exact original message and preserve the main ch
   await page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first().click()
   await expect(editor).toHaveText('请顺便查一下明天的安排')
   await expect(privateChat).toHaveCount(0)
+
+  await page.getByRole('button', { name: /已发消息给.*执行跟进专员/ }).click()
+  await privateChat.getByRole('button', { name: '打开接收话题' }).click()
+  await expect(privateChat).toHaveCount(0)
+  await expect(page.getByText('已在接收话题核对注册邮件。')).toBeVisible()
 })
 
 test('Bots sharing the same mascot get distinct, consistent avatars in private chat', async ({ page }, testInfo) => {
@@ -1045,7 +1070,7 @@ test('Centered timeline notices verify exact column centering, Bot avatar identi
   await page.locator('.chat-dock-shell').getByRole('button', { name: /关闭|收起/ }).first().click().catch(() => {})
 
   const dmWriterBtn = page.getByRole('button', { name: '已发消息给 X AI 笔杆' })
-  const legacyDesignBtn = page.getByRole('button', { name: '已发消息给 视觉设计师' })
+  const designBtn = page.getByRole('button', { name: '已发消息给 视觉设计师' })
   const incomingOpsBtn = page.getByRole('button', { name: '消息来自 执行跟进专员' })
   const createdSchedBtn = page.getByRole('button', { name: '已创建定时任务 Kivio 2000星推广跟进' })
   const pausedSchedBtn = page.getByRole('button', { name: '已暂停定时任务 Kivio 2000星推广跟进' })
@@ -1055,7 +1080,7 @@ test('Centered timeline notices verify exact column centering, Bot avatar identi
   const failedSchedBtn = page.getByRole('button', { name: '创建定时任务失败 越权测试任务' })
 
   await expect(dmWriterBtn).toBeVisible()
-  await expect(legacyDesignBtn).toBeVisible()
+  await expect(designBtn).toBeVisible()
   await expect(incomingOpsBtn).toBeVisible()
   await expect(createdSchedBtn).toBeVisible()
   await expect(pausedSchedBtn).toBeVisible()
@@ -1097,7 +1122,7 @@ test('Centered timeline notices verify exact column centering, Bot avatar identi
     const incomingEmoji = document.querySelector('[data-timeline-notice="bot-incoming"] .kv-bot-avatar-tile')?.textContent?.trim()
 
     // Avatar 3: custom uploaded image Bot (视觉设计师 -> <img>)
-    const designImg = document.querySelector('[data-timeline-notice="bot-send"] .kv-bot-avatar-tile img')
+    const designImg = document.querySelector('[data-timeline-notice="bot-outgoing"] .kv-bot-avatar-tile img')
     const designImgRect = designImg ? designImg.getBoundingClientRect() : null
 
     // Chronological vertical order check
@@ -1190,4 +1215,155 @@ test('Centered timeline notices verify exact column centering, Bot avatar identi
   // Clicking a confirmed schedule notice navigates to its detail page (#chat/schedules/sched_topic_weekly)
   await createdSchedBtn.click()
   await expect(page).toHaveURL(/#chat\/schedules\/sched_topic_weekly$/)
+})
+
+test('Sidebar Bots trailing status slots share one vertical center axis and clear unread blue dot on click', async ({ page }, testInfo) => {
+  await page.addInitScript(() => {
+    window.__extraConvs = [
+      { id: 'conv_sched_home', title: '模型库巡检', preview: '', created_at: 1700000100, updated_at: 1700000200, revision: 1, bot_id: 'bot_sched', messages: [] },
+      { id: 'conv_work_home', title: '日常全能助理', preview: '', created_at: 1700000100, updated_at: 1700000200, revision: 1, bot_id: 'bot_work', messages: [] },
+      { id: 'conv_xiaod_home', title: '小D', preview: '已完成日报汇总', created_at: 1700000100, updated_at: 1700000200, revision: 1, bot_id: 'bot_xiaod', messages: [{ id: 'xd_1', role: 'assistant', content: '你好枳萌，已完成日报汇总。', timestamp: 1700000200 }] },
+    ]
+    const origInvoke = window.__TAURI_INTERNALS__.invoke
+    window.__TAURI_INTERNALS__.invoke = async function (command, args = {}) {
+      if (command === 'chat_get_conversation_window' || command === 'chat_get_conversation') {
+        const hit = window.__extraConvs.find((c) => c.id === (args.id || args.conversationId))
+        if (hit) {
+          return {
+            success: true,
+            conversation: hit,
+            history_start: 0,
+            history_source: 'memory',
+            history_total: hit.messages.length,
+            history_turn_count: 1,
+            history_directory: { turns: [], totalTurns: 1 },
+            read_ms: 0.1,
+            prepare_ms: 0.1,
+          }
+        }
+      }
+      if (command === 'scheduled_tasks_snapshot') {
+        const res = await origInvoke.call(this, command, args)
+        res.tasks.push({
+          id: 'sched_inspector_daily',
+          conversationId: 'conv_sched_home',
+          name: '每日模型库巡检',
+          prompt: '巡检模型库',
+          schedule: { kind: 'daily', hour: 9, minute: 0 },
+          enabled: true,
+          status: 'active',
+          nextRunAt: 1800000000,
+          lastRunAt: null,
+          lastRunStatus: null,
+          lastError: null,
+          runCount: 0,
+          source: 'user',
+          createdAt: 1700000100,
+          updatedAt: 1700000100,
+        })
+        return res
+      }
+      return origInvoke.call(this, command, args)
+    }
+  })
+
+  await page.goto('/scripts/fixtures/chat-bots.html#chat')
+  const botsSection = page.getByRole('region', { name: 'Bots' })
+  await expect(botsSection).toBeVisible()
+
+  await page.evaluate(() => {
+    const base = {
+      runtime: { followDefault: true, agentRuntime: { kind: 'builtin' } },
+      inheritGlobalL1: true,
+      paused: false,
+      firstRun: false,
+      templateId: null,
+      tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
+      itemsStaleDays: 5,
+      itemsSeenEventId: 0,
+      connector: null,
+      createdAt: 1700000100,
+      updatedAt: 1700000200,
+      homePath: '/tmp/bots',
+      soulSummary: '数字员工',
+      soulSignature: 's1',
+      memorySignature: 'm1',
+      itemsLastEventId: 0,
+      needsYouCount: 0,
+      workingCount: 0,
+      waitingCount: 0,
+      unseenItemActivity: false,
+    }
+    window.__emitTauriEvent('bots-changed', {
+      bots: [
+        { ...base, id: 'bot_sched', slug: 'inspector', name: '模型库巡检', avatar: { kind: 'mascot', id: 'sunbird' }, color: '#e07b18', homeConversationId: 'conv_sched_home', sortOrder: 0 },
+        { ...base, id: 'bot_work', slug: 'daily', name: '日常全能助理', avatar: { kind: 'mascot', id: 'seahorse' }, color: '#1d6bf0', homeConversationId: 'conv_work_home', workingCount: 3, sortOrder: 1 },
+        { ...base, id: 'bot_xiaod', slug: 'xiaod', name: '小D', avatar: { kind: 'mascot', id: 'otter' }, color: '#1d8f65', homeConversationId: 'conv_xiaod_home', itemsLastEventId: 8, unseenItemActivity: true, sortOrder: 2 },
+      ],
+    })
+  })
+
+  await expect(botsSection.getByLabel('有新进展或回复')).toBeVisible()
+
+  const alignment = await botsSection.evaluate((section) => {
+    const centerX = (el) => {
+      const r = el.getBoundingClientRect()
+      return r.left + r.width / 2
+    }
+    const plusBtn = section.querySelector('button[aria-label="新建 Bot"]')
+    const metas = [...section.querySelectorAll('.kv-bot-row-meta')]
+    const clockSvg = metas[0]?.querySelector('svg')
+    const countPill = metas[1]?.querySelector('.kv-bot-count-pill')
+    const unreadDot = metas[2]?.querySelector('[aria-label="有新进展或回复"]')
+    return {
+      plusX: centerX(plusBtn),
+      clockX: centerX(clockSvg),
+      pillX: centerX(countPill),
+      dotX: centerX(unreadDot),
+    }
+  })
+
+  expect(Math.abs(alignment.clockX - alignment.plusX)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(alignment.pillX - alignment.plusX)).toBeLessThanOrEqual(0.5)
+  expect(Math.abs(alignment.dotX - alignment.plusX)).toBeLessThanOrEqual(0.5)
+
+  const screenshotPath = testInfo.outputPath('sidebar-bots-aligned.png')
+  await botsSection.screenshot({ path: screenshotPath })
+
+  // Clicking `小D` opens its Home Chat, calls `bots_mark_items_seen`, and keeps the blue dot gone after switching away!
+  await botsSection.getByRole('button', { name: '小D' }).click()
+  await expect(botsSection.getByLabel('有新进展或回复')).toHaveCount(0)
+
+  await botsSection.getByRole('button', { name: '日常全能助理' }).click()
+  await expect(botsSection.getByLabel('有新进展或回复')).toHaveCount(0)
+
+  const marked = await page.evaluate(() => window.__markedItemsSeen || [])
+  expect(marked).toContainEqual({ botId: 'bot_xiaod', seenEventId: 8 })
+
+  // Verify all Bot rows keep a uniform 32px height across normal and double-click rename states (0px jump)
+  const beforeRename = await botsSection.evaluate((section) => {
+    const rows = [...section.querySelectorAll('.kv-bot-sidebar-row')]
+    const xiaodRow = rows[2]
+    const avatar = xiaodRow.querySelector('svg')
+    return {
+      heights: rows.map((r) => r.getBoundingClientRect().height),
+      avatarTop: avatar.getBoundingClientRect().top,
+    }
+  })
+  expect(beforeRename.heights).toEqual([32, 32, 32])
+
+  await botsSection.getByRole('button', { name: '小D' }).dblclick()
+  await expect(botsSection.locator('input[type="text"]')).toBeVisible()
+
+  const duringRename = await botsSection.evaluate((section) => {
+    const rows = [...section.querySelectorAll('.kv-bot-sidebar-row')]
+    const xiaodRow = rows[2]
+    const avatar = xiaodRow.querySelector('svg')
+    return {
+      heights: rows.map((r) => r.getBoundingClientRect().height),
+      avatarTop: avatar.getBoundingClientRect().top,
+    }
+  })
+  expect(duringRename.heights).toEqual([32, 32, 32])
+  expect(Math.abs(duringRename.avatarTop - beforeRename.avatarTop)).toBeLessThanOrEqual(0.5)
 })

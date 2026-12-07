@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { api } from '../../api/tauri'
+import { confirmDialog } from '../../components/dialogQueue'
 import type { BotRuntimeSelection, BotsSnapshot, BotSummary } from '../../api/botContracts'
 import { isTauriRuntime } from '../utils'
 
@@ -166,6 +167,30 @@ export function setBotsSnapshotLocal(next: BotsSnapshot) {
   emit()
 }
 
+export function markBotActivitySeen(botId: string, seenEventId?: number) {
+  const target = currentSnapshot.bots.find((b) => b.id === botId)
+  if (target) {
+    const nextSeen = Math.max(
+      target.itemsSeenEventId || 0,
+      seenEventId ?? target.itemsLastEventId ?? 0,
+    )
+    if (target.unseenItemActivity || nextSeen > (target.itemsSeenEventId || 0)) {
+      setBotsSnapshotLocal({
+        bots: currentSnapshot.bots.map((b) =>
+          b.id === botId
+            ? { ...b, unseenItemActivity: false, itemsSeenEventId: nextSeen }
+            : b,
+        ),
+      })
+    }
+  }
+  if (!isTauriRuntime() || typeof api.botsMarkItemsSeen !== 'function') return
+  const explicitSeen = seenEventId && seenEventId > 0 ? seenEventId : undefined
+  void Promise.resolve(api.botsMarkItemsSeen(botId, explicitSeen)).catch(() => {
+    void refreshBotsSnapshot()
+  })
+}
+
 export async function refreshBotsSnapshot(): Promise<BotsSnapshot> {
   if (!isTauriRuntime() || typeof api.botsGetSnapshot !== 'function') {
     return currentSnapshot
@@ -257,6 +282,18 @@ export function getBotsSnapshotSync(): BotsSnapshot {
 
 export function useBotsSnapshot(): BotsSnapshot {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+export async function confirmAndDeleteBot(bot: BotSummary, zh: boolean): Promise<boolean> {
+  const confirmed = await confirmDialog({
+    message: zh
+      ? `永久删除数字员工「${bot.name}」？家目录及其文件、事项和双方私聊窗口中的记录将永久删除。它的工作对话将归档，已写入工作对话的消息会随聊天保留。`
+      : `Permanently delete "${bot.name}"? Its home folder and files, items, and history in both private chat views will be permanently deleted. Its work conversations will be archived. Messages already saved in work conversations will remain there.`,
+    confirmLabel: zh ? '永久删除' : 'Delete permanently',
+    danger: true,
+  })
+  if (confirmed) await api.botsDelete(bot.id)
+  return confirmed
 }
 
 export function findBotById(bots: readonly BotSummary[], botId: string | null | undefined): BotSummary | undefined {

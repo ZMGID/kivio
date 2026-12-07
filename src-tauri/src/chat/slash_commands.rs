@@ -2,11 +2,40 @@
 use super::types::AgentRuntimeKind;
 use std::ops::Range;
 
+fn cjk_script(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3400}'..='\u{9fff}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{ac00}'..='\u{d7af}'
+    )
+}
+
 fn boundary(c: char) -> bool {
     c.is_whitespace()
-        || matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
-            | '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}'
-            | '，' | '。' | '！' | '？' | '；' | '：' | '（' | '）' | '【' | '】')
+        || cjk_script(c)
+        || matches!(
+            c,
+            '，' | '。' | '！' | '？' | '；' | '：' | '（' | '）' | '【' | '】'
+        )
+}
+
+fn peer_envelope_closing_tag(rest: &str) -> Option<&'static str> {
+    for (open, close) in [
+        ("<peer_bot_message", "</peer_bot_message>"),
+        ("<peer_bot_reply", "</peer_bot_reply>"),
+    ] {
+        if rest.starts_with(open)
+            && rest[open.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '>')
+        {
+            return Some(close);
+        }
+    }
+    None
 }
 
 pub(crate) fn command_ranges(content: &str) -> Vec<Range<usize>> {
@@ -15,6 +44,15 @@ pub(crate) fn command_ranges(content: &str) -> Vec<Range<usize>> {
     let mut fence = 0;
     let mut i = 0;
     while i < bytes.len() {
+        if fence == 0 {
+            if let Some(close) = peer_envelope_closing_tag(&content[i..]) {
+                match content[i..].find(close) {
+                    Some(offset) => i += offset + close.len(),
+                    None => break,
+                }
+                continue;
+            }
+        }
         if bytes[i] == b'`' {
             let start = i;
             while i < bytes.len() && bytes[i] == b'`' {
@@ -48,12 +86,18 @@ pub(crate) fn command_ranges(content: &str) -> Vec<Range<usize>> {
         {
             continue;
         }
-        if content[..start]
+        // Prose pairs such as `线程/Agent` or `接口/API` glue CJK to a capitalized Latin term.
+        if previous.is_some_and(cjk_script) && bytes[start + 1].is_ascii_uppercase() {
+            continue;
+        }
+        let line_prefix = content[..start]
             .rsplit('\n')
             .next()
             .unwrap_or_default()
-            .trim_start()
-            .starts_with('>')
+            .trim_start();
+        if line_prefix.starts_with('>')
+            || line_prefix.starts_with("[工作会话协同请求 · ")
+            || line_prefix.starts_with("[工作会话咨询回执 · ")
         {
             continue;
         }
@@ -108,6 +152,9 @@ mod tests {
             "`/review`",
             "```\n/review\n```",
             "> /review",
+            "是线程/Agent 运行层与接口/API",
+            "[工作会话协同请求 · 来自对话「联调」(conv: `c1`) · 类型：handoff · 主题：排查 /tmp 路径]\n说明\n\n<peer_bot_message from=\"联调\">\n请核对线程/Agent 运行层与 /review 输出\n</peer_bot_message>",
+            "[工作会话咨询回执 · 来自「小D」(id: `b1`) · 类型：completed]\n说明\n\n<peer_bot_reply from=\"小D\">\n已输出到 /Desktop 目录并完成输入/output 对比\n</peer_bot_reply>",
         ] {
             assert!(command_ranges(text).is_empty(), "{text}");
         }

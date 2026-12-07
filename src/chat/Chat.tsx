@@ -436,8 +436,14 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   const [popoutOwner] = useState(createChatPopoutOwnershipOwner)
   const popoutConversationIds = useSyncExternalStore(popoutOwner.subscribe, popoutOwner.membership)
   const conversationOccupied = Boolean(currentConversation?.id && popoutConversationIds.has(currentConversation.id))
-  const { marks: conversationRunMarks, recordOutcome: recordRunOutcome, clearMark: clearRunMark } =
-    useConversationRunMarks(chatView === 'conversation' && !conversationOccupied ? currentConversation?.id : undefined)
+  const {
+    marks: conversationRunMarks,
+    recordOutcome: recordRunOutcome,
+    clearMark: clearRunMark,
+    markConversationRead,
+  } = useConversationRunMarks(
+    chatView === 'conversation' && !conversationOccupied ? currentConversation?.id : undefined,
+  )
   const [popoutNotice, setPopoutNotice] = useState<string | null>(null)
   useEffect(() => { setExclusiveConversationIds(popoutConversationIds) }, [popoutConversationIds])
   const [sidebarProfileRefreshKey, setSidebarProfileRefreshKey] = useState(0)
@@ -730,7 +736,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   const readingAnchor = useCallback((id: string) =>
     readingWindowAnchor(id, previewOwner.summary(id)?.messageId), [previewOwner])
   const readDisplayWindow = useCallback((id: string) =>
-    chatApi.getConversationWindow(id, readingAnchor(id)), [readingAnchor])
+    chatApi.getConversationWindow(id, readingAnchor(id), { markViewed: true }), [readingAnchor])
 
   const rememberDisplayedConversation = useCallback(() => {
     const leaving = currentConversationRef.current
@@ -1017,7 +1023,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     listPopouts: popoutOwner.list,
     readConversation: readDisplayWindow,
     readConversationWindow: async (conversationId, preview, anchorMessageId) => {
-      if (anchorMessageId) return chatApi.getConversationWindow(conversationId, anchorMessageId)
+      if (anchorMessageId) return chatApi.getConversationWindow(conversationId, anchorMessageId, { markViewed: true })
       const lease = captureConversationNavigation()
       const cached = await warmConversationCache.get(conversationId, chatApi.syncConversation, preview)
       if (!isCurrentConversationNavigation(lease)) throw new Error('Conversation selection changed')
@@ -1100,7 +1106,10 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         applyConversation(conversation, replacingRetained)
         if (renderRequestId > 0) setConversationRenderRequestId(renderRequestId)
         restoreStreamingPreview(conversation.id)
-        if (selection) setMessageFocus(focusMessageId ? { messageId: focusMessageId, reasoning: focusReasoning } : null)
+        if (selection) {
+          markConversationRead(conversation.id)
+          setMessageFocus(focusMessageId ? { messageId: focusMessageId, reasoning: focusReasoning } : null)
+        }
         else setStreamCoarse({ cancelling: false })
       })
     },
@@ -1122,7 +1131,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     },
   }), [
     applyConversation, clearDisplayedConversation, clearRunMark,
-    dropConversationLocally, executionOwner, occupyConversationInMain, popoutOwner,
+    dropConversationLocally, executionOwner, markConversationRead, occupyConversationInMain, popoutOwner,
     previewOwner, readDisplayWindow, rememberDisplayedConversation, refreshSidebar, resetComposerDraftContext, resetContext, restoreStreamingPreview,
     setStreamErrorForConversation, warmConversationCache,
   ])
@@ -1453,7 +1462,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       && resumingIdRef.current !== conversationId
       && !popoutOwner.owns(conversationId)
     ) {
-      void reloadConversation(conversationId)
+      void reloadConversation(conversationId, { force: true })
     }
   }, [reloadConversation])
 
@@ -1468,7 +1477,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       && resumingIdRef.current !== conversationId
       && !popoutOwner.owns(conversationId)
     ) {
-      void reloadConversation(conversationId)
+      void reloadConversation(conversationId, { force: true })
     }
   }, [popoutOwner, refreshSidebar, reloadConversation])
 
@@ -1496,7 +1505,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           && payload.conversationId === currentConversationIdRef.current
           && resumingIdRef.current !== payload.conversationId
         ) {
-          void reloadConversation(payload.conversationId)
+          void reloadConversation(payload.conversationId, { force: true })
         }
       }
       if (terminal || result.kind === 'started') syncGeneratingConversationIds()
@@ -2520,16 +2529,21 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         setSelectedSet(scope.set)
       }
       if (popoutOwner.owns(id)) {
+        markConversationRead(id)
         void chatApi.focusConversationPopout(id)
         occupyConversationInMain(id, conversation ?? currentConversationRef.current)
         return
       }
+      if (conversation?.triage?.unread) {
+        warmConversationCache.forget(id)
+      }
+      markConversationRead(id)
       void handleSelectConversation(id, {
         focusMessageId: focusMessageId || undefined,
         focusReasoning,
       })
     }, { restoreCurrentRoute: false })
-  }, [handleSelectConversation, occupyConversationInMain, popoutOwner, runAfterLeavingEditors])
+  }, [handleSelectConversation, markConversationRead, occupyConversationInMain, popoutOwner, runAfterLeavingEditors, warmConversationCache])
 
   const handleTimelineOpenConversation = useCallback((id: string, focusMessageId?: string) => {
     if (!focusMessageId) {
@@ -3054,7 +3068,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     <ChatDockTabContext.Provider value={dock.showTab}>
     <VoiceCallContext.Provider value={voiceCall}>
     <BotDirectHistoryProvider botId={chatView === 'conversation' ? activeBotId : null} conversationId={currentConversation?.id ?? null}
-      onOpen={dockOpen ? dock.close : undefined}>
+      onOpen={dockOpen ? dock.close : undefined} onOpenTopic={handleTimelineOpenConversation}>
       <div
         className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}
       >

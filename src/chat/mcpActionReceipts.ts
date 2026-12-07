@@ -14,6 +14,10 @@ export const BotDirectReceiptOwners = createContext<ReadonlyMap<string, { messag
 
 export const BotDirectReplyTargets = createContext<ReadonlyMap<string, { peerBotId?: string; peerName?: string }>>(new Map())
 
+export const BotWorkRequestTargets = createContext<
+  ReadonlyMap<string, { sourceConversationId?: string; senderName: string; subject?: string }>
+>(new Map())
+
 type ConversationReceiptRow = {
   index: number
   title: string
@@ -52,15 +56,25 @@ export type ScheduleReceiptData = {
 export type BotCallReceiptData = {
   resource: 'bot-call'
   phase: 'running' | 'failed'
-  action: 'send' | 'reply'
+  action: 'send' | 'reply' | 'create'
   peerRef?: string
   peerName?: string
   replyTo?: string
+  requestId?: string
   subject?: string
   embeddedAvatar?: BotAvatar
   embeddedColor?: string
   error?: string
   silent?: boolean
+}
+
+export type BotWorkReplyReceiptData = {
+  resource: 'bot-work-reply'
+  requestId: string
+  messageId?: string
+  replyKind?: 'completed' | 'needs_input' | 'failed'
+  targetConversationId?: string
+  targetConversationTitle?: string
 }
 
 export type McpActionReceiptData =
@@ -81,13 +95,14 @@ export type McpActionReceiptData =
       toBotId?: string
       toBotName: string
       purpose: 'handoff' | 'question' | 'status'
-      delivery?: 'queued' | 'deduplicated' | 'recorded_quietly'
+      delivery?: 'queued' | 'deduplicated' | 'recorded_quietly' | 'created' | 'created_and_dispatched'
       requestId?: string
       subject?: string
       targetConversationId?: string
       embeddedAvatar?: BotAvatar
       embeddedColor?: string
     }
+  | BotWorkReplyReceiptData
   | BotCallReceiptData
 
 function nonempty(value: unknown): string | undefined {
@@ -153,6 +168,47 @@ function extractToolErrorText(tool: ToolCallRecord, result?: Record<string, unkn
 function isSilentBotReplyArgs(args: Record<string, unknown>): boolean {
   const kind = nonempty(args.kind) ?? nonempty(args.reply_kind)
   return kind === 'progress' || kind === 'acknowledged' || kind === 'accepted'
+}
+
+function botSendRetryKey(call: NonNullable<ReturnType<typeof kivioMcpInvocation>>): string | null {
+  if (call.name !== 'bot_send') return null
+  const action = nonempty(call.args.action)
+  if (action !== 'send' && action !== 'reply' && action !== 'create') return null
+  const opKey = nonempty(call.args.operation_key)
+  if (opKey) return `op:${opKey}`
+  const target = action === 'send'
+    ? nonempty(call.args.to)?.replace(/^@+/, '').toLowerCase()
+    : action === 'create'
+      ? nonempty(call.args.name)?.toLowerCase()
+      : (nonempty(call.args.reply_to) ?? nonempty(call.args.request_id))
+  return target ? `${action}:${target}` : null
+}
+
+/**
+ * Returns failed `bot_send` calls that were retried and succeeded later in the same turn,
+ * so their transient failure stays inside the Work disclosure instead of remaining a top-level error notice.
+ */
+export function supersededBotCallErrors(tools: readonly ToolCallRecord[]): Set<ToolCallRecord> {
+  const succeededKeys = new Set<string>()
+  const superseded = new Set<ToolCallRecord>()
+  for (let i = tools.length - 1; i >= 0; i -= 1) {
+    const tool = tools[i]
+    const call = kivioMcpInvocation(tool)
+    const key = call ? botSendRetryKey(call) : null
+    if (!key) continue
+    const receipt = mcpActionReceipt(tool)
+    if (receipt?.resource === 'bot-call' && receipt.phase === 'failed') {
+      if (succeededKeys.has(key)) superseded.add(tool)
+    } else if (
+      receipt?.resource === 'bot-send'
+      || receipt?.resource === 'bot-direct-message'
+      || receipt?.resource === 'bot-work-reply'
+      || (call?.args.action === 'reply' && normalizeToolCallStatus(tool.status) === 'completed' && !kivioMcpResultFailed(tool))
+    ) {
+      succeededKeys.add(key)
+    }
+  }
+  return superseded
 }
 
 export function directMessageReceipt(tool: ToolCallRecord, call?: ReturnType<typeof kivioMcpInvocation>) {
@@ -485,23 +541,32 @@ export function mcpActionReceipt(tool: ToolCallRecord): McpActionReceiptData | n
 
   if (call?.name === 'bot_send') {
     const botAction = nonempty(call.args.action)
-    if (!botAction || botAction === 'list' || botAction === 'items') return null
-    if (botAction !== 'send' && botAction !== 'reply') return null
+    if (!botAction || botAction === 'list' || botAction === 'templates' || botAction === 'items' || botAction === 'chats') return null
+    if (botAction !== 'send' && botAction !== 'reply' && botAction !== 'create') return null
 
     const status = normalizeToolCallStatus(tool.status)
     const silent = isSilentBotReplyArgs(call.args)
     const structured = record(tool.structured_content ?? tool.structuredContent)
     const result = kivioMcpResult(tool) ?? structured
-    const { embeddedAvatar, embeddedColor } = extractEmbeddedBotVisual([result, structured, call.args], false)
-    const replyTo = nonempty(call.args.reply_to) ?? nonempty(call.args.request_id)
+    const createdBotObj = record(result.bot)
+    const deliveryObj = record(result.delivery)
+    const { embeddedAvatar, embeddedColor } = extractEmbeddedBotVisual(
+      [createdBotObj, result, structured, call.args],
+      false,
+    )
+    const replyTo = nonempty(call.args.reply_to)
+    const workRequestId = nonempty(call.args.request_id) ?? nonempty(result.requestId)
+    const createName = nonempty(createdBotObj.name) ?? nonempty(call.args.name)
 
     if (status === 'running' || status === 'pending') {
       return {
         resource: 'bot-call',
         phase: 'running',
         action: botAction,
-        peerRef: nonempty(call.args.to),
-        replyTo,
+        peerRef: botAction === 'create' ? createName : nonempty(call.args.to),
+        ...(botAction === 'create' && createName ? { peerName: createName } : {}),
+        ...(replyTo ? { replyTo } : {}),
+        ...(workRequestId ? { requestId: workRequestId } : {}),
         subject: nonempty(call.args.subject),
         ...(embeddedAvatar ? { embeddedAvatar } : {}),
         ...(embeddedColor ? { embeddedColor } : {}),
@@ -514,9 +579,12 @@ export function mcpActionReceipt(tool: ToolCallRecord): McpActionReceiptData | n
         resource: 'bot-call',
         phase: 'failed',
         action: botAction,
-        peerRef: nonempty(result.toBotId) ?? nonempty(call.args.to),
-        peerName: nonempty(result.toBotName),
-        replyTo,
+        peerRef: botAction === 'create'
+          ? (nonempty(createdBotObj.id) ?? createName)
+          : (nonempty(result.toBotId) ?? nonempty(call.args.to)),
+        peerName: botAction === 'create' ? createName : nonempty(result.toBotName),
+        ...(replyTo ? { replyTo } : {}),
+        ...(workRequestId ? { requestId: workRequestId } : {}),
         subject: nonempty(call.args.subject),
         ...(embeddedAvatar ? { embeddedAvatar } : {}),
         ...(embeddedColor ? { embeddedColor } : {}),
@@ -526,24 +594,57 @@ export function mcpActionReceipt(tool: ToolCallRecord): McpActionReceiptData | n
     }
 
     if (status !== 'completed') return null
-    if (botAction === 'reply') {
-      if (silent || result.status !== 'saved') return null
-      const peerName = nonempty(result.toBotName)
-      if (!peerName) return null
-      const toBotId = nonempty(result.toBotId)
-      const requestId = nonempty(result.messageId) ?? nonempty(result.requestId)
-      const targetConversationId = localConversationId(result.targetConversationId)
+    if (botAction === 'create') {
+      if (result.receiptKind !== 'bot_created' || !createName) return null
+      const toBotId = nonempty(createdBotObj.id)
+      const dispatched = result.status === 'created_and_dispatched'
+      const rawPurpose = nonempty(deliveryObj.purpose) ?? nonempty(call.args.purpose) ?? 'handoff'
+      const purpose: 'handoff' | 'question' | 'status' =
+        rawPurpose === 'question' || rawPurpose === 'status' ? rawPurpose : 'handoff'
+      const requestId = nonempty(deliveryObj.messageId) ?? nonempty(result.messageId)
+      const subject = nonempty(call.args.subject)
+      const targetConversationId =
+        localConversationId(deliveryObj.targetConversationId)
+        ?? localConversationId(deliveryObj.thread_id)
+        ?? localConversationId(createdBotObj.homeConversationId)
       return {
         resource: 'bot-send',
+        delivery: dispatched ? 'created_and_dispatched' : 'created',
         ...(requestId ? { requestId } : {}),
         ...(toBotId ? { toBotId } : {}),
-        toBotName: peerName,
-        purpose: 'question',
+        toBotName: createName,
+        purpose,
+        ...(subject ? { subject } : {}),
         ...(targetConversationId ? { targetConversationId } : {}),
         ...(embeddedAvatar ? { embeddedAvatar } : {}),
         ...(embeddedColor ? { embeddedColor } : {}),
       }
     }
+    if (botAction === 'reply') {
+      if (silent || result.replyKind === 'accepted' || result.replyKind === 'progress') return null
+      if (!workRequestId || (result.receiptKind !== 'work_reply' && result.status !== 'saved')) return null
+      const rawReplyKind = nonempty(result.replyKind) ?? nonempty(call.args.reply_kind)
+      const replyKind: BotWorkReplyReceiptData['replyKind'] =
+        rawReplyKind === 'completed' || rawReplyKind === 'needs_input' || rawReplyKind === 'failed'
+          ? rawReplyKind
+          : undefined
+      const messageId = nonempty(result.messageId)
+      const targetConversationId = localConversationId(result.targetConversationId)
+      const targetConversationTitle = nonempty(result.targetConversationTitle)
+      return {
+        resource: 'bot-work-reply',
+        requestId: workRequestId,
+        ...(messageId ? { messageId } : {}),
+        ...(replyKind ? { replyKind } : {}),
+        ...(targetConversationId ? { targetConversationId } : {}),
+        ...(targetConversationTitle ? { targetConversationTitle } : {}),
+      }
+    }
+    if (botAction !== 'send') return null
+    const legacyWorkReceipt = result.receiptKind === undefined
+      && (result.status === 'queued' || result.status === 'deduplicated' || result.status === 'recorded_quietly')
+      && Boolean(nonempty(result.toBotId))
+    if (result.receiptKind !== 'work_request' && result.receiptKind !== 'item_note' && !legacyWorkReceipt) return null
 
     const toBotName = nonempty(result.toBotName) ?? nonempty(call.args.to)
     if (!toBotName) return null

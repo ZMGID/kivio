@@ -404,6 +404,7 @@ mod tests {
     fn full_archive_restores_live_bot_data_and_home_files() {
         use crate::bots::{
             items::{list_items, save_item, SaveBotItemArgs},
+            routing::SendDestination,
             store::{
                 direct::{DirectKind, DirectSend, DirectSendRoute, DirectSource},
                 BotStore,
@@ -457,8 +458,7 @@ mod tests {
                     subject: "Report",
                     body: "Please check the attachment",
                     kind: DirectKind::Question,
-                    item_number: None,
-                    new_topic: false,
+                    destination: SendDestination::Home,
                     causal_message_id: None,
                 },
                 &DirectSendRoute {

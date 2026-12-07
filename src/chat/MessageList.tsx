@@ -23,8 +23,23 @@ import { isNativeTaskToolCall, isSubagentTimelineSegment, toolRecordId, userStee
 import { MessageBubble, type TurnWorkDisclosure } from './MessageBubble'
 import { MessagePromptSenderContext } from './messagePromptSender'
 import { DelegationProjectionContext, isDelegationPending, OpenDelegatedConversation, useDelegationProjection } from './delegation'
-import { botDirectMessageRef, parseBotDirectPromptHeader } from '../api/botContracts'
-import { BotDirectReceiptOwners, BotDirectReplyTargets, directMessageReceipt } from './mcpActionReceipts'
+import {
+  botDirectMessageRef,
+  isRetiredBotRelay,
+  isRetiredBotRelayTitle,
+  parseBotDirectPromptHeader,
+  parseBotSystemTurnMessage,
+  parseBotWorkRequestId,
+} from '../api/botContracts'
+import { messageBodyText } from './messageBody'
+import { kivioMcpInvocation } from './kivioMcpTool'
+import {
+  BotDirectReceiptOwners,
+  BotDirectReplyTargets,
+  BotWorkRequestTargets,
+  directMessageReceipt,
+  type BotWorkReplyReceiptData,
+} from './mcpActionReceipts'
 import { DegradedAnswerCard } from './DegradedAnswerCard'
 import { MessageGroup } from './MessageGroup'
 import { useMultiAnswerViewMode } from './multiAnswerViewMode'
@@ -448,10 +463,12 @@ function MessageListBase({
   // Subagent reports enter model context; their visible results live in task cards.
   // Match the reserved receipt identity, not quoted report text in ordinary messages.
   const messages = useMemo(() => {
+    const inBotChat = Boolean(botId)
     const seenIncomingDirectIds = new Set<string>()
     return storedMessages.filter(message => {
       if (message.role === 'assistant' && message.id.startsWith('subagent-result-')) return false
       if (message.role === 'user') {
+        if (isRetiredBotRelay(message.content, inBotChat)) return false
         const directId = botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message)?.messageId
         if (directId) {
           if (seenIncomingDirectIds.has(directId)) return false
@@ -460,10 +477,11 @@ function MessageListBase({
       }
       return !(message.irc_message ?? message.ircMessage) || Boolean(message.segments?.some(isSubagentTimelineSegment))
     })
-  }, [storedMessages])
-  const { botDirectReceiptOwners, botDirectReplyTargets } = useMemo(() => {
+  }, [botId, storedMessages])
+  const { botDirectReceiptOwners, botDirectReplyTargets, botWorkRequestTargets } = useMemo(() => {
     const owners = new Map<string, { messageId: string; toolId: string }>()
     const replyTargets = new Map<string, { peerBotId?: string; peerName?: string }>()
+    const workTargets = new Map<string, { sourceConversationId?: string; senderName: string; subject?: string }>()
     for (const message of messages) {
       if (message.role === 'user') {
         const incoming = botDirectMessageRef(message.botDirectMessage ?? message.bot_direct_message)
@@ -473,6 +491,22 @@ function MessageListBase({
             peerBotId: incoming.senderBotId,
             peerName: header?.senderName,
           })
+        }
+        const systemTurn = parseBotSystemTurnMessage(message.content)
+        if (systemTurn?.kind === 'work_request') {
+          const reqId = parseBotWorkRequestId(message.content)
+            ?? ((message.id.startsWith('msg_peer_') || message.id.startsWith('msg_ord_')) ? message.id : undefined)
+          if (reqId) {
+            const target = {
+              ...(systemTurn.sourceConversationId ? { sourceConversationId: systemTurn.sourceConversationId } : {}),
+              senderName: systemTurn.senderName,
+              ...(systemTurn.subject ? { subject: systemTurn.subject } : {}),
+            }
+            workTargets.set(reqId, target)
+            if (message.id !== reqId && (message.id.startsWith('msg_peer_') || message.id.startsWith('msg_ord_'))) {
+              workTargets.set(message.id, target)
+            }
+          }
         }
       }
       for (const tool of message.tool_calls ?? message.toolCalls ?? []) {
@@ -490,7 +524,11 @@ function MessageListBase({
         }
       }
     }
-    return { botDirectReceiptOwners: owners, botDirectReplyTargets: replyTargets }
+    return {
+      botDirectReceiptOwners: owners,
+      botDirectReplyTargets: replyTargets,
+      botWorkRequestTargets: workTargets,
+    }
   }, [messages])
   const conversationArtifactsById = useMemo(() => {
     const artifacts = new Map(historyArtifacts.map(artifact => [artifactId(artifact), artifact]))
@@ -545,6 +583,59 @@ function MessageListBase({
   const backgroundWait = liveRowActive ? undefined
     : waitingForBackgroundTasks ? 'subagent'
       : delegationProjection.children.some(child => isDelegationPending(child.status)) ? 'delegation' : undefined
+
+  const autoWorkReplies = useMemo(() => {
+    const map = new Map<string, BotWorkReplyReceiptData>()
+    let activeQuestion: { requestId: string; sourceConversationId?: string; senderName: string } | null = null
+    let hasExplicitReply = false
+    let lastCompletedAnswerId: string | null = null
+    const flush = () => {
+      if (activeQuestion && !hasExplicitReply && lastCompletedAnswerId) {
+        map.set(lastCompletedAnswerId, {
+          resource: 'bot-work-reply',
+          requestId: activeQuestion.requestId,
+          ...(activeQuestion.sourceConversationId ? { targetConversationId: activeQuestion.sourceConversationId } : {}),
+          targetConversationTitle: activeQuestion.senderName,
+        })
+      }
+      activeQuestion = null
+      hasExplicitReply = false
+      lastCompletedAnswerId = null
+    }
+    for (const message of messages) {
+      if (message.role === 'user') {
+        flush()
+        const systemTurn = parseBotSystemTurnMessage(message.content)
+        if (systemTurn?.kind === 'work_request' && systemTurn.purpose === 'question') {
+          const reqId = parseBotWorkRequestId(message.content)
+            ?? ((message.id.startsWith('msg_peer_') || message.id.startsWith('msg_ord_')) ? message.id : undefined)
+          if (reqId) {
+            activeQuestion = {
+              requestId: reqId,
+              sourceConversationId: systemTurn.sourceConversationId,
+              senderName: systemTurn.senderName,
+            }
+          }
+        }
+      } else if (message.role === 'assistant' && activeQuestion) {
+        for (const tool of message.tool_calls ?? message.toolCalls ?? []) {
+          const call = kivioMcpInvocation(tool)
+          if (call?.name === 'bot_send' && call.args.action === 'reply') {
+            hasExplicitReply = true
+          }
+        }
+        const outcome = message.stream_outcome ?? message.streamOutcome
+        if (!outcome || outcome === 'completed') {
+          const text = messageBodyText(message).trim()
+          if (text.length > 0 && text !== 'NO_REPLY') {
+            lastCompletedAnswerId = message.id
+          }
+        }
+      }
+    }
+    if (!liveRowActive) flush()
+    return map
+  }, [liveRowActive, messages])
 
   const error = coarse.streamError
 
@@ -1720,7 +1811,8 @@ function MessageListBase({
   const navigatorNodes = useMemo(() => {
     if ((!historyGap && historyStart === 0) || historyDirectory.length === 0) return loadedNavigatorNodes
     const loadedById = new Map(loadedNavigatorNodes.map((node) => [node.id, node]))
-    const directoryNodes: MessageNavigatorNode[] = historyDirectory.map((entry) => {
+    const visibleDirectory = historyDirectory.filter(entry => entry.kind !== 'turn' || !isRetiredBotRelayTitle(entry.title, Boolean(botId)))
+    const directoryNodes: MessageNavigatorNode[] = visibleDirectory.map((entry) => {
       const loaded = loadedById.get(entry.id)
       if (loaded) return loaded
       if (entry.kind === 'turn') return {
@@ -1734,7 +1826,7 @@ function MessageListBase({
     })
     const directoryIds = new Set(historyDirectory.map((entry) => entry.id))
     return [...directoryNodes, ...loadedNavigatorNodes.filter((node) => !directoryIds.has(node.id))]
-  }, [historyDirectory, historyGap, historyStart, loadedNavigatorNodes])
+  }, [botId, historyDirectory, historyGap, historyStart, loadedNavigatorNodes])
   const outlineItemsByOwner = useMemo(() => {
     const byOwner = new Map<string, MarkdownHeadingOutlineItem[]>()
     for (const source of outlineSources.values()) {
@@ -2982,6 +3074,7 @@ function MessageListBase({
               reasoningDurationMsBySegmentId={assistantStats?.reasoningDurationMsBySegmentId}
               sentModels={item.sentModels}
               turnWork={workByMessageId.get(msg.id)}
+              autoWorkReply={autoWorkReplies.get(msg.id)}
               readingAnchor={readingAnchor}
               revealReasoning={reasoningReveal?.messageId === msg.id ? reasoningReveal.generation : undefined}
               isTrailingUserTurn={msg.role === 'user' && tail[tail.length - 1]?.id === msg.id}
@@ -3116,6 +3209,7 @@ function MessageListBase({
       }
     },
     [
+      autoWorkReplies,
       conversationId,
       conversationArtifactsById,
       assistantStreamStatsByMessageId,
@@ -3273,6 +3367,7 @@ function MessageListBase({
         <DelegationProjectionContext.Provider value={delegationProjection}>
         <BotDirectReceiptOwners.Provider value={botDirectReceiptOwners}>
         <BotDirectReplyTargets.Provider value={botDirectReplyTargets}>
+        <BotWorkRequestTargets.Provider value={botWorkRequestTargets}>
         <div ref={setContentEl} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
           <div data-chat-rows-root className="relative w-full">
             <div ref={historySizerRef} aria-hidden="true" style={{ height: historySize }} />
@@ -3281,6 +3376,7 @@ function MessageListBase({
             </div>
           </div>
         </div>
+        </BotWorkRequestTargets.Provider>
         </BotDirectReplyTargets.Provider>
         </BotDirectReceiptOwners.Provider>
         </DelegationProjectionContext.Provider>

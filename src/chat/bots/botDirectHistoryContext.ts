@@ -8,5 +8,6 @@ export const BotDirectHistoryContext = createContext<{
   botId: string | null
   active: BotDirectHistoryTarget | null
   close: () => void
+  openTopic?: (conversationId: string, messageId: string) => void
   open: (target: BotDirectHistoryTarget, trigger: HTMLElement) => void
 } | null>(null)

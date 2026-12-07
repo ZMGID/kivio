@@ -39,4 +39,4 @@ pub(crate) use runner::{
 };
 pub(crate) use schedule::spawn as spawn_scheduler;
 pub(crate) use state::AutomationRunState;
-pub(crate) use types::RunOrigin;
+pub(crate) use types::{upsert_schema_hint, RunOrigin};

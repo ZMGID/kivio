@@ -29,8 +29,7 @@ fn question<'a>(recipient: &'a str, body: &'a str) -> DirectSend<'a> {
         subject: "核对",
         body,
         kind: DirectKind::Question,
-        item_number: None,
-        new_topic: false,
+        destination: SendDestination::Home,
         causal_message_id: None,
     }
 }
@@ -348,19 +347,6 @@ fn bidirectional_wakes_inherit_cause_and_human_reset_keeps_the_pair_limit() {
             &a_home,
             &DirectReply {
                 reply_to: &other_topic.message_id,
-                body: "不能把来信送到别的话题",
-                kind: DirectKind::Answer,
-                causal_message_id: Some(&answer.message_id),
-                required_thread_id: None,
-            },
-            prompt,
-        )
-        .is_err());
-    assert!(store
-        .direct_reply(
-            &a_home,
-            &DirectReply {
-                reply_to: &other_topic.message_id,
                 body: "遵守用户指定的往来",
                 kind: DirectKind::Answer,
                 causal_message_id: None,
@@ -557,63 +543,91 @@ fn outbox_survives_restart_and_rebind_preserves_the_delivered_target() {
 }
 
 #[test]
-fn both_legacy_generations_keep_history_and_new_dm_cascades_on_either_side() {
-    for legacy_mail in [false, true] {
+fn targeted_topic_is_part_of_replay_identity_and_routes_replies() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = BotStore::open(directory.path().into()).unwrap();
+    let writer = bot(&store, "Writer");
+    let reader = bot(&store, "Reader");
+    let sender = source(&writer, "writer-topic", Some("operation"));
+    let send = DirectSend {
+        destination: SendDestination::Topic("reader-topic".into()),
+        ..question(&reader, "Please check this")
+    };
+    assert!(store
+        .direct_send(&sender, &send, &route(&reader, "reader-home"), prompt)
+        .is_err());
+    let original = store
+        .direct_send(&sender, &send, &route(&reader, "reader-topic"), prompt)
+        .unwrap();
+    let replay = store.direct_find_send(&sender, &send).unwrap().unwrap();
+    assert_eq!(original.message_id, replay.message_id);
+    let changed = DirectSend {
+        destination: SendDestination::Topic("other-topic".into()),
+        ..send
+    };
+    assert!(store
+        .direct_find_send(&sender, &changed)
+        .unwrap_err()
+        .contains("operation_key_conflict"));
+
+    let response = reply(
+        &store,
+        &source(&reader, "reader-topic", None),
+        &original,
+        DirectKind::Answer,
+        None,
+    );
+    assert_eq!(response.target_conversation_id, "writer-topic");
+    assert_eq!(
+        response.reply_to.as_deref(),
+        Some(original.message_id.as_str())
+    );
+}
+
+#[test]
+fn an_unrelated_incoming_message_does_not_block_explicit_reply() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = BotStore::open(directory.path().into()).unwrap();
+    let author = bot(&store, "Author");
+    let other = bot(&store, "Other");
+    let responder = bot(&store, "Responder");
+    let target = route(&responder, "shared-chat");
+    let first = store
+        .direct_send(
+            &source(&author, "first-chat", None),
+            &question(&responder, "First question"),
+            &target,
+            prompt,
+        )
+        .unwrap();
+    let latest = store
+        .direct_send(
+            &source(&other, "other-chat", None),
+            &question(&responder, "Unrelated question"),
+            &target,
+            prompt,
+        )
+        .unwrap();
+    let answer = reply(
+        &store,
+        &source(&responder, "shared-chat", None),
+        &first,
+        DirectKind::Answer,
+        Some(&latest),
+    );
+    assert_eq!(answer.reply_to.as_deref(), Some(first.message_id.as_str()));
+    assert_eq!(answer.target_conversation_id, "first-chat");
+    assert_eq!(answer.delivery, DirectDelivery::Pending);
+}
+
+#[test]
+fn deleting_either_bot_removes_the_direct_history_and_outbox() {
+    for delete_sender in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let store = BotStore::open(dir.path().into()).unwrap();
         let a = bot(&store, "邮件小助");
         let b = bot(&store, "周报小助");
-        store.with_conn(|conn| {
-            conn.execute_batch(
-                "DROP TABLE bot_dm_outbox; DROP TABLE bot_dm_messages; DROP TABLE bot_dm_bindings;
-                 DROP TABLE bot_dm_threads; DROP TABLE bot_dm_pairs;"
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO bot_requests(message_id, root_key, from_bot_id, to_bot_id, purpose, depth, awaiting, created_at)
-                 VALUES ('old-request', 'old-root', ?1, ?2, 'question', 1, 1, 1234)",
-                params![a, b],
-            ).unwrap();
-            if legacy_mail {
-                conn.execute(
-                    "INSERT INTO bot_peer_mail(message_id, request_id, source_conversation, target_conversation, kind, body)
-                     VALUES ('old-mail', 'old-request', 'mail-chat', 'report-chat', 'request', 'legacy wrapped prompt')",
-                    [],
-                ).unwrap();
-            } else {
-                conn.execute_batch("DROP TABLE bot_peer_mail;").unwrap();
-            }
-            Ok(())
-        }).unwrap();
-        drop(store);
-
-        for _ in 0..2 {
-            let upgraded = BotStore::open(dir.path().into()).unwrap();
-            upgraded.with_conn(|conn| {
-                let awaiting: i64 = conn.query_row(
-                    "SELECT awaiting FROM bot_requests WHERE message_id = 'old-request'",
-                    [],
-                    |r| r.get(0),
-                ).unwrap();
-                assert_eq!(awaiting, 1);
-                let mail = conn.query_row(
-                    "SELECT body FROM bot_peer_mail WHERE message_id = 'old-mail' AND delivery = 'pending'",
-                    [],
-                    |r| r.get::<_, String>(0),
-                ).optional().unwrap();
-                assert_eq!(mail.as_deref(), legacy_mail.then_some("legacy wrapped prompt"));
-                let fk_violation = conn.query_row("PRAGMA foreign_key_check", [], |_| Ok(())).optional().unwrap();
-                assert!(fk_violation.is_none());
-                Ok(())
-            }).unwrap();
-            assert!(upgraded
-                .direct_page(&page(&a, &b))
-                .unwrap()
-                .messages
-                .is_empty());
-        }
-
-        let upgraded = BotStore::open(dir.path().into()).unwrap();
-        let sent = upgraded
+        let sent = store
             .direct_send(
                 &source(&a, "mail-chat", None),
                 &question(&b, "新原话"),
@@ -621,27 +635,18 @@ fn both_legacy_generations_keep_history_and_new_dm_cascades_on_either_side() {
                 prompt,
             )
             .unwrap();
-        upgraded
-            .delete_bot(if legacy_mail { &a } else { &b }, false)
+        store
+            .delete_bot(if delete_sender { &a } else { &b })
             .unwrap();
-        assert!(upgraded.direct_message(&sent.message_id).unwrap().is_none());
-        assert!(upgraded.direct_pending(10).unwrap().is_empty());
-        assert!(upgraded
-            .direct_contacts(if legacy_mail { &b } else { &a })
+        assert!(store.direct_message(&sent.message_id).unwrap().is_none());
+        assert!(store.direct_pending(10).unwrap().is_empty());
+        assert!(store
+            .direct_contacts(if delete_sender { &b } else { &a })
             .unwrap()
             .is_empty());
         let reopened = BotStore::open(dir.path().into()).unwrap();
         reopened
             .with_conn(|conn| {
-                let legacy = conn
-                    .query_row(
-                        "SELECT from_bot_id FROM bot_requests WHERE message_id = 'old-request'",
-                        [],
-                        |r| r.get::<_, Option<String>>(0),
-                    )
-                    .optional()
-                    .unwrap();
-                assert_eq!(legacy, legacy_mail.then_some(None));
                 let fk_violation = conn
                     .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
                     .optional()
@@ -651,4 +656,47 @@ fn both_legacy_generations_keep_history_and_new_dm_cascades_on_either_side() {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn settled_failed_round_records_error_and_clear_round_prepares_in_place_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = BotStore::open(dir.path().into()).unwrap();
+    let a = bot(&store, "邮件小助");
+    let b = bot(&store, "周报小助");
+    let sent = store
+        .direct_send(
+            &source(&a, "mail-chat", None),
+            &question(&b, "核对状态"),
+            &route(&b, "report-chat"),
+            prompt,
+        )
+        .unwrap();
+    assert!(store
+        .direct_set_delivery(
+            &sent.message_id,
+            sent.binding_version,
+            DirectDelivery::Delivered,
+            None,
+            0,
+        )
+        .unwrap());
+    store
+        .direct_settle_round(&sent.message_id, Some("provider rate limit"))
+        .unwrap();
+
+    let settled = store.direct_message(&sent.message_id).unwrap().unwrap();
+    assert_eq!(settled.delivery, DirectDelivery::Delivered);
+    assert!(settled.round_finished);
+    assert_eq!(settled.error.as_deref(), Some("provider rate limit"));
+    assert!(store.direct_pending(10).unwrap().is_empty());
+
+    assert!(store
+        .direct_clear_round(&sent.message_id, sent.binding_version)
+        .unwrap());
+    let cleared = store.direct_message(&sent.message_id).unwrap().unwrap();
+    assert_eq!(cleared.delivery, DirectDelivery::Delivered);
+    assert!(!cleared.round_finished);
+    assert!(cleared.error.is_none());
+    assert_eq!(cleared.binding_version, sent.binding_version);
 }

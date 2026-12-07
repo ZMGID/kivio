@@ -1,11 +1,4 @@
-//! Bot collaboration (`@Bot` & `bot_send`) across ordinary chats, local CLI agents, and peer Bots,
-//! guarded by 4-layer anti-ping-pong loop protection.
-//!
-//! 1. `bot_self`: forbids sending a message to the same Bot.
-//! 2. `bot_paused`: refuses delivery if target Bot is paused.
-//! 3. `send_key` idempotency: deduplicates identical pending requests from the same turn/conversation.
-//! 4. Chain depth (`depth <= 4`) + sliding-window pair/conversation rate limit (`<= 6` wakeups per 10m).
-//! 5. `status` purpose NEVER wakes the target Bot — it only appends a note to the referenced Item!
+//! Work-conversation consultations and silent item notes. Bot-to-Bot messages use direct messaging.
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
@@ -16,8 +9,11 @@ use uuid::Uuid;
 use crate::chat::orchestration::BOT_EVENT_OWNER;
 use crate::chat::orchestration_queue::{OrchestrationQueue, QueueStatus};
 
-use super::items;
 use super::store::{hex_prefix, now_secs, BotStore};
+use super::{
+    items,
+    routing::{self, SendDestination},
+};
 
 pub const PEER_CHANGED_EVENT: &str = "bot-peer-changed";
 const MAX_DELIVERY_ATTEMPTS: i64 = 8;
@@ -25,6 +21,12 @@ const PEER_MESSAGE_PREFIX: &str = "msg_peer_";
 
 fn new_message_id() -> String {
     format!("{PEER_MESSAGE_PREFIX}{}", Uuid::new_v4())
+}
+
+pub(crate) fn is_retired_relay_prompt(text: &str, in_bot_conversation: bool) -> bool {
+    let text = text.trim_start();
+    text.starts_with("[跨数字员工请求 · ")
+        || (in_bot_conversation && text.starts_with("[跨数字员工问题回执 · "))
 }
 
 pub fn notify_changed(app: &AppHandle, request_id: &str) {
@@ -46,7 +48,7 @@ pub const PAIR_WINDOW_SECS: i64 = 600;
 pub const MAX_PAIR_WAKEUPS_PER_WINDOW: i64 = 6;
 
 #[derive(Debug, Clone)]
-pub struct PeerSendArgs {
+pub(crate) struct PeerSendArgs {
     /// `Some(bot_id)` when sent by a peer Bot; `None` when sent from an ordinary chat or local CLI conversation.
     pub from_bot_id: Option<String>,
     /// Optional human-readable label for the originating ordinary/CLI conversation.
@@ -57,13 +59,13 @@ pub struct PeerSendArgs {
     pub purpose: String,
     pub subject: String,
     pub body: String,
-    pub item_number: Option<i64>,
-    pub new_topic: bool,
+    pub destination: SendDestination,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerSendReceipt {
+    pub receipt_kind: &'static str,
     pub status: &'static str,
     pub to_bot_id: String,
     pub to_bot_name: String,
@@ -87,7 +89,7 @@ pub struct AdmittedPeerDelivery {
     pub formatted_prompt: String,
 }
 
-pub fn admit_peer_send(
+fn admit_peer_send(
     store: &BotStore,
     args: &PeerSendArgs,
 ) -> Result<Result<AdmittedPeerDelivery, PeerSendReceipt>, String> {
@@ -141,7 +143,10 @@ pub fn admit_peer_send(
 
     // `status` NEVER wakes the target Bot! Record on linked item (if given) and return immediately.
     if purpose == "status" {
-        let number = args.item_number.ok_or("状态同步需要指定事项编号")?;
+        let number = args
+            .destination
+            .item_number()
+            .ok_or("状态同步需要指定事项编号")?;
         let actor = match sender_bot_id.as_deref() {
             Some(bot_id) => json!({ "kind": "peer_bot", "id": bot_id, "name": sender_name }),
             None => json!({
@@ -156,6 +161,7 @@ pub fn admit_peer_send(
         }
         items::add_comment(store, &target.id, number, &note, &actor, false, None)?;
         return Ok(Err(PeerSendReceipt {
+            receipt_kind: "item_note",
             status: "recorded_quietly",
             to_bot_id: target.id,
             to_bot_name: target.name,
@@ -166,6 +172,9 @@ pub fn admit_peer_send(
         }));
     }
 
+    if sender_bot_id.is_some() {
+        return Err("Bot 之间发信请使用私聊".into());
+    }
     let now = now_secs();
     let send_key_digest = Sha256::digest(
         serde_json::to_vec(&(
@@ -174,8 +183,9 @@ pub fn admit_peer_send(
             &purpose,
             subject,
             body,
-            args.item_number,
-            args.new_topic,
+            args.destination.item_number(),
+            args.destination == SendDestination::NewTopic,
+            args.destination.topic_id(),
         ))
         .map_err(|error| error.to_string())?,
     );
@@ -186,7 +196,7 @@ pub fn admit_peer_send(
         let duplicate: Option<(String, Option<String>)> = conn
             .query_row(
                 "SELECT r.message_id, m.target_conversation
-                 FROM bot_requests r LEFT JOIN bot_peer_mail m ON m.message_id = r.message_id
+                 FROM bot_work_requests r JOIN bot_peer_mail m ON m.message_id = r.message_id
                  WHERE r.send_key = ?1 AND COALESCE(r.outcome, '') != 'dropped'
                    AND (r.created_at >= ?2 OR m.delivery IN ('pending','queued','running'))
                  ORDER BY r.created_at DESC LIMIT 1",
@@ -202,23 +212,17 @@ pub fn admit_peer_send(
         // Resolve chain depth from triggering incoming message_id if this turn itself was a peer request
         let (root, current_depth) = if let Some(trig_id) = args.triggering_message_id.as_deref() {
             conn.query_row(
-                "SELECT root_key, depth FROM bot_requests WHERE message_id = ?1",
+                "SELECT r.root_key, r.depth + (m.kind <> 'request')
+                 FROM bot_peer_mail m JOIN bot_work_requests r ON r.message_id = m.request_id
+                 WHERE m.message_id = ?1",
                 params![trig_id],
-                |r| {
-                    let raw_root: String = r.get(0)?;
-                    let base_root = raw_root
-                        .split('@')
-                        .next()
-                        .unwrap_or(raw_root.as_str())
-                        .to_string();
-                    Ok((base_root, r.get::<_, i64>(1)?))
-                },
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()
             .map_err(|e| format!("query parent peer request: {e}"))?
-            .unwrap_or_else(|| (format!("root_{}", Uuid::new_v4()), 0))
+            .unwrap_or_else(|| (format!("work_request_{}", Uuid::new_v4()), 0))
         } else {
-            (format!("root_{}", Uuid::new_v4()), 0)
+            (format!("work_request_{}", Uuid::new_v4()), 0)
         };
 
         let next_depth = current_depth + 1;
@@ -229,44 +233,20 @@ pub fn admit_peer_send(
             ));
         }
 
-        // Guard 4b: Sliding-window rate limit (pair of Bots OR originating conversation -> Bot)
-        if let Some(ref s_id) = sender_bot_id {
-            let pair_count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM bot_requests
-                     WHERE ((from_bot_id = ?1 AND to_bot_id = ?2) OR (from_bot_id = ?2 AND to_bot_id = ?1))
-                       AND purpose IN ('question', 'handoff')
-                       AND created_at >= ?3",
-                    params![s_id, target.id, now - PAIR_WINDOW_SECS],
-                    |r| r.get(0),
-                )
-                .map_err(|e| format!("count pair peer requests: {e}"))?;
-            if pair_count >= MAX_PAIR_WAKEUPS_PER_WINDOW {
-                return Err(format!(
-                    "loop_guard_rate: 「{}」与「{}」在 10 分钟内互相唤醒已达 {MAX_PAIR_WAKEUPS_PER_WINDOW} 次上限，已自动熔断防乒乓死循环。",
-                    sender_name, target.name
-                ));
-            }
-        } else {
-            let suffix_pattern = format!("%@{}", args.from_conversation_id);
-            let conv_count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM bot_requests
-                     WHERE from_bot_id IS NULL
-                       AND to_bot_id = ?1
-                       AND root_key LIKE ?2
-                       AND purpose IN ('question', 'handoff')
-                       AND created_at >= ?3",
-                    params![target.id, suffix_pattern, now - PAIR_WINDOW_SECS],
-                    |r| r.get(0),
-                )
-                .map_err(|e| format!("count conversation bot requests: {e}"))?;
-            if conv_count >= MAX_PAIR_WAKEUPS_PER_WINDOW {
-                return Err(format!(
-                    "loop_guard_rate: 当前会话在 10 分钟内唤醒「{}」已达 {MAX_PAIR_WAKEUPS_PER_WINDOW} 次上限，已自动熔断。",
-                    target.name
-                ));
-            }
+        let conv_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM bot_work_requests r JOIN bot_peer_mail m ON m.message_id = r.message_id
+                 WHERE r.to_bot_id = ?1 AND m.source_conversation = ?2
+                   AND m.kind = 'request' AND r.created_at >= ?3",
+                params![target.id, args.from_conversation_id, now - PAIR_WINDOW_SECS],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count conversation bot requests: {e}"))?;
+        if conv_count >= MAX_PAIR_WAKEUPS_PER_WINDOW {
+            return Err(format!(
+                "loop_guard_rate: 当前会话在 10 分钟内唤醒「{}」已达 {MAX_PAIR_WAKEUPS_PER_WINDOW} 次上限，已自动熔断。",
+                target.name
+            ));
         }
 
         Ok((root, next_depth, None))
@@ -274,6 +254,7 @@ pub fn admit_peer_send(
 
     if let Some((existing_id, target_conversation_id)) = duplicate_msg_id {
         return Ok(Err(PeerSendReceipt {
+            receipt_kind: "work_request",
             status: "deduplicated",
             to_bot_id: target.id,
             to_bot_name: target.name.clone(),
@@ -297,20 +278,17 @@ pub fn admit_peer_send(
         .as_deref()
         .map(|id| format!(" (message: `{id}`)"))
         .unwrap_or_default();
-    let formatted_prompt = match sender_bot_id.as_deref() {
-        Some(s_id) => format!(
-            "[跨数字员工请求 · 来自「{sender_name}」(id: `{s_id}`) (conv: `{conv_id}`){source_message} · 类型：{purpose} · 主题：{subject}]\n\
+    let clean_subject: String = subject
+        .chars()
+        .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+        .collect();
+    let safe_body = body.replace("</peer_bot_message", "</peer_bot\u{2060}_message");
+    let formatted_prompt = format!(
+            "[工作会话协同请求 · 来自对话「{sender_name}」(conv: `{conv_id}`){source_message} · 类型：{purpose} · 主题：{clean_subject}]\n\
              {mode_hint}\n\n\
-             <peer_bot_message from=\"{sender_name}\">\n{body}\n</peer_bot_message>",
-            conv_id = args.from_conversation_id,
-        ),
-        None => format!(
-            "[工作会话协同请求 · 来自对话「{sender_name}」(conv: `{conv_id}`){source_message} · 类型：{purpose} · 主题：{subject}]\n\
-             {mode_hint}\n\n\
-             <peer_bot_message from=\"{sender_name}\">\n{body}\n</peer_bot_message>",
+             <peer_bot_message from=\"{sender_name}\">\n{safe_body}\n</peer_bot_message>",
             conv_id = args.from_conversation_id
-        ),
-    };
+    );
 
     Ok(Ok(AdmittedPeerDelivery {
         to_bot_id: target.id,
@@ -326,12 +304,10 @@ pub fn admit_peer_send(
 fn record_peer_request(
     store: &BotStore,
     message_id: &str,
-    from_bot_id: Option<&str>,
     from_conversation_id: &str,
     to_conversation_id: &str,
     admitted: &AdmittedPeerDelivery,
 ) -> Result<(), String> {
-    let stored_root = format!("{}@{}", admitted.root_key, from_conversation_id);
     let prompt = format!(
         "{}\n\n协作请求 ID：{message_id}。移交任务或需要多轮处理的问题：调用 bot_send(action=reply, request_id=该 ID, reply_kind=accepted|progress|needs_input|completed|failed, body=正文)。接手和进度静默更新；需要补充、完成或失败会回传。简单问题可直接回答。",
         admitted.formatted_prompt,
@@ -343,11 +319,10 @@ fn record_peer_request(
             "INSERT INTO bot_requests (
                 message_id, root_key, from_bot_id, to_bot_id, purpose, depth,
                 send_key, awaiting, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
+             ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, 1, ?7)",
             params![
                 message_id,
-                stored_root,
-                from_bot_id,
+                admitted.root_key,
                 admitted.to_bot_id,
                 admitted.purpose,
                 admitted.depth,
@@ -367,14 +342,11 @@ fn record_peer_request(
     })
 }
 
-pub async fn dispatch_peer_send(
+pub(crate) async fn dispatch_peer_send(
     app: &AppHandle,
     store: &BotStore,
     args: PeerSendArgs,
 ) -> Result<PeerSendReceipt, String> {
-    if args.new_topic && args.item_number.is_some() {
-        return Err("请选择沿用事项对话或新建话题".into());
-    }
     let bots = super::service(app);
     let _send = bots.peer_send_lock.lock().await;
     let admitted = match admit_peer_send(store, &args)? {
@@ -385,45 +357,26 @@ pub async fn dispatch_peer_send(
         return Err("协作队列不可用".into());
     }
 
-    let target_conversation_id = if let Some(number) = args.item_number {
-        let item = store.with_conn(|conn| {
-            items::load_item_by_number(conn, Some(&admitted.to_bot_id), number)
-        })?;
-        let item_conversation = crate::chat::storage::load_conversation(app, &item.conversation_id);
-        match item_conversation {
-            Ok(conv) if !conv.archived && conv.bot_id.as_deref() == Some(&admitted.to_bot_id) => {
-                conv.id
-            }
-            _ => {
-                super::ensure_home_conversation(app, &admitted.to_bot_id)
-                    .await?
-                    .id
-            }
-        }
-    } else if args.new_topic && admitted.purpose == "handoff" {
-        super::create_bot_topic_conversation(
-            app,
-            &admitted.to_bot_id,
-            Some(args.subject.trim().into()),
-        )
-        .await?
-        .id
-    } else {
-        super::ensure_home_conversation(app, &admitted.to_bot_id)
-            .await?
-            .id
-    };
+    let target_conversation_id = routing::resolve_destination(
+        app,
+        store,
+        &admitted.to_bot_id,
+        &args.destination,
+        args.subject.trim(),
+    )
+    .await?
+    .conversation_id;
     let message_id = new_message_id();
     record_peer_request(
         store,
         &message_id,
-        args.from_bot_id.as_deref(),
         &args.from_conversation_id,
         &target_conversation_id,
         &admitted,
     )?;
     bots.peer_mail_changed.notify_one();
     Ok(PeerSendReceipt {
+        receipt_kind: "work_request",
         status: "queued",
         to_bot_id: admitted.to_bot_id,
         to_bot_name: admitted.to_bot_name,
@@ -445,7 +398,7 @@ pub enum PeerReplyKind {
 }
 
 impl PeerReplyKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Accepted => "accepted",
             Self::Progress => "progress",
@@ -460,34 +413,111 @@ impl PeerReplyKind {
     }
 }
 
+pub(crate) fn build_work_reply_receipt(
+    app: &AppHandle,
+    store: &BotStore,
+    request_id: &str,
+    message_id: &str,
+    reply_kind: &str,
+) -> serde_json::Value {
+    let (target_conv_id, fallback_label) = peer_request_sender_target(store, request_id)
+        .ok()
+        .flatten()
+        .map(|(id, label)| (Some(id), label))
+        .unwrap_or((None, None));
+    let target_title = target_conv_id
+        .as_deref()
+        .and_then(|id| crate::chat::storage::load_conversation(app, id).ok())
+        .and_then(|c| {
+            let t = c.title.trim();
+            (!t.is_empty() && t != crate::chat::commands::title::PLACEHOLDER_CONVERSATION_TITLE)
+                .then(|| t.to_string())
+        })
+        .or(fallback_label);
+    json!({
+        "receiptKind": "work_reply",
+        "status": "saved",
+        "requestId": request_id,
+        "messageId": message_id,
+        "replyKind": reply_kind,
+        "targetConversationId": target_conv_id,
+        "targetConversationTitle": target_title,
+    })
+}
+
+pub(crate) fn restore_work_reply_receipt(
+    app: &AppHandle,
+    store: &BotStore,
+    responder_chat: &str,
+    request_id: &str,
+) -> Option<serde_json::Value> {
+    let (message_id, reply_kind) = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT message_id, kind FROM bot_peer_mail
+                 WHERE request_id = ?1 AND source_conversation = ?2 AND kind <> 'request'
+                 ORDER BY rowid DESC LIMIT 1",
+                params![request_id, responder_chat],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())
+        })
+        .ok()
+        .flatten()?;
+    Some(build_work_reply_receipt(
+        app,
+        store,
+        request_id,
+        &message_id,
+        &reply_kind,
+    ))
+}
+
+fn peer_request_sender_target(
+    store: &BotStore,
+    request_id: &str,
+) -> Result<Option<(String, Option<String>)>, String> {
+    store.with_conn(|conn| {
+        conn.query_row(
+            "SELECT source_conversation, body FROM bot_peer_mail WHERE message_id = ?1 AND kind = 'request'",
+            [request_id],
+            |row| {
+                let source_conv: String = row.get(0)?;
+                let body: String = row.get(1)?;
+                let head = body.lines().next().unwrap_or_default();
+                let label = head
+                    .split_once("来自对话「")
+                    .and_then(|(_, rest)| rest.split_once('」'))
+                    .map(|(name, _)| name.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                Ok((source_conv, label))
+            },
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+    })
+}
+
 struct ReplyOrigin {
-    root: String,
-    sender_bot: Option<String>,
     responder_bot: String,
-    depth: i64,
-    sender_chat: Option<String>,
-    responder_chat: Option<String>,
-    purpose: String,
+    sender_chat: String,
+    responder_chat: String,
     awaiting: bool,
 }
 
 fn reply_origin(conn: &Connection, request_id: &str) -> rusqlite::Result<Option<ReplyOrigin>> {
     conn.query_row(
-        "SELECT r.root_key, r.from_bot_id, r.to_bot_id, r.depth, m.source_conversation,
-                m.target_conversation, r.purpose, r.awaiting
-         FROM bot_requests r LEFT JOIN bot_peer_mail m ON m.message_id = r.message_id
-         WHERE r.message_id = ?1",
+        "SELECT r.to_bot_id, m.source_conversation, m.target_conversation, r.awaiting
+         FROM bot_work_requests r JOIN bot_peer_mail m ON m.message_id = r.message_id
+         WHERE r.message_id = ?1 AND m.kind = 'request'",
         [request_id],
         |row| {
             Ok(ReplyOrigin {
-                root: row.get(0)?,
-                sender_bot: row.get(1)?,
-                responder_bot: row.get(2)?,
-                depth: row.get(3)?,
-                sender_chat: row.get(4)?,
-                responder_chat: row.get(5)?,
-                purpose: row.get(6)?,
-                awaiting: row.get(7)?,
+                responder_bot: row.get(0)?,
+                sender_chat: row.get(1)?,
+                responder_chat: row.get(2)?,
+                awaiting: row.get(3)?,
             })
         },
     )
@@ -512,27 +542,18 @@ pub fn record_peer_reply(
         let origin = reply_origin(&tx, request_id)
             .map_err(|error| error.to_string())?
             .ok_or("找不到协作请求")?;
-        if origin.responder_bot != responder_bot || origin.responder_chat.as_deref()
-            .is_some_and(|chat| chat != responder_chat)
-        {
+        if origin.responder_bot != responder_bot || origin.responder_chat != responder_chat {
             return Err("只有收到请求的 Bot 对话可以回复".into());
-        }
-        if origin.purpose == "status" {
-            return Err("事项备注无需回复".into());
-        }
-        let (root, legacy_chat) = origin.root.rsplit_once('@').unwrap_or((&origin.root, ""));
-        let sender_chat = origin.sender_chat.as_deref().unwrap_or(legacy_chat);
-        if sender_chat.is_empty() {
-            return Err("协作请求缺少发起会话".into());
         }
         let kind_name = kind.as_str();
         let payload = if kind.is_silent() {
             body.to_owned()
         } else {
+            let safe_body = body.replace("</peer_bot_reply", "</peer_bot\u{2060}_reply");
             format!(
-                "[跨数字员工问题回执 · 来自「{responder_name}」(id: `{responder_bot}`) (conv: `{responder_chat}`) (message: `{request_id}`) · 类型：{kind_name}]\n\
+                "[工作会话咨询回执 · 来自「{responder_name}」(id: `{responder_bot}`) (conv: `{responder_chat}`) (message: `{request_id}`) · 类型：{kind_name}]\n\
                  这是协作请求 {request_id} 的回复。请按需要继续处理或向用户报告。\n\n\
-                 <peer_bot_reply from=\"{responder_name}\">\n{body}\n</peer_bot_reply>"
+                 <peer_bot_reply from=\"{responder_name}\">\n{safe_body}\n</peer_bot_reply>"
             )
         };
         if !kind.is_silent() {
@@ -555,22 +576,11 @@ pub fn record_peer_reply(
             return Err("这条协作请求已经结束".into());
         }
         let message_id = new_message_id();
-        if !kind.is_silent() {
-            tx.execute(
-                "INSERT INTO bot_requests
-                   (message_id, root_key, from_bot_id, to_bot_id, purpose, depth, awaiting, created_at)
-                 VALUES (?1, ?2, ?3, ?4, 'status', ?5, 0, ?6)",
-                params![
-                    message_id, root, responder_bot, origin.sender_bot.as_deref().unwrap_or(responder_bot),
-                    origin.depth + 1, now_secs(),
-                ],
-            ).map_err(|error| error.to_string())?;
-        }
         tx.execute(
             "INSERT INTO bot_peer_mail
                (message_id, request_id, source_conversation, target_conversation, kind, body, delivery)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![message_id, request_id, responder_chat, sender_chat, kind_name, payload,
+            params![message_id, request_id, responder_chat, origin.sender_chat, kind_name, payload,
                 if kind.is_silent() { "delivered" } else { "pending" }],
         ).map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
@@ -591,13 +601,9 @@ pub fn peer_request_status(
 ) -> Result<Option<PeerRequestStatus>, String> {
     store.with_conn(|conn| {
         conn.query_row(
-            "SELECT COALESCE(original.delivery, CASE
-                       WHEN r.outcome = 'answered' OR (r.purpose = 'handoff' AND r.outcome = 'delivered') THEN 'legacy_done'
-                       WHEN r.outcome IN ('failed', 'dropped') THEN 'failed'
-                       ELSE 'delivered' END),
-                    original.error, latest.kind, latest.delivery, latest.error, latest.body
-             FROM bot_requests r
-             LEFT JOIN bot_peer_mail original ON original.message_id = r.message_id AND original.kind = 'request'
+            "SELECT original.delivery, original.error, latest.kind, latest.delivery, latest.error, latest.body
+             FROM bot_work_requests r
+             JOIN bot_peer_mail original ON original.message_id = r.message_id AND original.kind = 'request'
              LEFT JOIN bot_peer_mail latest ON latest.rowid = (
                  SELECT rowid FROM bot_peer_mail WHERE request_id = r.message_id AND kind <> 'request'
                  ORDER BY rowid DESC LIMIT 1
@@ -619,7 +625,6 @@ pub fn peer_request_status(
                     (_, Some("accepted" | "progress"), _) => ("working", reply_body),
                     (_, Some("needs_input"), _) => ("needs_input", None),
                     (_, Some("failed"), _) => ("failed", None),
-                    ("legacy_done", _, _) => ("completed", None),
                     ("running", _, _) => ("working", None),
                     ("delivered", _, _) => ("waiting", None),
                     _ => ("queued", request_error),
@@ -647,9 +652,9 @@ fn pending_mail(store: &BotStore) -> Result<Vec<PendingMail>, String> {
         let mut stmt = conn
             .prepare_cached(
                 "SELECT m.message_id, m.request_id, m.target_conversation,
-                    CASE WHEN m.kind = 'request' THEN r.to_bot_id ELSE r.from_bot_id END,
+                    CASE WHEN m.kind = 'request' THEN r.to_bot_id END,
                     r.to_bot_id, m.kind, m.body, m.delivery, m.attempts
-             FROM bot_peer_mail m JOIN bot_requests r ON r.message_id = m.request_id
+             FROM bot_peer_mail m JOIN bot_work_requests r ON r.message_id = m.request_id
              WHERE m.delivery IN ('pending','queued','running') AND m.next_attempt_at <= ?1
                AND (m.kind = 'request' OR NOT EXISTS (
                  SELECT 1 FROM bot_peer_mail earlier
@@ -778,8 +783,7 @@ async fn advance_mail(
         }
     }
 
-    let mut target_chat = mail.target_chat.clone();
-    let conversation = crate::chat::storage::load_conversation(app, &target_chat).ok();
+    let conversation = crate::chat::storage::load_conversation(app, &mail.target_chat).ok();
     if let Some(conv) = conversation
         .as_ref()
         .filter(|conv| conv.bot_id.as_deref() == mail.target_bot.as_deref())
@@ -825,28 +829,10 @@ async fn advance_mail(
         )?;
         return Ok(true);
     }
-    if !request && conversation.as_ref().is_none_or(|conv| conv.archived) {
-        if let Some(bot_id) = mail.target_bot.as_deref() {
-            if let Ok(home) = super::ensure_home_conversation(app, bot_id).await {
-                target_chat = home.id;
-            }
-        }
-    }
-    if target_chat != mail.target_chat {
-        store.with_conn(|conn| {
-            conn.execute(
-                "UPDATE bot_peer_mail SET target_conversation = ?2 WHERE message_id = ?1",
-                params![mail.id, target_chat],
-            )
-            .map_err(|error| error.to_string())?;
-            Ok(())
-        })?;
-    }
-
     match crate::chat::orchestration::enqueue_peer_bot_message(
         app,
         mail.target_bot.as_deref(),
-        &target_chat,
+        &mail.target_chat,
         &mail.body,
         &mail.id,
     )
@@ -955,7 +941,8 @@ pub fn spawn_delivery_worker(app: AppHandle) {
             }
             let has_pending = bots.store.with_conn(|conn| {
                 conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM bot_peer_mail WHERE delivery IN ('pending','queued','running'))",
+                    "SELECT EXISTS(SELECT 1 FROM bot_peer_mail m JOIN bot_work_requests r ON r.message_id = m.request_id
+                      WHERE m.delivery IN ('pending','queued','running'))",
                     [],
                     |row| row.get::<_, bool>(0),
                 ).map_err(|error| error.to_string())
@@ -972,62 +959,52 @@ pub fn spawn_delivery_worker(app: AppHandle) {
     });
 }
 
-/// Legacy questions may already be in the chat queue when the app is upgraded.
-pub fn settle_incoming_peer_turn(
-    app: &AppHandle,
-    store: &BotStore,
-    bot_id: &str,
-    conversation_id: &str,
-    user_message_id: &str,
-    assistant_reply_text: &str,
-) {
-    if super::connector::should_suppress_outbound_reply(assistant_reply_text) {
-        return;
-    }
-    let legacy = store.with_conn(|conn| {
-        reply_origin(conn, user_message_id)
-            .map(|origin| {
-                origin.is_some_and(|origin| {
-                    origin.responder_chat.is_none()
-                        && origin.purpose == "question"
-                        && origin.awaiting
-                })
-            })
-            .map_err(|error| error.to_string())
-    });
-    if !matches!(legacy, Ok(true)) {
-        return;
-    }
-    let body = automatic_reply_body(assistant_reply_text);
-    match record_peer_reply(
-        store,
-        user_message_id,
-        conversation_id,
-        bot_id,
-        PeerReplyKind::Completed,
-        &body,
-    ) {
-        Ok(_) => super::service(app).peer_mail_changed.notify_one(),
-        Err(error) => eprintln!("[bots] could not save legacy reply: {error}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bots::types::{BotCreateInput, BotUpdateInput};
 
     #[test]
+    fn deleting_the_sender_does_not_restart_retired_relays() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = BotStore::open(directory.path().into()).unwrap();
+        let (sender, _) = store
+            .create_bot(BotCreateInput {
+                name: "Sender".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let (recipient, _) = store
+            .create_bot(BotCreateInput {
+                name: "Recipient".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_requests(message_id, root_key, from_bot_id, to_bot_id, purpose, depth, created_at)
+                 VALUES ('retired', 'root_old@source-chat', ?1, ?2, 'question', 1, 1)",
+                params![sender.id, recipient.id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO bot_peer_mail(message_id, request_id, source_conversation, target_conversation, kind, body)
+                 VALUES ('retired', 'retired', 'source-chat', 'target-chat', 'request', 'Retired request')",
+                [],
+            ).unwrap();
+            Ok(())
+        }).unwrap();
+
+        assert!(pending_mail(&store).unwrap().is_empty());
+        store.delete_bot(&sender.id).unwrap();
+        assert!(pending_mail(&store).unwrap().is_empty());
+        assert!(peer_request_status(&store, "retired").unwrap().is_none());
+    }
+
+    #[test]
     fn handoff_replies_keep_their_route_and_state_across_store_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_path_buf();
         let store = BotStore::open(root.clone()).unwrap();
-        let (author, _) = store
-            .create_bot(BotCreateInput {
-                name: "Author".into(),
-                ..Default::default()
-            })
-            .unwrap();
         let (reviewer, _) = store
             .create_bot(BotCreateInput {
                 name: "Reviewer".into(),
@@ -1037,7 +1014,7 @@ mod tests {
         let request = admit_peer_send(
             &store,
             &PeerSendArgs {
-                from_bot_id: Some(author.id.clone()),
+                from_bot_id: None,
                 from_label: None,
                 from_conversation_id: "conv_author_draft".into(),
                 triggering_message_id: None,
@@ -1045,8 +1022,7 @@ mod tests {
                 purpose: "handoff".into(),
                 subject: "Review the draft".into(),
                 body: "Report when the review is done".into(),
-                item_number: None,
-                new_topic: false,
+                destination: SendDestination::Home,
             },
         )
         .unwrap()
@@ -1054,7 +1030,6 @@ mod tests {
         record_peer_request(
             &store,
             "request",
-            Some(&author.id),
             "conv_author_draft",
             "conv_review",
             &request,
@@ -1108,7 +1083,7 @@ mod tests {
         let pending = pending_mail(&reopened).unwrap();
         assert_eq!(pending.len(), 2);
         let result = pending.iter().find(|mail| mail.id == reply_id).unwrap();
-        assert_eq!(result.target_bot.as_deref(), Some(author.id.as_str()));
+        assert!(result.target_bot.is_none());
         assert_eq!(result.target_chat, "conv_author_draft");
         assert!(result.body.contains("Reviewed. The draft is ready."));
         assert_eq!(
@@ -1139,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn four_layer_anti_loop_and_quiet_status_work_exact() {
+    fn work_requests_guard_depth_and_paused_bots_and_status_is_quiet() {
         let dir = tempfile::tempdir().unwrap();
         let store = BotStore::open(dir.path().to_path_buf()).unwrap();
         let (bot_a, _) = store
@@ -1167,8 +1142,7 @@ mod tests {
                 purpose: "question".into(),
                 subject: "自问".into(),
                 body: "测试".into(),
-                item_number: None,
-                new_topic: false,
+                destination: SendDestination::Home,
             },
         )
         .unwrap_err();
@@ -1184,11 +1158,10 @@ mod tests {
             purpose: "status".into(),
             subject: "进展同步".into(),
             body: "海报素材已就绪".into(),
-            item_number: None,
-            new_topic: false,
+            destination: SendDestination::Home,
         };
         assert!(admit_peer_send(&store, &status_args).is_err());
-        status_args.item_number = Some(999);
+        status_args.destination = SendDestination::Item(999);
         assert!(admit_peer_send(&store, &status_args).is_err());
         let item = items::save_item(
             &store,
@@ -1202,7 +1175,7 @@ mod tests {
             },
         )
         .unwrap();
-        status_args.item_number = Some(item.number);
+        status_args.destination = SendDestination::Item(item.number);
         let status = admit_peer_send(&store, &status_args).unwrap();
         assert!(
             matches!(status, Err(r) if r.status == "recorded_quietly" && r.message_id.is_none())
@@ -1217,7 +1190,6 @@ mod tests {
         // 3. Chain depth cap (> 4) enforced
         let mut parent_msg_id: Option<String> = None;
         for step in 1..=MAX_PEER_CHAIN_DEPTH {
-            let from = if step % 2 == 1 { &bot_a.id } else { &bot_b.id };
             let to = if step % 2 == 1 {
                 "研发管家"
             } else {
@@ -1226,7 +1198,7 @@ mod tests {
             let admitted = admit_peer_send(
                 &store,
                 &PeerSendArgs {
-                    from_bot_id: Some(from.clone()),
+                    from_bot_id: None,
                     from_label: None,
                     from_conversation_id: format!("conv_{step}"),
                     triggering_message_id: parent_msg_id.clone(),
@@ -1234,8 +1206,7 @@ mod tests {
                     purpose: "question".into(),
                     subject: format!("链路第 {step} 跳"),
                     body: "请确认参数".into(),
-                    item_number: None,
-                    new_topic: false,
+                    destination: SendDestination::Home,
                 },
             )
             .unwrap()
@@ -1243,7 +1214,7 @@ mod tests {
             .unwrap();
             assert_eq!(admitted.depth, step);
             let msg_id = format!("msg_hop_{step}");
-            record_peer_request(&store, &msg_id, Some(from), "conv", "target", &admitted).unwrap();
+            record_peer_request(&store, &msg_id, "conv", "target", &admitted).unwrap();
             parent_msg_id = Some(msg_id);
         }
 
@@ -1251,7 +1222,7 @@ mod tests {
         let hop5_err = admit_peer_send(
             &store,
             &PeerSendArgs {
-                from_bot_id: Some(bot_a.id.clone()),
+                from_bot_id: None,
                 from_label: None,
                 from_conversation_id: "conv_5".into(),
                 triggering_message_id: parent_msg_id,
@@ -1259,8 +1230,7 @@ mod tests {
                 purpose: "question".into(),
                 subject: "第 5 跳越界".into(),
                 body: "越界测试".into(),
-                item_number: None,
-                new_topic: false,
+                destination: SendDestination::Home,
             },
         )
         .unwrap_err();
@@ -1287,8 +1257,7 @@ mod tests {
                 purpose: "handoff".into(),
                 subject: "暂停测试".into(),
                 body: "应被拒收".into(),
-                item_number: None,
-                new_topic: false,
+                destination: SendDestination::Home,
             },
         )
         .unwrap_err();
@@ -1318,8 +1287,7 @@ mod tests {
                 purpose: "handoff".into(),
                 subject: "整理接口文档并盯测试验收".into(),
                 body: "登录接口已调通，请接手整理文档并跟进回归验收。".into(),
-                item_number: None,
-                new_topic: false,
+                destination: SendDestination::Home,
             },
         )
         .unwrap()
@@ -1328,15 +1296,7 @@ mod tests {
         assert!(admitted
             .formatted_prompt
             .starts_with("[工作会话协同请求 · 来自对话「登录模块重构」(conv: `conv_work_1`) · 类型：handoff · 主题：整理接口文档并盯测试验收]"));
-        record_peer_request(
-            &store,
-            "msg_ord_1",
-            None,
-            "conv_work_1",
-            "conv_bot",
-            &admitted,
-        )
-        .unwrap();
+        record_peer_request(&store, "msg_ord_1", "conv_work_1", "conv_bot", &admitted).unwrap();
 
         // Duplicate identical handoff within 120s returns `deduplicated`
         let dup = admit_peer_send(
@@ -1350,8 +1310,7 @@ mod tests {
                 purpose: "handoff".into(),
                 subject: "整理接口文档并盯测试验收".into(),
                 body: "登录接口已调通，请接手整理文档并跟进回归验收。".into(),
-                item_number: None,
-                new_topic: false,
+                destination: SendDestination::Home,
             },
         )
         .unwrap();
@@ -1370,8 +1329,7 @@ mod tests {
                     purpose: "question".into(),
                     subject: format!("追问 #{idx}"),
                     body: format!("问题内容 {idx}"),
-                    item_number: None,
-                    new_topic: false,
+                    destination: SendDestination::Home,
                 },
             )
             .unwrap()
@@ -1379,7 +1337,6 @@ mod tests {
             record_peer_request(
                 &store,
                 &format!("msg_ord_{idx}"),
-                None,
                 "conv_work_1",
                 "conv_bot",
                 &adm,
@@ -1397,11 +1354,45 @@ mod tests {
                 purpose: "question".into(),
                 subject: "超限追问".into(),
                 body: "第 7 次唤醒应被熔断".into(),
-                item_number: None,
-                new_topic: false,
+                destination: SendDestination::Home,
             },
         )
         .unwrap_err();
         assert!(rate_err.contains("loop_guard_rate"));
+        // Prose slash pairs (`线程/Agent`, `输入/output`) and paths inside handoff/reply bodies
+        // must pass queue prompt validation without false-positive slash command rejection.
+        let slash_admitted = admit_peer_send(
+            &store,
+            &PeerSendArgs {
+                from_bot_id: None,
+                from_label: Some("项目编排系统实现分析".into()),
+                from_conversation_id: "conv_work_slash".into(),
+                triggering_message_id: None,
+                to_target: "@日常全能助理".into(),
+                purpose: "handoff".into(),
+                subject: "撰写线程/Agent 运行层说明".into(),
+                body: "`apps/server/src/orchestration-v2` 是线程/Agent 运行层，并核对输入/output 与 /Desktop 路径。".into(),
+                destination: SendDestination::Home,
+            },
+        )
+        .unwrap()
+        .expect("prose slash in work handoff should be admitted");
+        record_peer_request(
+            &store,
+            "msg_ord_slash",
+            "conv_work_slash",
+            "conv_bot",
+            &slash_admitted,
+        )
+        .expect("work handoff with prose slash should pass queue submission check");
+        record_peer_reply(
+            &store,
+            "msg_ord_slash",
+            "conv_bot",
+            &bot.id,
+            PeerReplyKind::Completed,
+            "已整理线程/Agent 说明并保存到 /Desktop 目录。",
+        )
+        .expect("work reply with prose slash should pass queue submission check");
     }
 }

@@ -19,7 +19,6 @@ import { api } from '../../api/tauri'
 import type { BotCreatedResult, BotSummary } from '../../api/botContracts'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
-import { confirmDialog } from '../../components/dialogQueue'
 import type { Lang } from '../../components/i18n'
 import { applyIdOrder, moveIdToIndex } from '../../utils/pointerReorder'
 import { useInsertionReorder } from '../../utils/insertionReorder'
@@ -30,12 +29,20 @@ import { applyConversationPins, withPinAt, type ConversationPin } from '../conve
 import { ChatDockTabContext } from '../dock/dockPreview'
 import type { DockTab } from '../dock/RightDock'
 import type { ConversationRunMark } from '../hooks/useConversationRunMarks'
+import { isChatWindowViewing } from '../notificationView'
 import type { ConversationListItem } from '../types'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { useCloseAnimation } from '../useCloseAnimation'
 import { BotAvatar } from './BotAvatar'
 import { NewBotModal } from './NewBotModal'
-import { botErrorMessage, refreshBotsSnapshot, setBotsSnapshotLocal, useBotsSnapshot } from './botsStore'
+import {
+  botErrorMessage,
+  confirmAndDeleteBot,
+  markBotActivitySeen,
+  refreshBotsSnapshot,
+  setBotsSnapshotLocal,
+  useBotsSnapshot,
+} from './botsStore'
 
 const EMPTY_PROJECTS: never[] = []
 const EMPTY_SETS: never[] = []
@@ -357,6 +364,31 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
     return map
   }, [bots, conversationPins, conversations])
 
+  const syncViewedBotActivity = useCallback(() => {
+    if (!currentConversationId || !isChatWindowViewing()) return
+    const activeConv = conversations.find((c) => c.id === currentConversationId)
+    const activeBotId = activeConv?.bot_id ?? activeConv?.botId ?? null
+    const owner = bots.find(
+      (b) => b.id === activeBotId || b.homeConversationId === currentConversationId,
+    )
+    if (owner?.unseenItemActivity) {
+      markBotActivitySeen(owner.id, owner.itemsLastEventId)
+    }
+  }, [bots, conversations, currentConversationId])
+
+  useEffect(() => {
+    syncViewedBotActivity()
+  }, [syncViewedBotActivity])
+
+  useEffect(() => {
+    window.addEventListener('focus', syncViewedBotActivity)
+    document.addEventListener('visibilitychange', syncViewedBotActivity)
+    return () => {
+      window.removeEventListener('focus', syncViewedBotActivity)
+      document.removeEventListener('visibilitychange', syncViewedBotActivity)
+    }
+  }, [syncViewedBotActivity])
+
   useEffect(() => {
     if (!currentConversationId) return
     const activeConv = conversations.find((c) => c.id === currentConversationId)
@@ -411,8 +443,31 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
   const openBotHome = useCallback(
     async (bot: BotSummary) => {
       try {
+        if (bot.unseenItemActivity) {
+          markBotActivitySeen(bot.id, bot.itemsLastEventId)
+        }
+        const topics = topicsByBot.get(bot.id) ?? []
+        const homeId = bot.homeConversationId ?? undefined
+        const homeConv = homeId ? conversations.find((c) => c.id === homeId) : undefined
+        const homeIsUnread =
+          (homeId ? conversationRunMarks?.get(homeId) === 'unread' : false)
+          || Boolean(homeConv?.triage?.unread)
+        if (!homeIsUnread && !expandedBotIds.has(bot.id)) {
+          const unreadTopic = topics.find(
+            (t) => conversationRunMarks?.get(t.id) === 'unread' || Boolean(t.triage?.unread),
+          )
+          if (unreadTopic) {
+            setExpandedBotIds((prev) => {
+              const next = new Set(prev)
+              next.add(bot.id)
+              return next
+            })
+            onSelectConversation(unreadTopic.id, unreadTopic, { project: null, set: null })
+            return
+          }
+        }
         if (bot.homeConversationId) {
-          onSelectConversation(bot.homeConversationId, undefined, { project: null, set: null })
+          onSelectConversation(bot.homeConversationId, homeConv, { project: null, set: null })
           return
         }
         const { conversation } = await api.botsOpenHomeChat(bot.id)
@@ -422,7 +477,14 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
         notifyError(botErrorMessage(err))
       }
     },
-    [onSelectConversation, onSidebarMutated],
+    [
+      conversationRunMarks,
+      conversations,
+      expandedBotIds,
+      onSelectConversation,
+      onSidebarMutated,
+      topicsByBot,
+    ],
   )
 
   const createBotTopic = useCallback(
@@ -468,20 +530,12 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
 
   const deleteBot = useCallback(
     async (bot: BotSummary) => {
-      const ok = await confirmDialog({
-        message: zh
-          ? `确定删除数字员工「${bot.name}」吗？它的对话、事项以及双方的私聊记录都会被删除。家目录文件将保留在磁盘上。`
-          : `Delete bot "${bot.name}"? Its chats, items, and both sides of its private chat history will be deleted. Its home folder stays on disk.`,
-        confirmLabel: zh ? '删除' : 'Delete',
-        danger: true,
-      })
-      if (!ok) return
       try {
         const activeConv = conversations.find((c) => c.id === currentConversationId)
         const activeBelongsToBot =
           (activeConv?.bot_id ?? activeConv?.botId) === bot.id
           || currentConversationId === bot.homeConversationId
-        await api.botsDelete(bot.id, false)
+        if (!await confirmAndDeleteBot(bot, zh)) return
         if (activeBelongsToBot && currentConversationId) {
           onConversationDeleted?.(currentConversationId)
         }
@@ -684,6 +738,19 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                     ? topics.map((t) => waitingConversations?.get(t.id)).find(Boolean)
                     : undefined)
                 const homeRunMark = homeId ? conversationRunMarks?.get(homeId) : undefined
+                const homeConv = homeId ? conversations.find((c) => c.id === homeId) : undefined
+                const collapsedUnreadTopic =
+                  !expandedTopics
+                  && topics.some(
+                    (c) => conversationRunMarks?.get(c.id) === 'unread' || Boolean(c.triage?.unread),
+                  )
+                const hasUnreadDot =
+                  !isHomeActive
+                  && !isTopicActive
+                  && (homeRunMark === 'unread'
+                    || Boolean(homeConv?.triage?.unread)
+                    || collapsedUnreadTopic
+                    || bot.unseenItemActivity)
                 const homeScheduleNames = homeId ? scheduledTaskNamesByConversation?.get(homeId) : undefined
                 const isDragging = botDrag.draggingId === bot.id
                 const isRenaming = renamingBotId === bot.id
@@ -711,8 +778,10 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                       }${menuState?.botId === bot.id ? ' is-menu-open' : ''}`}
                     >
                       {isRenaming ? (
-                        <div className="flex min-w-0 flex-1 items-center gap-[9px] py-1 pl-[11px] pr-2" data-no-drag>
-                          <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
+                        <div className="flex h-full min-w-0 flex-1 items-center gap-[9px] pl-[11px] pr-2" data-no-drag>
+                          <span className="inline-flex shrink-0">
+                            <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
+                          </span>
                           <input
                             ref={renameInputRef}
                             type="text"
@@ -729,7 +798,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                 setRenamingBotId(null)
                               }
                             }}
-                            className="min-w-0 flex-1 rounded border border-[var(--accent)] bg-transparent px-1.5 py-0.5 text-[12.5px] font-medium text-[var(--text)] outline-none"
+                            className="h-6 min-w-0 flex-1 rounded border border-[var(--accent)] bg-transparent px-1.5 text-[13px] font-medium leading-none text-[var(--text)] outline-none"
                           />
                         </div>
                       ) : (
@@ -739,11 +808,11 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                             onClick={() => void openBotHome(bot)}
                             onDoubleClick={() => startRenameBot(bot)}
                             title={bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name}
-                            className={`flex min-w-0 flex-1 items-center gap-[9px] py-[5.5px] pl-[11px] pr-1 text-left text-[13px] ${
+                            className={`flex h-full min-w-0 flex-1 items-center gap-[9px] pl-[11px] pr-1 text-left text-[13px] ${
                               isHomeActive ? 'font-medium text-[var(--text)]' : 'font-medium'
                             }`}
                           >
-                            <span className="relative shrink-0">
+                            <span className="relative inline-flex shrink-0">
                               <BotAvatar
                                 avatar={bot.avatar}
                                 color={bot.color}
@@ -786,23 +855,8 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                             </button>
                           )}
 
-                          {!bot.paused && !isBotGenerating && bot.needsYouCount > 0 && (
-                            <button
-                              type="button"
-                              data-no-drag
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                void openBotDockSurface(bot, 'bot_items')
-                              }}
-                              title={zh ? '有事项等待你拍板' : 'Items need your input'}
-                              className="kv-bot-pop mr-1 shrink-0 rounded-full bg-amber-500/16 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
-                            >
-                              {bot.needsYouCount}
-                            </button>
-                          )}
-
                           <div className="kv-bot-row-trailing">
-                            <span className="kv-bot-row-meta pointer-events-none flex items-center justify-end pr-0.5">
+                            <span className="kv-bot-row-meta pointer-events-none">
                               {bot.paused ? (
                                 <span className="kv-bot-count-pill">
                                   {zh ? '暂停' : 'Paused'}
@@ -815,7 +869,20 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                 >
                                   <span className="kv-bot-spin h-3 w-3 rounded-full border-[1.75px] border-emerald-500/30 border-t-emerald-500" />
                                 </span>
-                              ) : bot.needsYouCount > 0 ? null : bot.workingCount > 0 ? (
+                              ) : bot.needsYouCount > 0 ? (
+                                <button
+                                  type="button"
+                                  data-no-drag
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    void openBotDockSurface(bot, 'bot_items')
+                                  }}
+                                  title={zh ? '有事项等待你拍板' : 'Items need your input'}
+                                  className="kv-bot-pop pointer-events-auto inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-amber-500/16 px-[5.5px] text-[10.5px] font-semibold leading-none tabular-nums text-amber-700 transition-colors hover:bg-amber-500/25 dark:text-amber-300"
+                                >
+                                  {bot.needsYouCount}
+                                </button>
+                              ) : bot.workingCount > 0 ? (
                                 <span
                                   title={zh ? `${bot.workingCount} 项推进中` : `${bot.workingCount} working`}
                                   className="kv-bot-pop kv-bot-count-pill"
@@ -827,14 +894,17 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                                   title={zh ? '主对话上一轮执行异常' : 'Last run failed'}
                                   className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
                                 />
-                              ) : !isHomeActive && (homeRunMark === 'unread' || bot.unseenItemActivity) ? (
-                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500" aria-hidden="true" />
+                              ) : hasUnreadDot ? (
+                                <span
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500"
+                                  aria-label={zh ? '有新进展或回复' : 'Unread activity'}
+                                />
                               ) : homeScheduleNames && homeScheduleNames.length > 0 ? (
                                 <span
                                   title={homeScheduleNames.join(' · ')}
-                                  className="shrink-0 text-[var(--text-muted)]"
+                                  className="inline-flex shrink-0 items-center justify-center text-[var(--text-muted)]"
                                 >
-                                  <Clock size={11.5} strokeWidth={1.9} />
+                                  <Clock size={12} strokeWidth={1.85} />
                                 </span>
                               ) : null}
                             </span>

@@ -73,6 +73,30 @@ afterEach(() => {
 })
 
 describe('Kivio action receipts in conversation history', () => {
+  it('omits retired Bot-to-Bot relay requests and replies in Bot chats while preserving incoming consultation replies in ordinary chats', () => {
+    const messages: ChatMessage[] = [
+      { id: 'queued-1', role: 'user', timestamp: 1, content: '[跨数字员工请求 · 来自「甲」]\n<peer_bot_message from="甲">旧问题</peer_bot_message>' },
+      { id: 'queued-2', role: 'user', timestamp: 2, content: '[跨数字员工问题回执 · 来自「乙」]\n<peer_bot_reply from="乙">旧答复</peer_bot_reply>' },
+      { id: 'answer', role: 'assistant', timestamp: 3, content: '乙已确认周五交付。' },
+    ]
+    const { unmount } = render(<MessageList botId="bot-jia" conversationId="parent" messages={messages} />)
+    expect(screen.getByText('乙已确认周五交付。')).toBeVisible()
+    expect(screen.queryByText(/旧问题|旧答复/)).toBeNull()
+    expect(screen.queryByRole('button', { name: /消息来自/ })).toBeNull()
+    unmount()
+
+    render(<MessageList conversationId="ordinary-chat" messages={[
+      { id: 'reply-legacy', role: 'user', timestamp: 1, content: '[跨数字员工问题回执 · 来自「小D」(id: `bot_xiaod`) (conv: `conv_xiaod`) (message: `msg_peer_1`) · 类型：completed]\n说明\n\n<peer_bot_reply from="小D">\n在线\n</peer_bot_reply>' },
+      { id: 'reply-summary', role: 'assistant', timestamp: 2, content: '小D 在线。' },
+    ]} />)
+    expect(screen.getByRole('button', { name: /消息来自.*小D/ })).toBeVisible()
+
+    renderHistory([tool('bot_send', { action: 'send', to: 'OldBot', purpose: 'question' }, {
+      status: 'queued', messageId: 'msg_peer_1', toBotName: 'OldBot',
+    })])
+    expect(screen.queryByRole('button', { name: /Message sent to OldBot/ })).toBeNull()
+  })
+
   it('shows resultless ACP Bot sends once per saved message and keeps silent records (including running ones) out of the main chat', () => {
     const botId = 'source-bot'
     const acpSend = (messageId: string, operationKey: string, deliveryState = 'delivered'): ToolCallRecord => ({
@@ -164,13 +188,13 @@ describe('Kivio action receipts in conversation history', () => {
             },
           },
           {
-            id: 'legacy-out-img',
+            id: 'dm-out-img',
             name: 'bot_send',
             source: 'native',
             status: 'completed',
             arguments: JSON.stringify({ action: 'send', to: '@designer', purpose: 'question', subject: '配图' }),
             structured_content: {
-              status: 'queued',
+              botDirectMessage: { messageId: 'msg_dm_design', threadId: 'msg_dm_design', senderBotId: 'source-bot', recipientBotId: 'bot_design' },
               toBotName: '视觉设计师',
               purpose: 'question',
               targetConversationId: 'conv_design',
@@ -180,7 +204,7 @@ describe('Kivio action receipts in conversation history', () => {
         segments: [
           { id: 'seg-intro', kind: 'text', phase: 'plain', order: 0, text: '先交给笔杆润色。' },
           { id: 'seg-dm-1', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: 'dm-out-1' },
-          { id: 'seg-legacy', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: 'legacy-out-img' },
+          { id: 'seg-dm-img', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: 'dm-out-img' },
           { id: 'seg-final', kind: 'text', phase: 'plain', order: 3, text: '晨间样帖审过了。' },
         ],
       },
@@ -217,7 +241,7 @@ describe('Kivio action receipts in conversation history', () => {
     )
 
     const outBtn = screen.getByRole('button', { name: '已发消息给 X AI 笔杆' })
-    const legacyImgBtn = screen.getByRole('button', { name: '已发消息给 视觉设计师' })
+    const designBtn = screen.getByRole('button', { name: '已发消息给 视觉设计师' })
     const inMailBtns = screen.getAllByRole('button', { name: '消息来自 邮件管家' })
     const importedBtn = screen.getByRole('button', { name: '消息来自 X AI 笔杆' })
     expect(inMailBtns).toHaveLength(1)
@@ -230,14 +254,14 @@ describe('Kivio action receipts in conversation history', () => {
 
     // Verify emoji and custom image avatars render inside their respective notices
     expect(inMailBtns[0]).toHaveTextContent('📬')
-    expect(legacyImgBtn.querySelector('img')).not.toBeNull()
+    expect(designBtn.querySelector('img')).not.toBeNull()
 
-    // Verify chronological order: intro text -> dm-out-1 -> legacy-out-img -> final answer -> incoming mail
+    // Verify chronological order: intro text -> dm-out-1 -> dm-out-img -> final answer -> incoming mail
     const intro = screen.getByText('先交给笔杆润色。')
     const finalText = screen.getByText('晨间样帖审过了。')
     expect(intro.compareDocumentPosition(outBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(outBtn.compareDocumentPosition(legacyImgBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    expect(legacyImgBtn.compareDocumentPosition(finalText) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(outBtn.compareDocumentPosition(designBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(designBtn.compareDocumentPosition(finalText) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(finalText.compareDocumentPosition(inMailBtns[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(container.querySelectorAll('.kv-timeline-notice')).toHaveLength(4)
   })
@@ -252,6 +276,7 @@ describe('Kivio action receipts in conversation history', () => {
     renderHistory([
       tool('bot_send', { action: 'list' }, { bots: [] }),
       tool('bot_send', { action: 'items', to: 'mail' }, { items: [] }),
+      tool('bot_send', { action: 'chats', to: 'mail' }, { conversations: [{ id: 'conv_mail', title: '收件箱', isHome: true }] }),
       tool('bot_send', { action: 'send', to: '@mail', purpose: 'question', subject: '查信' }, undefined, 'running'),
       {
         id: 'bot-send-err',
@@ -268,6 +293,56 @@ describe('Kivio action receipts in conversation history', () => {
     expect(screen.getByRole('status', { name: '正在发消息给 邮件管家' })).toBeVisible()
     expect(screen.getByRole('status', { name: '未能发消息给 邮件管家' })).toBeVisible()
     expect(screen.getByText('私聊正文不能为空')).toBeVisible()
+  })
+
+  it('folds a failed bot_send retry into Work and renders legacy work_request receipts without receiptKind', () => {
+    setBotsSnapshotLocal({
+      bots: [
+        { ...sampleBaseBot, id: 'bot_xiaod', slug: 'd', name: '小D', avatar: { kind: 'emoji', emoji: '🐸' } },
+      ],
+    })
+    renderHistory([
+      {
+        id: 'bot-send-attempt-1',
+        name: 'bot_send',
+        source: 'native',
+        status: 'error',
+        arguments: JSON.stringify({
+          action: 'send',
+          to: '@d',
+          purpose: 'handoff',
+          subject: '撰写说明',
+          operation_key: 'doc-handoff-1',
+        }),
+        error: 'Automated messages cannot execute slash commands or approve plans',
+      },
+      {
+        id: 'bot-send-attempt-2',
+        name: 'bot_send',
+        source: 'native',
+        status: 'success',
+        arguments: JSON.stringify({
+          action: 'send',
+          to: '@d',
+          purpose: 'handoff',
+          subject: '撰写说明',
+          operation_key: 'doc-handoff-1',
+        }),
+        structured_content: {
+          messageId: 'msg_peer_legacy_1',
+          status: 'queued',
+          purpose: 'handoff',
+          targetConversationId: 'conv_xiaod',
+          toBotId: 'bot_xiaod',
+          toBotName: '小D',
+        },
+      },
+    ], vi.fn(), 'zh')
+
+    expect(screen.queryByRole('status', { name: '未能发消息给 小D' })).toBeNull()
+    expect(document.querySelectorAll('[data-timeline-notice="bot-send"]')).toHaveLength(1)
+    expect(screen.getByText('已发消息给')).toBeVisible()
+    expect(screen.getByText('小D')).toBeVisible()
   })
 
   it('opens the conversation created directly and the conversation returned by a wrapped fork', () => {
@@ -575,5 +650,71 @@ describe('Kivio action receipts in conversation history', () => {
       { run: { id: 'scheduled-run', taskId: 'scheduled-id', status: 'queued' } })])
     expect(screen.getByText('Scheduled task run requested')).toBeVisible()
     expect(screen.queryByRole('button', { name: /Scheduled task run requested/ })).toBeNull()
+  })
+
+  it('renders outgoing work-chat reply notices for both explicit bot_send replies and host-relayed question answers', () => {
+    const openConversation = vi.fn()
+    const messages: ChatMessage[] = [
+      {
+        id: 'msg_peer_q1',
+        role: 'user',
+        timestamp: 1,
+        content: '[工作会话协同请求 · 来自对话「询问助手能力范围」(conv: `conv_work_1`) · 类型：question · 主题：在线确认]\n如果本轮就能回答，请直接给出结论。\n\n<peer_bot_message from="询问助手能力范围">\n请回一句「在线」\n</peer_bot_message>\n\n协作请求 ID：msg_peer_q1。简单问题可直接回答。',
+      },
+      {
+        id: 'ans-auto',
+        role: 'assistant',
+        timestamp: 2,
+        stream_outcome: 'completed',
+        content: '在线',
+      },
+      {
+        id: 'msg_peer_h1',
+        role: 'user',
+        timestamp: 3,
+        content: '[工作会话协同请求 · 来自对话「项目编排分析」(conv: `conv_work_2`) · 类型：handoff · 主题：补充说明]\n这是一项正式移交。\n\n<peer_bot_message from="项目编排分析">\n请整理说明\n</peer_bot_message>\n\n协作请求 ID：msg_peer_h1。调用 bot_send(action=reply)。',
+      },
+      {
+        id: 'ans-explicit',
+        role: 'assistant',
+        timestamp: 4,
+        stream_outcome: 'completed',
+        content: '已完成整理并回传。',
+        tool_calls: [
+          tool('bot_send', { action: 'reply', request_id: 'msg_peer_h1', reply_kind: 'accepted', body: '已接手' }, { status: 'saved', requestId: 'msg_peer_h1', messageId: 'msg_peer_ack', replyKind: 'accepted' }),
+          tool('bot_send', { action: 'reply', request_id: 'msg_peer_h1', reply_kind: 'completed', body: '整理完毕' }, { status: 'saved', requestId: 'msg_peer_h1', messageId: 'msg_peer_done' }),
+        ],
+        segments: [
+          { id: 's-ack', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: 'tool-0' },
+          { id: 's-done', kind: 'tool', phase: 'tool_loop', order: 1, tool_call_id: 'tool-1' },
+          { id: 's-txt', kind: 'text', phase: 'plain', order: 2, text: '已完成整理并回传。' },
+        ],
+      },
+    ]
+    // Ensure tool IDs match segments
+    messages[3].tool_calls![0].id = 'tool-0'
+    messages[3].tool_calls![1].id = 'tool-1'
+
+    render(
+      <MessageList
+        botId="bot-daily"
+        conversationId="conv_daily"
+        messages={messages}
+        onOpenConversation={openConversation}
+      />,
+    )
+
+    const autoReplyBtn = screen.getByRole('button', { name: /已回复对话.*询问助手能力范围/ })
+    expect(autoReplyBtn).toBeVisible()
+    fireEvent.click(autoReplyBtn)
+    expect(openConversation).toHaveBeenCalledWith('conv_work_1', 'msg_peer_q1')
+
+    const explicitReplyBtn = screen.getByRole('button', { name: /已回复对话.*项目编排分析/ })
+    expect(explicitReplyBtn).toBeVisible()
+    fireEvent.click(explicitReplyBtn)
+    expect(openConversation).toHaveBeenCalledWith('conv_work_2', 'msg_peer_done')
+
+    // Silent `accepted` reply must not produce a second timeline notice for msg_peer_h1
+    expect(document.querySelectorAll('[data-timeline-notice="bot-work-reply"]')).toHaveLength(2)
   })
 })

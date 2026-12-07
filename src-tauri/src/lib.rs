@@ -974,6 +974,7 @@ pub fn run() {
             bots::commands::bots_get_snapshot,
             bots::commands::bots_get_peer_request,
             bots::commands::bot_dm_contacts,
+            bots::commands::bot_dm_receiving_topics,
             bots::commands::bot_dm_page,
             bots::commands::bot_dm_retry,
             bots::commands::bot_dm_rebind,

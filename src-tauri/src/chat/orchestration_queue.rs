@@ -2553,6 +2553,14 @@ impl OrchestrationQueue {
                 .iter()
                 .find(|message| message.id == id)
                 .ok_or("The queued message was removed")?;
+            if message.owner == super::orchestration::BOT_EVENT_OWNER
+                && crate::bots::peer::is_retired_relay_prompt(
+                    &message.text,
+                    target.bot_id.is_some(),
+                )
+            {
+                return Err("旧版 Bot 转发已停用".into());
+            }
             if !message.status.is_pending() {
                 return Err("The message is no longer pending".into());
             }
@@ -2575,7 +2583,7 @@ impl OrchestrationQueue {
                 .as_deref()
                 .and_then(|grant| grant.strip_prefix("bot:"))
                 .ok_or("Missing direct message recipient grant")?;
-            crate::bots::direct::validate_binding(target, bot_id)?;
+            crate::bots::routing::validate_binding(target, bot_id)?;
         }
         super::orchestration::authorize_delivery_target(
             app,

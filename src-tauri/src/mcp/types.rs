@@ -1008,6 +1008,10 @@ pub fn native_web_fetch_tool() -> ChatToolDefinition {
 }
 
 pub fn native_automation_tool() -> ChatToolDefinition {
+    let graph_desc = format!(
+        "Complete graph: {{id?, name, enabled, nodes:[{{id,type,data}}], edges:[{{id,source,target,sourceHandle?,targetHandle?}}]}}.\n{}",
+        crate::automation::upsert_schema_hint()
+    );
     ChatToolDefinition {
         id: "native__automation".into(), name: "automation".into(),
         description: "Manage Kivio workflow graphs; use schedule action=create for timed prompts. List first to avoid duplicates. get/set_enabled/run/runs/delete require id; set_enabled also needs enabled. upsert needs a complete automation graph; omit its id to create and positions to auto-layout. Validation errors return allowedNodeTypes and schemaHint. run waits (default 600s, max 1800), then returns runId to poll with runs; delete is permanent.".into(),
@@ -1017,7 +1021,7 @@ pub fn native_automation_tool() -> ChatToolDefinition {
             "properties": {
                 "action": {"type":"string", "enum":["list","get","upsert","set_enabled","run","runs","delete"]},
                 "id": {"type":"string"},
-                "automation": {"type":"object", "description":"Complete graph: {id?, name, enabled, nodes:[{id,type,data}], edges:[{id,source,target,sourceHandle?,targetHandle?}]}."},
+                "automation": {"type":"object", "description": graph_desc},
                 "dry_run": {"type":"boolean", "description":"Validate a complete graph without saving; not for discovering node types."},
                 "enabled": {"type":"boolean"},
                 "input": {"description":"run payload: string or {text,json}; available as {{output}} / {{json.input.*}}."},
@@ -1263,7 +1267,8 @@ mod tests {
     fn present_artifacts_tool_tells_model_to_pass_ids_only() {
         let def = native_present_artifacts_tool();
         assert!(
-            def.description.contains(r#"{"artifact_ids":["art_…"],"mode":"preview"}"#),
+            def.description
+                .contains(r#"{"artifact_ids":["art_…"],"mode":"preview"}"#),
             "{}",
             def.description
         );

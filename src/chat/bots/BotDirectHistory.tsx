@@ -1,19 +1,18 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
-import { ArrowLeft, ArrowLeftRight, Bot, TextQuote } from 'lucide-react'
+import { ArrowLeft, ArrowLeftRight, ArrowUpRight, Bot, TextQuote } from 'lucide-react'
 import { api, isTauriRuntime } from '../../api/tauri'
 import type {
   BotAvatar as BotAvatarType,
   BotDirectMessage,
   BotDirectMessageRef,
   BotSummary,
+  BotReceivingTopic,
 } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
 import { useLang } from '../../components/i18n'
 import { Select } from '../../settings/public/controls'
-import { chatApi } from '../api'
 import { draftKey, updateComposerDraft } from '../composerDraft'
 import { displayConversationTitle } from '../conversationTitle'
-import type { ConversationListItem } from '../types'
 import { BotAvatar } from './BotAvatar'
 import { BotDirectHistoryContext, type BotDirectHistoryTarget } from './botDirectHistoryContext'
 import { botErrorMessage, findBotById, resolveBotByRef, useBotsSnapshot } from './botsStore'
@@ -22,11 +21,12 @@ import './botDirectHistory.css'
 
 const HISTORY_LIMIT = 25
 
-export function BotDirectHistoryProvider({ botId, conversationId, children, onOpen }: {
+export function BotDirectHistoryProvider({ botId, conversationId, children, onOpen, onOpenTopic }: {
   botId: string | null
   conversationId: string | null
   children: ReactNode
   onOpen?: () => void
+  onOpenTopic?: (conversationId: string, messageId: string) => void
 }) {
   const [selection, setSelection] = useState<(BotDirectHistoryTarget & { conversationId: string | null }) | null>(null)
   const returnFocus = useRef<HTMLElement | null>(null)
@@ -48,7 +48,7 @@ export function BotDirectHistoryProvider({ botId, conversationId, children, onOp
       return () => cancelAnimationFrame(frame)
     }
   }, [selection, active])
-  const context = useMemo(() => ({ botId, conversationId, open, active, close }), [botId, conversationId, open, active, close])
+  const context = useMemo(() => ({ botId, conversationId, open, active, close, openTopic: onOpenTopic }), [botId, conversationId, open, active, close, onOpenTopic])
   return <BotDirectHistoryContext.Provider value={context}>{children}</BotDirectHistoryContext.Provider>
 }
 
@@ -76,6 +76,7 @@ function deliveryLabel(message: BotDirectMessage, recipientName: string, zh: boo
     case 'silent': return zh ? '已记录' : 'Recorded'
     case 'delivered': {
       if (message.hasReply) return zh ? '已送达' : 'Delivered'
+      if (message.error) return zh ? '回合执行失败' : 'Turn failed'
       if (message.roundFinished) return zh ? '本轮未答复' : 'No reply this turn'
       return zh ? '已送达，尚无答复' : 'Delivered · Awaiting reply'
     }
@@ -169,9 +170,11 @@ export function BotDirectReceipt({
     return () => { active = false; dispose?.() }
   }, [incoming, currentBotId, botId, peerBotId, messageId])
 
-  const failed = message?.deliveryState === 'failed' || message?.deliveryState === 'needs_topic'
+  const turnFailed = message?.deliveryState === 'delivered' && !message.hasReply && Boolean(message.error)
+  const failed = message?.deliveryState === 'failed' || message?.deliveryState === 'needs_topic' || turnFailed
+  const noReply = message?.deliveryState === 'delivered' && !message.hasReply && Boolean(message.roundFinished)
   const abnormalStatus = message && (
-    failed || message.deliveryState === 'waiting_paused' || message.deliveryState === 'needs_human'
+    failed || noReply || message.deliveryState === 'waiting_paused' || message.deliveryState === 'needs_human'
   )
     ? deliveryLabel(message, name, zh)
     : null
@@ -309,6 +312,7 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
 }) {
   const lang = useLang()
   const zh = lang === 'zh'
+  const history = useContext(BotDirectHistoryContext)
   const { botId, peerBotId, messageId } = target
   const [messages, setMessages] = useState<BotDirectMessage[]>()
   const [error, setError] = useState('')
@@ -338,11 +342,12 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
 
   useEffect(() => {
     let disposed = false
+    const pendingRequest = request
     const subscription = api.onBotDirectMessageChanged(() => { if (!disposed) void load() })
     void subscription.catch(() => {}).then(() => { if (!disposed) void load() })
     return () => {
       disposed = true
-      request.current++
+      pendingRequest.current++
       void subscription.then(unlisten => unlisten()).catch(() => {})
     }
   }, [load])
@@ -377,7 +382,9 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
       const recipient = sent ? peerName : ownerName
       const focused = message.messageId === messageId
       const date = new Date(message.createdAt * 1000)
-      const failed = message.deliveryState === 'needs_topic' || message.deliveryState === 'failed'
+      const turnFailed = message.deliveryState === 'delivered' && !message.hasReply && Boolean(message.error)
+      const failed = message.deliveryState === 'needs_topic' || message.deliveryState === 'failed' || turnFailed
+      const recoverable = failed || Boolean(message.canRetry)
       const kindLabel = kindBadgeLabel(message.kind, zh)
       const showReplyTopic = Boolean(message.replyTo) && Boolean(message.subject)
       return <article
@@ -390,7 +397,7 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
         aria-current={focused ? 'true' : undefined}
         className="kv-bot-direct-message"
         data-sent={sent || undefined}
-        data-recovering={(sent && failed) || undefined}
+        data-recovering={(sent && recoverable) || undefined}
       >
         <span className="kv-bot-direct-avatar" aria-hidden="true">
           {author ? <BotAvatar avatar={author.avatar} color={author.color} size={26} /> : <Bot size={18} />}
@@ -412,9 +419,16 @@ function BotDirectTranscript({ target, owner, peer, ownerName, peerName }: {
             {(sent || message.deliveryState === 'silent') && <p className={failed ? 'mt-2 [overflow-wrap:anywhere] text-xs text-[var(--danger)]' : 'mt-2 text-xs text-[var(--text-muted)]'}>
               {deliveryLabel(message, recipient, zh)}{failed && message.error && ` · ${message.error}`}
             </p>}
-            {sent && failed && (
+            {focused && message.deliveryState === 'delivered' && history?.openTopic
+              && history.conversationId !== message.targetConversationId && (
+              <Button size="sm" variant="ghost" className="mt-1" onClick={() => history.openTopic?.(message.targetConversationId, message.messageId)}>
+                <ArrowUpRight size={13} aria-hidden="true" />
+                {zh ? '打开接收话题' : 'Open receiving topic'}
+              </Button>
+            )}
+            {sent && recoverable && (
               <BotDirectRecovery
-                key={`${message.deliveryState}:${message.bindingVersion}`}
+                key={`${message.deliveryState}:${message.bindingVersion}:${message.roundFinished ? 1 : 0}`}
                 botId={botId}
                 message={message}
                 onChanged={async () => {
@@ -447,7 +461,7 @@ function BotDirectRecovery({ botId, message, onChanged }: {
   const zh = lang === 'zh'
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [topics, setTopics] = useState<ConversationListItem[]>()
+  const [topics, setTopics] = useState<BotReceivingTopic[]>()
   const [topicId, setTopicId] = useState('')
   const [choosing, setChoosing] = useState(false)
   const chooseBtnRef = useRef<HTMLButtonElement>(null)
@@ -475,19 +489,22 @@ function BotDirectRecovery({ botId, message, onChanged }: {
     catch (reason) { setError(botErrorMessage(reason)) }
     finally { setBusy(false) }
   }
-  const options = (topics ?? []).map(topic => ({
-    value: topic.id,
-    label: displayConversationTitle(topic.title, lang) || (zh ? '新对话' : 'New chat'),
-  }))
+  const options = (topics ?? []).map(topic => {
+    const title = displayConversationTitle(topic.title, lang) || (zh ? '新对话' : 'New chat')
+    return {
+      value: topic.id,
+      label: topic.isHome ? `${zh ? '主对话' : 'Home Chat'} · ${title}` : title,
+    }
+  })
+  const canRetry = message.deliveryState === 'failed' || Boolean(message.canRetry)
   return <div className="kv-bot-direct-recovery mt-2.5 flex w-full flex-wrap items-center gap-2 text-left">
-    {message.deliveryState === 'failed' && <Button size="sm" disabled={busy} onClick={() => void run(async () => {
+    {canRetry && <Button size="sm" disabled={busy} onClick={() => void run(async () => {
       await api.botDirectRetry(botId, message.messageId)
       await onChanged()
     })}>{zh ? '重试' : 'Retry'}</Button>}
     {message.deliveryState === 'needs_topic' && !choosing && <Button ref={chooseBtnRef} size="sm" disabled={busy} onClick={() => void run(async () => {
-      const conversations = await chatApi.getBotConversations(message.recipientBotId)
-      const available = conversations.filter(conversation => !conversation.archived && conversation.id !== message.targetConversationId)
-      setTopics(available)
+      const conversations = await api.botDirectReceivingTopics(message.recipientBotId)
+      setTopics(conversations.filter(conversation => conversation.id !== message.targetConversationId))
       focusTarget.current = 'select'
       setChoosing(true)
     })}>{zh ? '选择接收话题' : 'Choose receiving topic'}</Button>}

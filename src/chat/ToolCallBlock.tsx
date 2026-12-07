@@ -45,7 +45,7 @@ export interface ToolCallBlockProps {
   toolCall: ToolCallRecord
   defaultOpen?: boolean
   conversationId?: string | null
-  actionReceipt?: McpActionReceiptData
+  actionReceipt?: McpActionReceiptData | null
 }
 
 interface FileMutationFile {
@@ -2324,7 +2324,7 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
 
 function ToolCallBlockComponent(props: ToolCallBlockProps) {
   const externalAgentId = useContext(ExternalSubagentRuntimeContext)
-  const actionReceipt = props.actionReceipt ?? mcpActionReceipt(props.toolCall)
+  const actionReceipt = props.actionReceipt !== undefined ? props.actionReceipt : mcpActionReceipt(props.toolCall)
   if (actionReceipt) return <McpActionReceipt receipt={actionReceipt} />
   const message = messageFromKivioTool(props.toolCall)
   if (message) {

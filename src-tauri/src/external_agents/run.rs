@@ -125,6 +125,15 @@ pub async fn run_external_cli_slash_command(
     if !is_cli_slash_input(slash_command) {
         return Err("外部 CLI slash 命令必须以 / 开头".to_string());
     }
+    let _bot_activity = conversation
+        .bot_id
+        .as_deref()
+        .map(|bot_id| {
+            crate::bots::service(app)
+                .inner()
+                .begin_activity(bot_id, &conversation.id)
+        })
+        .transpose()?;
     let bot_guard = conversation
         .bot_id
         .as_deref()
@@ -148,7 +157,7 @@ pub async fn run_external_cli_slash_command(
     .await;
     if let Some((bot_id, conv_id)) = bot_guard {
         let ok = matches!(res, Ok(ExternalCliTurnOutcome::Completed));
-        crate::bots::runtime::on_bot_turn_finished(app, &bot_id, &conv_id, None, None, None, ok);
+        crate::bots::runtime::on_bot_turn_finished(app, &bot_id, &conv_id, None, ok);
     }
     res
 }
@@ -5837,19 +5846,34 @@ fn restore_bot_send_receipt(app: &AppHandle, conversation_id: &str, record: &mut
     let Some(input) = record.structured_content.as_mut() else {
         return;
     };
-    if input.pointer("/kivioMcpResult/botDirectMessage").is_some() {
+    if input.pointer("/kivioMcpResult/botDirectMessage").is_some()
+        || input.pointer("/kivioMcpResult/receiptKind").is_some()
+    {
         return;
     }
     let Some(args) = antigravity_mcp_arguments(&record.name, input, "bot_send") else {
         return;
     };
-    let Some(key) = args["operation_key"].as_str() else {
-        return;
-    };
-    if !matches!(args["action"].as_str(), Some("send" | "reply")) {
+    if !matches!(args["action"].as_str(), Some("send" | "reply" | "create")) {
         return;
     }
     let Some(bots) = crate::bots::try_service(app) else {
+        return;
+    };
+    if args["action"].as_str() == Some("reply") {
+        if let Some(request_id) = args["request_id"].as_str() {
+            if let Some(receipt) = crate::bots::peer::restore_work_reply_receipt(
+                app,
+                &bots.store,
+                conversation_id,
+                request_id,
+            ) {
+                input["kivioMcpResult"] = receipt;
+                return;
+            }
+        }
+    }
+    let Some(key) = args["operation_key"].as_str() else {
         return;
     };
     let Some(bot_id) = crate::chat::storage::load_conversation(app, conversation_id)

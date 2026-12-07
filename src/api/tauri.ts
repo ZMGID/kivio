@@ -35,6 +35,7 @@ import type {
   BotItem,
   BotItemDetail,
   BotDirectContact,
+  BotReceivingTopic,
   BotDirectMessagePage,
   BotDirectMessageQuery,
   BotMemoryHistoryEntry,
@@ -2855,6 +2856,7 @@ export const api = {
   onBotPeerChanged: (listener: (requestId: string) => void) =>
     on<string>('bot-peer-changed', listener),
   botDirectContacts: (botId: string) => invoke<BotDirectContact[]>('bot_dm_contacts', { botId }),
+  botDirectReceivingTopics: (botId: string) => invoke<BotReceivingTopic[]>('bot_dm_receiving_topics', { botId }),
   botDirectPage: (query: BotDirectMessageQuery) => invoke<BotDirectMessagePage>('bot_dm_page', { ...query }),
   botDirectRetry: (botId: string, messageId: string) => invoke('bot_dm_retry', { botId, messageId }),
   botDirectRebind: (botId: string, messageId: string, conversationId: string, bindingVersion: number) =>
@@ -2871,8 +2873,8 @@ export const api = {
     invoke<BotSummary>('bots_update', { botId, patch }),
   botsReorder: (orderedIds: string[]) =>
     invoke<BotsSnapshot>('bots_reorder', { orderedIds }),
-  botsDelete: (botId: string, deleteHomeFolder = false) =>
-    invoke<{ success: boolean }>('bots_delete', { botId, deleteHomeFolder }),
+  botsDelete: (botId: string) =>
+    invoke<{ success: boolean }>('bots_delete', { botId, deleteHomeFolder: true }),
   botsReadHomeDoc: (botId: string, fileName: 'SOUL.md' | 'MEMORY.md') =>
     invoke<BotHomeDocument>('bots_read_home_doc', { botId, fileName }),
   botsWriteHomeDoc: (

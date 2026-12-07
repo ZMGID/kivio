@@ -11,13 +11,15 @@ use crate::mcp::types::{ChatToolDefinition, McpToolCallResult};
 
 use super::items::{self, SaveBotItemArgs};
 use super::peer::{self, PeerReplyKind, PeerSendArgs};
-use super::types::{BotItemLinkKind, BotItemQuestion, BotItemStatus};
+use super::routing::SendDestination;
+use super::templates::builtin_templates;
+use super::types::{BotCreateInput, BotItemLinkKind, BotItemQuestion, BotItemStatus, BotSummary};
 
 pub const BOT_ITEMS_TOOL: &str = "bot_items";
 pub const BOT_MEMORY_FORGET_TOOL: &str = "bot_memory_forget";
 pub const BOT_SEND_TOOL: &str = "bot_send";
 
-pub const CLI_BOT_TOOLS_HINT: &str = "You have Bot & workflow tools on Kivio-server (use `tool_search` then `tool_call`): `bot_items` (manage your Items board: list, get, save, comment, link with delegation/schedule/automation/url/file), `bot_memory_forget` (authorize removing outdated lines from MEMORY.md), `bot_send` (list or inspect peer Bots' items, or send a question, handoff or silent item note, or explicitly reply to a private message with reply_to, kind and body; reuse operation_key on retries), and `automation` (list, get, upsert, set_enabled, run, runs, delete canvas automations).";
+pub const CLI_BOT_TOOLS_HINT: &str = "You have Bot & workflow tools on Kivio-server (use `tool_search` then `tool_call`): `bot_items` (manage your Items board: list, get, save, comment, link with delegation/schedule/automation/url/file), `bot_memory_forget` (authorize removing outdated lines from MEMORY.md), `bot_send` (list Bots, inspect templates, create a new Bot and optionally dispatch initial work immediately, inspect chats/items, send a question/handoff/silent item note, or explicitly reply to a private message with reply_to, kind and body; reuse operation_key on retries), and `automation` (list, get, upsert, set_enabled, run, runs, delete canvas automations). When referring to a Bot in user-facing replies, write `@BotName` directly without internal `@slug` or `id` in parentheses.";
 
 pub fn is_bot_tool_name(name: &str) -> bool {
     matches!(
@@ -30,9 +32,33 @@ fn has_any_bots(app: &AppHandle) -> bool {
     super::try_service(app).is_some_and(|bots| bots.store.has_any_bots())
 }
 
+fn can_mount_ordinary_bot_send(app: &AppHandle, conversation_id: &str) -> bool {
+    let Some(bots) = super::try_service(app) else {
+        return false;
+    };
+    if bots.store.has_any_bots() {
+        return true;
+    }
+    if conversation_id.starts_with("conv_auto_") {
+        return false;
+    }
+    crate::chat::storage::load_conversation(app, conversation_id)
+        .is_ok_and(|conv| !conv.agent_runtime.is_chat())
+}
+
+pub fn has_create_initial_task(arguments: &Value) -> bool {
+    arguments["action"].as_str() == Some("create")
+        && (arguments["task"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            || arguments["body"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()))
+}
+
 /// Appends Bot tools for a conversation:
 /// - Bot conversations (`bot_id.is_some()`): `bot_items`, `bot_memory_forget` (unless `plan_mode`), and `bot_send`.
-/// - Ordinary conversations (`bot_id.is_none()`): `bot_send` when at least 1 Bot exists in Kivio (0 tools when no Bots exist).
+/// - Ordinary Agent conversations (`bot_id.is_none()`): `bot_send` whenever `Bots` service is active (even when 0 Bots exist, so the model can inspect templates or create the first Bot); pure `Chat` / headless workflow mounts `bot_send` when at least 1 Bot exists.
 /// - In `plan_mode`, tools with read-only actions are stamped `restrict_to_read_only_calls("plan")`.
 pub fn append_tools(
     app: &AppHandle,
@@ -55,7 +81,7 @@ pub fn append_tools(
             send_def.restrict_to_read_only_calls("plan");
         }
         tools.push(send_def);
-    } else if has_any_bots(app) {
+    } else if can_mount_ordinary_bot_send(app, conversation_id) {
         let mut send_def = bot_send_definition();
         if plan_mode {
             send_def.restrict_to_read_only_calls("plan");
@@ -71,13 +97,22 @@ pub fn is_read_only_bot_tool_call(name: &str, arguments: &Value) -> bool {
         .unwrap_or_default();
     match name {
         BOT_ITEMS_TOOL => matches!(action, "list" | "get"),
-        BOT_SEND_TOOL => matches!(action, "list" | "items"),
+        BOT_SEND_TOOL => matches!(action, "list" | "templates" | "items" | "chats"),
         _ => false,
     }
 }
 
+pub fn mcp_bot_send_definition() -> Value {
+    let def = bot_send_definition();
+    json!({
+        "name": def.name,
+        "description": def.description,
+        "inputSchema": def.input_schema,
+    })
+}
+
 /// MCP searchable JSON definitions for `Kivio-server` (full suite for Bot chats; `bot_send` for
-/// ordinary CLI sessions whenever at least 1 Kivio Bot exists).
+/// writable ordinary CLI sessions even when 0 Bots exist, or read-only sessions when Bots exist).
 pub fn mcp_definitions_for_conversation(
     app: &AppHandle,
     conversation_id: &str,
@@ -91,7 +126,7 @@ pub fn mcp_definitions_for_conversation(
             defs.push(bot_memory_forget_definition());
         }
         defs.push(bot_send_definition());
-    } else if has_any_bots(app) {
+    } else if super::try_service(app).is_some() && (writable || has_any_bots(app)) {
         defs.push(bot_send_definition());
     }
     defs.into_iter()
@@ -224,7 +259,7 @@ pub fn bot_send_definition() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__bot_send".into(),
         name: BOT_SEND_TOOL.into(),
-        description: "数字员工协作。list 查看 Bot 名录；items 查看对方事项；send 提问、移交或写入静默事项备注；两位 Bot 私聊用 reply_to、kind、body 显式回复或更正。每次发信使用独立 operation_key，重试复用原键。旧协作请求用 request_id、reply_kind 回报。".into(),
+        description: "管理与协作数字员工（Bots）。templates 查看内置模板；create 新建持久数字员工（可传入 task 或 body 跳过破冰直接派活开干，默认跟随全局聊天默认大脑，也可指定 agent/model）；list 查看名录；chats 查询可用话题；items 查看对方事项；send 向已有 Bot 发信（默认主对话，可指定已有话题、事项或新建话题；status 只写事项备注）；两位 Bot 私聊用 reply_to、kind、body 显式回复或更正。每次发信使用独立 operation_key，重试复用原键。工作会话咨询请求用 request_id、reply_kind 回报。".into(),
         source: "native".into(),
         server_id: None,
         server_name: Some("Kivio".into()),
@@ -233,11 +268,50 @@ pub fn bot_send_definition() -> ChatToolDefinition {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "items", "send", "reply"]
+                    "enum": ["list", "templates", "create", "items", "chats", "send", "reply"]
+                },
+                "name": {
+                    "type": "string",
+                    "maxLength": 64,
+                    "description": "action=create 时必填：新建 Bot 的显示名称（不可与已有 Bot 重名）。"
+                },
+                "role": {
+                    "type": "string",
+                    "maxLength": 4000,
+                    "description": "action=create 时可选：Bot 的职责定位与工作方式说明，用于生成初始 SOUL.md。"
+                },
+                "template_id": {
+                    "type": "string",
+                    "description": "action=create 时可选：内置模板 ID（可先用 action=templates 查询）。"
+                },
+                "include_schedules": {
+                    "type": "boolean",
+                    "description": "action=create 且指定 template_id 时是否创建默认关闭的预置定时任务，默认 true。"
+                },
+                "agent": {
+                    "type": "string",
+                    "description": "action=create 时可选：底层大脑运行时（\"kivio\" 或已启用的本地 CLI 如 \"claude\"、\"codex\" 等）。省略则默认跟随全局聊天默认大脑。"
+                },
+                "provider_id": {
+                    "type": "string",
+                    "description": "action=create 时可选：指定模型服务商 ID。"
+                },
+                "model": {
+                    "type": "string",
+                    "description": "action=create 时可选：指定模型 ID。"
+                },
+                "reasoning": {
+                    "type": "string",
+                    "description": "action=create 时可选：指定思考/推理档位。"
+                },
+                "task": {
+                    "type": "string",
+                    "maxLength": 8000,
+                    "description": "action=create 时可选：创建后立即交给新 Bot 执行的首项任务说明（与 body 等效；传入后跳过首轮只打招呼破冰，直接写好 SOUL.md 并派活开干）。"
                 },
                 "to": {
                     "type": "string",
-                    "description": "action=items 或 action=send 时的目标 Bot 名称、@slug 或 ID。"
+                    "description": "action=items、chats 或 send 时的目标 Bot 名称、@slug 或 ID。"
                 },
                 "include_closed": {
                     "type": "boolean",
@@ -246,7 +320,7 @@ pub fn bot_send_definition() -> ChatToolDefinition {
                 "purpose": {
                     "type": "string",
                     "enum": ["question", "handoff", "status"],
-                    "description": "question=提问并在对方回复后自动唤醒本对话；handoff=将已完成的前置结论与后续任务正式移交对方接手；status=仅记录状态备注不唤醒对方。"
+                    "description": "question=提问并在对方回复后自动唤醒本对话；handoff=将已完成的前置结论与后续任务正式移交对方接手（create 附带初始任务时默认 handoff）；status=仅记录状态备注不唤醒对方。"
                 },
                 "subject": { "type": "string", "maxLength": 160 },
                 "body": { "type": "string", "maxLength": 8000 },
@@ -255,18 +329,22 @@ pub fn bot_send_definition() -> ChatToolDefinition {
                     "minimum": 1,
                     "description": "status 必填，写入该事项备注。question 或 handoff 可指定事项，投递到负责该事项的对话。"
                 },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "question 或 handoff 的已有接收话题 ID，从 action=chats 查询。与 item_number、new_topic 互斥。"
+                },
                 "new_topic": {
                     "type": "boolean",
-                    "description": "可选：purpose=handoff 时是否在对方名下新建独立子话题会话，默认 false（发往对方主对话）。"
+                    "description": "question、handoff 或带初始任务的 create 可以新建对方的独立子话题。省略目的地时发往主对话。"
                 },
                 "operation_key": { "type": "string", "description": "本次显式操作的唯一键。重试必用原键，新消息须用新键；无键且结果不明时请先查回执。" },
                 "reply_to": { "type": "string", "description":"要回复或更正的私聊消息 ID。" },
                 "kind": { "type": "string", "enum": ["follow_up", "answer", "correction", "blocked", "progress", "acknowledged", "completed"] },
-                "request_id": { "type": "string", "description": "旧协作请求 ID。" },
+                "request_id": { "type": "string", "description": "工作会话咨询请求 ID。" },
                 "reply_kind": {
                     "type": "string",
                     "enum": ["accepted", "progress", "needs_input", "completed", "failed"],
-                    "description": "reply 时必填。accepted、progress 静默更新；其余回传并唤醒发起对话。"
+                    "description": "回复工作会话咨询时必填。accepted、progress 静默更新；其余回传并唤醒发起对话。"
                 }
             },
             "required": ["action"]
@@ -324,10 +402,10 @@ pub fn call_native_bot_send<'a>(
     Box::pin(async move {
         if !is_read_only_bot_tool_call(BOT_SEND_TOOL, &arguments) {
             if ctx.depth > 0 {
-                return Err("子代理不能使用父 Bot 的身份发信".into());
+                return Err("子代理不能创建 Bot 或使用父会话身份发信".into());
             }
             if ctx.plan_state.mode == crate::chat::types::AgentPlanMode::Plan {
-                return Err("当前执行为只读计划模式，无法发信".into());
+                return Err("当前执行为只读计划模式，无法创建 Bot 或发信".into());
             }
         }
         if let (Some(call), Some(args)) = (&ctx.tool_call_id, arguments.as_object_mut()) {
@@ -398,6 +476,24 @@ struct MemoryForgetArgs {
 pub(super) struct BotSendCallArgs {
     pub(super) action: String,
     #[serde(default)]
+    pub(super) name: Option<String>,
+    #[serde(default, alias = "soul", alias = "bot_purpose")]
+    pub(super) role: Option<String>,
+    #[serde(default, alias = "templateId")]
+    pub(super) template_id: Option<String>,
+    #[serde(default, alias = "includeSchedules")]
+    pub(super) include_schedules: Option<bool>,
+    #[serde(default)]
+    pub(super) agent: Option<String>,
+    #[serde(default, alias = "providerId")]
+    pub(super) provider_id: Option<String>,
+    #[serde(default)]
+    pub(super) model: Option<String>,
+    #[serde(default)]
+    pub(super) reasoning: Option<String>,
+    #[serde(default)]
+    pub(super) task: Option<String>,
+    #[serde(default)]
     pub(super) to: Option<String>,
     #[serde(default)]
     pub(super) include_closed: Option<bool>,
@@ -409,6 +505,7 @@ pub(super) struct BotSendCallArgs {
     pub(super) body: Option<String>,
     #[serde(default)]
     pub(super) item_number: Option<i64>,
+    conversation_id: Option<String>,
     #[serde(default)]
     pub(super) new_topic: Option<bool>,
     #[serde(default)]
@@ -421,8 +518,29 @@ pub(super) struct BotSendCallArgs {
 }
 
 impl BotSendCallArgs {
+    pub(super) fn destination(&self) -> Result<SendDestination, String> {
+        SendDestination::from_args(
+            self.conversation_id.as_deref(),
+            self.item_number,
+            self.new_topic.unwrap_or(false),
+        )
+    }
+
+    fn initial_task_body(&self) -> Option<&str> {
+        self.task
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.body
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
     fn parse(input: &Value) -> Result<Self, String> {
-        if matches!(input["action"].as_str(), Some("send" | "reply"))
+        if matches!(input["action"].as_str(), Some("send" | "reply" | "create"))
             && [
                 "from",
                 "sender",
@@ -440,8 +558,167 @@ impl BotSendCallArgs {
         {
             return Err("发件身份和来源话题由宿主确定，不能在 bot_send 参数中指定".into());
         }
-        serde_json::from_value(input.clone()).map_err(|e| format!("bot_send 参数格式错误: {e}"))
+        let args: Self = serde_json::from_value(input.clone())
+            .map_err(|e| format!("bot_send 参数格式错误: {e}"))?;
+        if args.action == "reply"
+            && (args.conversation_id.is_some()
+                || args.item_number.is_some()
+                || args.new_topic == Some(true))
+        {
+            return Err("回复沿原往来投递，接收话题请在私聊中重新选择".into());
+        }
+        if args.action == "create" && (args.conversation_id.is_some() || args.item_number.is_some())
+        {
+            return Err(
+                "新建 Bot 尚无历史话题或事项，初始任务默认发往主对话（或设 new_topic=true）".into(),
+            );
+        }
+        Ok(args)
     }
+}
+
+fn templates_list_json() -> Value {
+    let entries: Vec<Value> = builtin_templates()
+        .into_iter()
+        .map(|tpl| {
+            json!({
+                "id": tpl.id,
+                "category": tpl.category,
+                "name": tpl.name,
+                "line": tpl.line,
+                "purpose": tpl.purpose,
+                "skills": tpl.skills.into_iter().map(|s| json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "line": s.line,
+                })).collect::<Vec<_>>(),
+                "schedules": tpl.schedules.into_iter().map(|s| json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "whenLabel": s.when_label,
+                    "whatLabel": s.what_label,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({ "templates": entries })
+}
+
+fn derive_task_subject(task_body: &str, bot_name: &str) -> String {
+    let first_line = task_body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if first_line.is_empty() {
+        return format!("{bot_name} 首项任务");
+    }
+    let mut chars = first_line.chars();
+    let head: String = chars.by_ref().take(60).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn prepare_create_initial_task(
+    args: &BotSendCallArgs,
+    bot_name: &str,
+) -> Result<Option<(String, String, String, SendDestination)>, String> {
+    let Some(raw_body) = args.initial_task_body() else {
+        return Ok(None);
+    };
+    let delivery_purpose = match args
+        .purpose
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("handoff") => "handoff".to_string(),
+        Some("question") => "question".to_string(),
+        Some(other) => {
+            return Err(format!(
+                "create 附带初始任务时 purpose 仅支持 handoff 或 question，收到: {other}"
+            ));
+        }
+    };
+    let subject = args
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| derive_task_subject(raw_body, bot_name));
+    let destination = if args.new_topic.unwrap_or(false) {
+        SendDestination::NewTopic
+    } else {
+        SendDestination::Home
+    };
+    crate::chat::orchestration_queue::OrchestrationQueue::validate_submission(raw_body, None)?;
+    crate::chat::commands::send::validate_automation_prompt(raw_body)?;
+    Ok(Some((
+        delivery_purpose,
+        subject,
+        raw_body.to_string(),
+        destination,
+    )))
+}
+
+fn build_bot_created_receipt(summary: &BotSummary, delivery: Option<Value>) -> Value {
+    let runtime_agent = if summary.bot.runtime.follow_default {
+        "default"
+    } else if summary.bot.runtime.agent_runtime.is_external() {
+        summary
+            .bot
+            .runtime
+            .agent_runtime
+            .external_agent_id
+            .as_deref()
+            .unwrap_or("kivio")
+    } else {
+        "kivio"
+    };
+    let mut out = json!({
+        "receiptKind": "bot_created",
+        "status": if delivery.is_some() { "created_and_dispatched" } else { "created" },
+        "bot": {
+            "id": summary.bot.id,
+            "slug": summary.bot.slug,
+            "name": summary.bot.name,
+            "avatar": summary.bot.avatar,
+            "color": summary.bot.color,
+            "homePath": summary.home_path,
+            "homeConversationId": summary.bot.home_conversation_id,
+            "templateId": summary.bot.template_id,
+            "soulSummary": summary.soul_summary,
+            "followDefaultRuntime": summary.bot.runtime.follow_default,
+            "agent": runtime_agent,
+        },
+    });
+    if let Some(delivery_val) = delivery {
+        if let Some(obj) = out.as_object_mut() {
+            for key in [
+                "botDirectMessage",
+                "messageId",
+                "threadId",
+                "message_id",
+                "thread_id",
+                "toBotId",
+                "toBotName",
+                "fromBotName",
+                "targetConversationId",
+                "deliveryState",
+                "subject",
+            ] {
+                if let Some(v) = delivery_val.get(key) {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+            obj.insert("delivery".to_string(), delivery_val);
+        }
+    }
+    out
 }
 
 /// Shared execution entrypoint for both built-in runtime and `Kivio-server` MCP.
@@ -452,28 +729,29 @@ pub async fn execute_bot_tool(
     arguments: &Value,
 ) -> Result<Value, String> {
     let bots = super::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
-    let (loaded_conv, caller_bot) =
-        if let Some((bot_id, _)) = crate::automation::parse_bot_conversation_id(conversation_id) {
-            (None, Some(bots.store.get_bot(bot_id)?))
-        } else {
-            let conv = crate::chat::storage::load_conversation(app, conversation_id)?;
-            let in_plan_mode = !conv.agent_runtime.is_chat()
-                && conv.agent_plan_state.mode == crate::chat::types::AgentPlanMode::Plan;
-            if in_plan_mode && !is_read_only_bot_tool_call(tool_name, arguments) {
-                return Err(
-                    "当前对话处于只读计划模式（Plan），仅允许调用 list / get / items 查询操作"
+    let (loaded_conv, caller_bot) = if let Some((bot_id, _)) =
+        crate::automation::parse_bot_conversation_id(conversation_id)
+    {
+        (None, Some(bots.store.get_bot(bot_id)?))
+    } else {
+        let conv = crate::chat::storage::load_conversation(app, conversation_id)?;
+        let in_plan_mode = !conv.agent_runtime.is_chat()
+            && conv.agent_plan_state.mode == crate::chat::types::AgentPlanMode::Plan;
+        if in_plan_mode && !is_read_only_bot_tool_call(tool_name, arguments) {
+            return Err(
+                    "当前对话处于只读计划模式（Plan），仅允许调用 list / templates / get / items / chats 查询操作"
                         .to_string(),
                 );
-            }
-            let bot = conv
-                .bot_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(|id| bots.store.get_bot(id))
-                .transpose()?;
-            (Some(conv), bot)
-        };
+        }
+        let bot = conv
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| bots.store.get_bot(id))
+            .transpose()?;
+        (Some(conv), bot)
+    };
     let is_headless_automation = crate::automation::parse_bot_conversation_id(conversation_id)
         .is_some()
         || conversation_id.starts_with("conv_auto_");
@@ -623,12 +901,7 @@ pub async fn execute_bot_tool(
                 {
                     return Err("无头工作流缺少当前 Bot 的执行授权".into());
                 }
-                let direct_reply = args.action == "reply"
-                    && (args.reply_to.is_some()
-                        || args
-                            .request_id
-                            .as_deref()
-                            .is_some_and(|id| id.starts_with(super::direct::PREFIX)));
+                let direct_reply = args.action == "reply" && args.reply_to.is_some();
                 if direct_reply
                     || (args.action == "send"
                         && caller_bot.is_some()
@@ -655,6 +928,185 @@ pub async fn execute_bot_tool(
                 }
             }
             match args.action.as_str() {
+                "templates" => Ok(templates_list_json()),
+                "create" => {
+                    if is_headless_automation {
+                        return Err("无头自动化工作流运行中不能自动创建新 Bot".into());
+                    }
+                    let conv = loaded_conv
+                        .as_ref()
+                        .ok_or_else(|| "缺少发起创建的会话上下文".to_string())?;
+                    if let (Some(caller), Some(op_key)) = (
+                        caller_bot.as_ref(),
+                        args.operation_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                    ) {
+                        if let Some(existing_msg) = bots.store.direct_operation_receipt(
+                            conversation_id,
+                            &caller.id,
+                            op_key,
+                        )? {
+                            let snap = bots.store.snapshot()?;
+                            if let Some(summary) = snap
+                                .bots
+                                .into_iter()
+                                .find(|s| s.bot.id == existing_msg.to_bot_id)
+                            {
+                                let receipt = super::direct::receipt(&bots.store, &existing_msg)?;
+                                return Ok(build_bot_created_receipt(&summary, Some(receipt)));
+                            }
+                        }
+                    }
+
+                    let raw_name = args
+                        .name
+                        .as_deref()
+                        .ok_or_else(|| "bot_send(action=\"create\") 需要传入 name".to_string())?;
+                    let normalized_name = bots.store.validate_new_bot_name(raw_name)?;
+                    let template_id = args
+                        .template_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(ref tid) = template_id {
+                        if super::templates::find_template(tid).is_none() {
+                            return Err(format!("未知的 Bot 模板: {tid}"));
+                        }
+                    }
+                    let initial_task = prepare_create_initial_task(&args, &normalized_name)?;
+                    let runtime_selection =
+                        crate::chat::orchestration::resolve_bot_runtime_for_conversation(
+                            app,
+                            conv,
+                            args.agent.as_deref(),
+                            args.provider_id.as_deref(),
+                            args.model.as_deref(),
+                            args.reasoning.as_deref(),
+                            arguments,
+                        )
+                        .await?;
+
+                    let explicit_role = args
+                        .role
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let effective_role = match (&explicit_role, &template_id, initial_task.as_ref())
+                    {
+                        (Some(r), _, _) => Some(r.clone()),
+                        (None, None, Some((_, subj, _, _))) => {
+                            Some(format!("负责处理与持续跟进：{subj}"))
+                        }
+                        _ => None,
+                    };
+
+                    let (summary, _home_conv) = super::create_bot_and_home_chat_with_kickoff(
+                        app,
+                        BotCreateInput {
+                            name: normalized_name,
+                            purpose: effective_role,
+                            template_id,
+                            include_schedules: args.include_schedules,
+                            runtime: Some(runtime_selection),
+                            ..Default::default()
+                        },
+                        initial_task.is_none(),
+                    )
+                    .await?;
+
+                    let delivery_receipt = if let Some((
+                        delivery_purpose,
+                        subject,
+                        body,
+                        destination,
+                    )) = initial_task
+                    {
+                        if let Some(caller) = caller_bot.as_ref() {
+                            let last_user = conv.messages.iter().rev().find(|m| m.role == "user");
+                            let selected = last_user.and_then(|m| m.bot_direct_reply_to.as_deref());
+                            let causal = last_user
+                                .and_then(|m| m.bot_direct_message.as_ref())
+                                .and_then(|reference| reference["messageId"].as_str());
+                            let direct_args = BotSendCallArgs {
+                                action: "send".to_string(),
+                                name: None,
+                                role: None,
+                                template_id: None,
+                                include_schedules: None,
+                                agent: None,
+                                provider_id: None,
+                                model: None,
+                                reasoning: None,
+                                task: None,
+                                to: Some(summary.bot.id.clone()),
+                                include_closed: None,
+                                purpose: Some(delivery_purpose),
+                                subject: Some(subject),
+                                body: Some(body),
+                                item_number: None,
+                                conversation_id: None,
+                                new_topic: args.new_topic,
+                                request_id: None,
+                                reply_kind: None,
+                                reply_to: None,
+                                kind: None,
+                                operation_key: args.operation_key.clone(),
+                            };
+                            Some(
+                                super::direct::write(
+                                    app,
+                                    caller,
+                                    conversation_id,
+                                    false,
+                                    causal,
+                                    selected,
+                                    &direct_args,
+                                )
+                                .await?,
+                            )
+                        } else {
+                            let triggering_msg_id = conv
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == "user")
+                                .map(|m| m.id.clone());
+                            let from_label = {
+                                let t = conv.title.trim();
+                                (!t.is_empty()
+                                    && t
+                                        != crate::chat::commands::title::PLACEHOLDER_CONVERSATION_TITLE)
+                                    .then(|| t.to_string())
+                            };
+                            let receipt = peer::dispatch_peer_send(
+                                app,
+                                &bots.store,
+                                PeerSendArgs {
+                                    from_bot_id: None,
+                                    from_label,
+                                    from_conversation_id: conversation_id.to_string(),
+                                    triggering_message_id: triggering_msg_id,
+                                    to_target: summary.bot.id.clone(),
+                                    purpose: delivery_purpose,
+                                    subject,
+                                    body,
+                                    destination,
+                                },
+                            )
+                            .await?;
+                            super::emit_changed(app);
+                            Some(serde_json::to_value(receipt).map_err(|e| e.to_string())?)
+                        }
+                    } else {
+                        None
+                    };
+
+                    Ok(build_bot_created_receipt(&summary, delivery_receipt))
+                }
                 "list" => {
                     let caller_id = caller_bot.as_ref().map(|b| b.id.as_str());
                     let snapshot = bots.store.snapshot()?;
@@ -673,10 +1125,23 @@ pub async fn execute_bot_tool(
                                 "needsYouCount": s.needs_you_count,
                                 "workingCount": s.working_count,
                                 "waitingCount": s.waiting_count,
+                                "replyingNow": !bots.active_conversations(&s.bot.id).is_empty(),
                             })
                         })
                         .collect();
                     Ok(json!({ "bots": entries }))
+                }
+                "chats" => {
+                    let to = args.to.as_deref().ok_or("bot_send(action=chats) 需要 to")?;
+                    let target = bots
+                        .store
+                        .find_bot_by_name_or_id(to)
+                        .ok_or_else(|| format!("找不到目标 Bot「{}」", to.trim()))?;
+                    let conversations = super::routing::list_topics(app, &target).await?;
+                    Ok(json!({
+                        "bot": { "id": target.id, "name": target.name, "paused": target.paused },
+                        "conversations": conversations,
+                    }))
                 }
                 "items" => {
                     let to_target = args
@@ -707,7 +1172,7 @@ pub async fn execute_bot_tool(
                     let kind: PeerReplyKind = serde_json::from_value(json!(args
                         .reply_kind
                         .ok_or("reply 需要 reply_kind")?))
-                    .map_err(|_| "未知的旧协作回复类型")?;
+                    .map_err(|_| "未知的工作会话咨询回复类型")?;
                     let body = args.body.as_deref().ok_or("reply 需要 body")?;
                     let message_id = peer::record_peer_reply(
                         &bots.store,
@@ -718,11 +1183,16 @@ pub async fn execute_bot_tool(
                         body,
                     )?;
                     peer::notify_changed(app, request_id);
-                    Ok(
-                        json!({ "status": "saved", "requestId": request_id, "messageId": message_id }),
-                    )
+                    Ok(peer::build_work_reply_receipt(
+                        app,
+                        &bots.store,
+                        request_id,
+                        &message_id,
+                        kind.as_str(),
+                    ))
                 }
                 "send" => {
+                    let destination = args.destination()?;
                     let to_target = args
                         .to
                         .ok_or_else(|| "bot_send(action=\"send\") 需要传入 to".to_string())?;
@@ -773,8 +1243,7 @@ pub async fn execute_bot_tool(
                             purpose,
                             subject,
                             body,
-                            item_number: args.item_number,
-                            new_topic: args.new_topic.unwrap_or(false),
+                            destination,
                         },
                     )
                     .await?;
@@ -788,11 +1257,262 @@ pub async fn execute_bot_tool(
     }
 }
 
+/// Execution entrypoint for Voice Orchestrator (`Caller::Voice`) calling `bot_send`.
+pub async fn execute_voice_bot_tool(app: &AppHandle, arguments: &Value) -> Result<Value, String> {
+    let bots = super::try_service(app).ok_or_else(|| "Bots 服务尚未初始化".to_string())?;
+    let args = BotSendCallArgs::parse(arguments)?;
+    match args.action.as_str() {
+        "templates" => Ok(templates_list_json()),
+        "list" => {
+            let snapshot = bots.store.snapshot()?;
+            let entries: Vec<Value> = snapshot
+                .bots
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "id": s.bot.id,
+                        "slug": s.bot.slug,
+                        "name": s.bot.name,
+                        "paused": s.bot.paused,
+                        "soulSummary": s.soul_summary,
+                        "homeConversationId": s.bot.home_conversation_id,
+                        "needsYouCount": s.needs_you_count,
+                        "workingCount": s.working_count,
+                        "waitingCount": s.waiting_count,
+                        "replyingNow": !bots.active_conversations(&s.bot.id).is_empty(),
+                    })
+                })
+                .collect();
+            Ok(json!({ "bots": entries }))
+        }
+        "chats" => {
+            let to = args.to.as_deref().ok_or("bot_send(action=chats) 需要 to")?;
+            let target = bots
+                .store
+                .find_bot_by_name_or_id(to)
+                .ok_or_else(|| format!("找不到目标 Bot「{}」", to.trim()))?;
+            let conversations = super::routing::list_topics(app, &target).await?;
+            Ok(json!({
+                "bot": { "id": target.id, "name": target.name, "paused": target.paused },
+                "conversations": conversations,
+            }))
+        }
+        "items" => {
+            let to_target = args
+                .to
+                .ok_or_else(|| "bot_send(action=\"items\") 需要传入 to".to_string())?;
+            let target = bots
+                .store
+                .find_bot_by_name_or_id(&to_target)
+                .ok_or_else(|| format!("找不到目标 Bot「{}」", to_target.trim()))?;
+            let list = items::list_items(
+                &bots.store,
+                &target.id,
+                args.include_closed.unwrap_or(false),
+            )?;
+            Ok(json!({
+                "bot": {
+                    "id": target.id,
+                    "slug": target.slug,
+                    "name": target.name,
+                    "paused": target.paused,
+                },
+                "items": list,
+            }))
+        }
+        "create" => {
+            let raw_name = args
+                .name
+                .as_deref()
+                .ok_or_else(|| "bot_send(action=\"create\") 需要传入 name".to_string())?;
+            let normalized_name = bots.store.validate_new_bot_name(raw_name)?;
+            let template_id = args
+                .template_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref tid) = template_id {
+                if super::templates::find_template(tid).is_none() {
+                    return Err(format!("未知的 Bot 模板: {tid}"));
+                }
+            }
+            let initial_task = prepare_create_initial_task(&args, &normalized_name)?;
+            let runtime_selection = crate::chat::orchestration::resolve_bot_runtime_for_voice(
+                app,
+                args.agent.as_deref(),
+                args.provider_id.as_deref(),
+                args.model.as_deref(),
+                args.reasoning.as_deref(),
+            )
+            .await?;
+
+            let explicit_role = args
+                .role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let effective_role = match (&explicit_role, &template_id, initial_task.as_ref()) {
+                (Some(r), _, _) => Some(r.clone()),
+                (None, None, Some((_, subj, _, _))) => Some(format!("负责处理与持续跟进：{subj}")),
+                _ => None,
+            };
+
+            let (summary, _home_conv) = super::create_bot_and_home_chat_with_kickoff(
+                app,
+                BotCreateInput {
+                    name: normalized_name,
+                    purpose: effective_role,
+                    template_id,
+                    include_schedules: args.include_schedules,
+                    runtime: Some(runtime_selection),
+                    ..Default::default()
+                },
+                initial_task.is_none(),
+            )
+            .await?;
+
+            let delivery_receipt =
+                if let Some((_purpose, subject, body, destination)) = initial_task {
+                    let route = super::routing::resolve_destination(
+                        app,
+                        &bots.store,
+                        &summary.bot.id,
+                        &destination,
+                        &subject,
+                    )
+                    .await?;
+                    let prompt = format!("【{subject}】\n\n{body}");
+                    Some(
+                        crate::chat::orchestration::enqueue_voice_to_bot_conversation(
+                            app,
+                            &route.conversation_id,
+                            &prompt,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+            Ok(build_bot_created_receipt(&summary, delivery_receipt))
+        }
+        "send" => {
+            let destination = args.destination()?;
+            let to_target = args
+                .to
+                .ok_or_else(|| "bot_send(action=\"send\") 需要传入 to".to_string())?;
+            let purpose = args
+                .purpose
+                .ok_or_else(|| "bot_send(action=\"send\") 需要传入 purpose".to_string())?;
+            let subject = args
+                .subject
+                .ok_or_else(|| "bot_send(action=\"send\") 需要传入 subject".to_string())?;
+            let body = args
+                .body
+                .ok_or_else(|| "bot_send(action=\"send\") 需要传入 body".to_string())?;
+            let target = bots
+                .store
+                .find_bot_by_name_or_id(&to_target)
+                .ok_or_else(|| format!("找不到目标 Bot「{}」", to_target.trim()))?;
+            if target.paused {
+                return Err(format!(
+                    "bot_paused: 目标数字员工「{}」当前已暂停，无法接收请求",
+                    target.name
+                ));
+            }
+            if purpose == "status" {
+                let number = destination
+                    .item_number()
+                    .ok_or("状态同步需要指定事项编号")?;
+                let note = format!(
+                    "[来自「语音编排」的状态同步 · {}] {}",
+                    subject.trim(),
+                    body.trim()
+                );
+                items::add_comment(
+                    &bots.store,
+                    &target.id,
+                    number,
+                    &note,
+                    &json!({ "kind": "voice", "name": "语音编排" }),
+                    false,
+                    None,
+                )?;
+                super::emit_changed(app);
+                return Ok(json!({
+                    "receiptKind": "item_note",
+                    "status": "recorded_quietly",
+                    "toBotId": target.id,
+                    "toBotName": target.name,
+                    "purpose": "status",
+                }));
+            }
+            let route = super::routing::resolve_destination(
+                app,
+                &bots.store,
+                &target.id,
+                &destination,
+                subject.trim(),
+            )
+            .await?;
+            let prompt = format!("【{}】\n\n{}", subject.trim(), body.trim());
+            let receipt = crate::chat::orchestration::enqueue_voice_to_bot_conversation(
+                app,
+                &route.conversation_id,
+                &prompt,
+            )
+            .await?;
+            super::emit_changed(app);
+            Ok(receipt)
+        }
+        "reply" => Err("语音编排没有独立的 Bot 身份，不能调用 reply".into()),
+        other => Err(format!("不支持的 bot_send action: {other}")),
+    }
+}
+
 #[cfg(test)]
 mod send_argument_tests {
     use super::*;
     #[test]
-    fn host_owns_sender_identity_for_new_and_legacy_bot_calls() {
+    fn send_destination_is_exclusive_and_a_reply_cannot_retarget_the_thread() {
+        let send = |routing: Value| {
+            let mut args = json!({"action": "send", "to": "Reader", "purpose": "question"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(routing.as_object().unwrap().clone());
+            BotSendCallArgs::parse(&args)?.destination()
+        };
+        assert_eq!(send(json!({})).unwrap(), SendDestination::Home);
+        assert_eq!(
+            send(json!({"conversation_id":"conv_topic"})).unwrap(),
+            SendDestination::Topic("conv_topic".into())
+        );
+        assert_eq!(
+            send(json!({"item_number":2})).unwrap(),
+            SendDestination::Item(2)
+        );
+        assert_eq!(
+            send(json!({"new_topic":true})).unwrap(),
+            SendDestination::NewTopic
+        );
+        for conflict in [
+            json!({"conversation_id":"conv_topic", "item_number":2}),
+            json!({"item_number":2, "new_topic":true}),
+            json!({"conversation_id":"conv_topic", "new_topic":true}),
+            json!({"conversation_id":""}),
+            json!({"item_number":0}),
+        ] {
+            assert!(send(conflict).is_err());
+        }
+        assert!(BotSendCallArgs::parse(
+            &json!({"action":"reply","reply_to":"msg_dm_a","conversation_id":"conv_topic"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn host_owns_sender_identity_for_bot_calls() {
         for (action, field) in [
             ("send", "from_bot_id"),
             ("reply", "senderBotId"),
@@ -806,5 +1526,92 @@ mod send_argument_tests {
             &json!({"action":"send","to":"Reader","legacy_note":"old client"})
         )
         .is_ok());
+    }
+
+    #[test]
+    fn create_and_templates_arguments_distinct_looks_and_receipts() {
+        let templates = templates_list_json();
+        assert!(!templates["templates"].as_array().unwrap().is_empty());
+        assert!(is_read_only_bot_tool_call(
+            BOT_SEND_TOOL,
+            &json!({"action": "templates"})
+        ));
+        assert!(!is_read_only_bot_tool_call(
+            BOT_SEND_TOOL,
+            &json!({"action": "create", "name": "Dev"})
+        ));
+        assert!(has_create_initial_task(
+            &json!({"action": "create", "name": "Dev", "task": "Review PR #12"})
+        ));
+        assert!(!has_create_initial_task(
+            &json!({"action": "create", "name": "Dev"})
+        ));
+
+        for forbidden in [
+            json!({"action": "create", "name": "Dev", "conversation_id": "conv_old"}),
+            json!({"action": "create", "name": "Dev", "item_number": 1}),
+            json!({"action": "create", "name": "Dev", "from_bot_id": "spoof"}),
+        ] {
+            assert!(BotSendCallArgs::parse(&forbidden).is_err());
+        }
+
+        let parsed = BotSendCallArgs::parse(&json!({
+            "action": "create",
+            "name": "审查员",
+            "task": "\n  审查 src-tauri/src/bots 模块的并发边界\n补充回归测试  "
+        }))
+        .unwrap();
+        let (purpose, subject, body, dest) = prepare_create_initial_task(&parsed, "审查员")
+            .unwrap()
+            .expect("should parse initial task");
+        assert_eq!(purpose, "handoff");
+        assert_eq!(subject, "审查 src-tauri/src/bots 模块的并发边界");
+        assert!(body.contains("补充回归测试"));
+        assert_eq!(dest, SendDestination::Home);
+
+        let status_parsed = BotSendCallArgs::parse(&json!({
+            "action": "create",
+            "name": "审查员",
+            "purpose": "status",
+            "task": "静默备注"
+        }))
+        .unwrap();
+        assert!(prepare_create_initial_task(&status_parsed, "审查员").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::bots::store::BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (b1, _) = store
+            .create_bot(BotCreateInput {
+                name: "Bot A".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let (b2, _) = store
+            .create_bot(BotCreateInput {
+                name: "Bot B".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!((&b1.avatar, &b1.color), (&b2.avatar, &b2.color));
+        assert!(store.validate_new_bot_name("bot a").is_err());
+
+        store.set_home_conversation_id(&b1.id, "conv_b1").unwrap();
+        store.end_first_run(&b1.id).unwrap();
+        let snap = store.snapshot().unwrap();
+        let s1 = snap.bots.iter().find(|s| s.bot.id == b1.id).unwrap();
+        let receipt = build_bot_created_receipt(
+            s1,
+            Some(json!({
+                "receiptKind": "work_request",
+                "status": "queued",
+                "messageId": "msg_peer_1",
+                "targetConversationId": "conv_b1",
+            })),
+        );
+        assert_eq!(receipt["receiptKind"], "bot_created");
+        assert_eq!(receipt["status"], "created_and_dispatched");
+        assert_eq!(receipt["bot"]["homeConversationId"], "conv_b1");
+        assert!(receipt["bot"]["avatar"].is_object());
+        assert_eq!(receipt["messageId"], "msg_peer_1");
     }
 }

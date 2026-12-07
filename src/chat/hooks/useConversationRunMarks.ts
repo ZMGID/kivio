@@ -72,5 +72,15 @@ export function useConversationRunMarks(viewedConversationId: string | undefined
 
   const clearMark = useCallback((id: string) => recordOutcome(id, 'cancelled'), [recordOutcome])
 
-  return { marks, recordOutcome, clearMark }
+  const markConversationRead = useCallback((id: string) => {
+    if (!id || document.visibilityState !== 'visible') return
+    setMarks((current) => {
+      if (current.get(id) !== 'unread') return current
+      const next = new Map(current)
+      next.delete(id)
+      return next
+    })
+  }, [])
+
+  return { marks, recordOutcome, clearMark, markConversationRead }
 }

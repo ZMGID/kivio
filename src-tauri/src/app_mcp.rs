@@ -652,6 +652,7 @@ impl Backend for AppBackend {
                         && source.bot_id.is_some()
                         && name == crate::bots::tools::BOT_SEND_TOOL
                         && ((arguments["action"] == "send" && arguments["purpose"] != "status")
+                            || crate::bots::tools::has_create_initial_task(arguments)
                             || (arguments["action"] == "reply"
                                 && (arguments["reply_to"].is_string()
                                     || arguments["request_id"].as_str().is_some_and(|id| {
@@ -987,7 +988,11 @@ fn voice_deferred_tools(app: &AppHandle) -> Vec<Value> {
     {
         return Vec::new();
     }
-    Tool::definitions(false).collect()
+    let mut tools: Vec<Value> = Tool::definitions(false).collect();
+    if crate::bots::try_service(app).is_some() {
+        tools.push(crate::bots::tools::mcp_bot_send_definition());
+    }
+    tools
 }
 
 async fn execute_voice_tool(
@@ -995,6 +1000,11 @@ async fn execute_voice_tool(
     name: &str,
     arguments: &Value,
 ) -> Result<ToolOutput, String> {
+    if name == crate::bots::tools::BOT_SEND_TOOL {
+        return crate::bots::tools::execute_voice_bot_tool(app, arguments)
+            .await
+            .map(Into::into);
+    }
     let tool = Tool::find(name).ok_or("Unknown orchestration tool")?;
     let value = tool.call(app, Caller::Voice, arguments.clone()).await?;
     Ok(value.into())

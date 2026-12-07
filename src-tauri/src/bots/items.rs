@@ -1342,7 +1342,7 @@ mod tests {
         assert_eq!(numbers, [3, 4]);
 
         assert_eq!(add(&store, &b.id), 5);
-        store.delete_bot(&b.id, false).unwrap();
+        store.delete_bot(&b.id).unwrap();
         assert_eq!(add(&store, &a.id), 6);
     }
 

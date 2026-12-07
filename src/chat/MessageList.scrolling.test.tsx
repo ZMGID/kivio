@@ -167,10 +167,12 @@ it('uses the lightweight directory to open a turn outside the first window', asy
     revision: 7, history_directory: [
       { kind: 'turn', id: 'turn-old', message_id: 'old', message_index: 0, title: 'Old question' },
       { kind: 'compaction', id: 'compaction-middle', message_id: 'middle', message_index: 1, title: '已压缩此前上下文' },
+      { kind: 'turn', id: 'turn-old-relay', message_id: 'old-relay', message_index: 1, title: '[跨数字员工问题回执 · 来自「小D」] 已截断的旧消息' },
       { kind: 'turn', id: 'turn-recent', message_id: 'recent', message_index: 2, title: 'Recent question' },
     ],
   })
   const { container } = render(<MessageList
+    botId="bot-1"
     conversationId="directory"
     messages={[{ id: 'recent', role: 'user', content: 'Recent', timestamp: 3 }]}
     historyStart={2} historyRevision={7} historyTurnCount={2}
@@ -181,6 +183,7 @@ it('uses the lightweight directory to open a turn outside the first window', asy
     fireEvent.pointerOver(container.querySelector('.chat-message-navigator')!)
   })
   expect(fullDirectory).toHaveBeenCalledWith('directory')
+  expect(container.querySelector('[data-message-navigator-id="turn-old-relay"]')).toBeNull()
   fireEvent.click(container.querySelector('[data-message-navigator-id="turn-old"]')!)
   expect(focus).toHaveBeenCalledWith('directory', 'old', expect.any(AbortSignal), 'old')
   const firstSignal = focus.mock.calls[0][2] as AbortSignal

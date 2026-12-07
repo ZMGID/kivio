@@ -1,5 +1,5 @@
 import { useContext, useEffect, useState } from 'react'
-import { AlertCircle, ArrowUpRight, Bot, Clock, GitFork, MessageSquarePlus } from 'lucide-react'
+import { AlertCircle, ArrowUpRight, Bot, Clock, GitBranch, GitFork, MessageSquarePlus } from 'lucide-react'
 import { api } from '../api/tauri'
 import type { BotPeerRequestStatus } from '../api/botContracts'
 import { Button } from '../components/Button'
@@ -9,7 +9,9 @@ import { hashPath, isChatPopoutRoute, scheduleHash, setHash } from './chatRoutes
 import { OpenDelegatedConversation } from './delegation'
 import {
   BotDirectReplyTargets,
+  BotWorkRequestTargets,
   type BotCallReceiptData,
+  type BotWorkReplyReceiptData,
   type McpActionReceiptData,
   type ScheduleReceiptData,
   type ScheduleReceiptPhase,
@@ -235,33 +237,43 @@ function BotCallNotice({ receipt }: { receipt: BotCallReceiptData }) {
   const zh = useLang() === 'zh'
   const { bots } = useBotsSnapshot()
   const replyTargets = useContext(BotDirectReplyTargets)
+  const workRequestTargets = useContext(BotWorkRequestTargets)
   const [errorExpanded, setErrorExpanded] = useState(false)
   if (receipt.silent) return null
 
+  const workTarget = receipt.requestId ? workRequestTargets.get(receipt.requestId) : undefined
+  const isWorkReply = receipt.action === 'reply' && Boolean(receipt.requestId)
   const replyPeer = receipt.replyTo ? replyTargets.get(receipt.replyTo) : undefined
-  const peer = resolveBotByRef(bots, {
+  const peer = !isWorkReply ? resolveBotByRef(bots, {
     id: receipt.peerRef ?? replyPeer?.peerBotId,
     name: receipt.peerName ?? receipt.peerRef ?? replyPeer?.peerName,
-  })
-  const name = peer?.name
-    || receipt.peerName
-    || replyPeer?.peerName
-    || receipt.peerRef?.replace(/^@+/, '')
-    || ''
+  }) : undefined
+  const name = isWorkReply
+    ? (workTarget?.senderName || '')
+    : (peer?.name
+      || receipt.peerName
+      || replyPeer?.peerName
+      || receipt.peerRef?.replace(/^@+/, '')
+      || '')
   const avatar = peer?.avatar ?? receipt.embeddedAvatar
   const avatarColor = peer?.color ?? receipt.embeddedColor
   const isRunning = receipt.phase === 'running'
   const isFailed = receipt.phase === 'failed'
 
+  const isCreate = receipt.action === 'create'
   const actionLabel = isRunning
-    ? (name
-      ? (zh ? '正在发消息给' : 'Sending message to')
-      : (zh ? '正在发送私聊回复' : 'Sending private reply'))
-    : (name
-      ? (zh ? '未能发消息给' : 'Failed to send message to')
-      : (zh ? '发送私聊消息失败' : 'Failed to send private message'))
+    ? (isCreate
+      ? (name ? (zh ? '正在创建数字员工' : 'Creating bot') : (zh ? '正在创建数字员工' : 'Creating bot'))
+      : isWorkReply
+        ? (name ? (zh ? '正在回复对话' : 'Replying to chat') : (zh ? '正在回复工作会话' : 'Replying to work chat'))
+        : (name ? (zh ? '正在发消息给' : 'Sending message to') : (zh ? '正在发送私聊回复' : 'Sending private reply')))
+    : (isCreate
+      ? (zh ? '未能创建数字员工' : 'Failed to create bot')
+      : isWorkReply
+        ? (name ? (zh ? '未能回复对话' : 'Failed to reply to chat') : (zh ? '回复工作会话失败' : 'Failed to reply to work chat'))
+        : (name ? (zh ? '未能发消息给' : 'Failed to send message to') : (zh ? '发送私聊消息失败' : 'Failed to send private message')))
 
-  const tooltip = [actionLabel, name, receipt.subject].filter(Boolean).join(' · ')
+  const tooltip = [actionLabel, name, receipt.subject ?? workTarget?.subject].filter(Boolean).join(' · ')
   const longError = Boolean(receipt.error && (receipt.error.length > 180 || receipt.error.includes('\n')))
 
   const content = name ? (
@@ -269,9 +281,11 @@ function BotCallNotice({ receipt }: { receipt: BotCallReceiptData }) {
       <span className={`shrink-0${isRunning ? ' chat-motion-tool-shimmer' : ''}`}>{actionLabel}</span>
       <span className="kv-timeline-notice-entity">
         <span className="inline-flex shrink-0 items-center" aria-hidden="true">
-          {avatar
-            ? <BotAvatar avatar={avatar} color={avatarColor} size={16} roundedFull />
-            : <Bot size={14} />}
+          {isWorkReply
+            ? <GitBranch size={14} />
+            : avatar
+              ? <BotAvatar avatar={avatar} color={avatarColor} size={16} roundedFull />
+              : <Bot size={14} />}
         </span>
         <span className="kv-timeline-notice-name">{name}</span>
       </span>
@@ -280,7 +294,9 @@ function BotCallNotice({ receipt }: { receipt: BotCallReceiptData }) {
     <>
       {isFailed
         ? <AlertCircle size={13} strokeWidth={1.85} className="shrink-0" aria-hidden="true" />
-        : <Bot size={14} className="shrink-0" aria-hidden="true" />}
+        : isWorkReply
+          ? <GitBranch size={14} className="shrink-0" aria-hidden="true" />
+          : <Bot size={14} className="shrink-0" aria-hidden="true" />}
       <span className={`min-w-0 truncate${isRunning ? ' chat-motion-tool-shimmer' : ''}`}>{actionLabel}</span>
     </>
   )
@@ -335,6 +351,7 @@ export function McpActionReceipt({ receipt }: { receipt: McpActionReceiptData })
   if (receipt.resource === 'schedule') return <ScheduleTimelineNotice receipt={receipt} />
   if (receipt.resource === 'bot-call') return <BotCallNotice receipt={receipt} />
   if (receipt.resource === 'bot-send') return <BotSendReceipt receipt={receipt} />
+  if (receipt.resource === 'bot-work-reply') return <BotWorkReplyReceipt receipt={receipt} />
   if (receipt.resource === 'bot-direct-message') {
     if (receipt.silent) return null
     return (
@@ -383,11 +400,7 @@ const peerPhaseLabels: Record<BotPeerRequestStatus['phase'], [string, string]> =
   reply_failed: ['回复投递失败', 'Reply delivery failed'],
 }
 
-function BotSendReceipt({ receipt }: { receipt: Extract<McpActionReceiptData, { resource: 'bot-send' }> }) {
-  const zh = useLang() === 'zh'
-  const openConversation = useContext(OpenDelegatedConversation)
-  const { bots } = useBotsSnapshot()
-  const requestId = receipt.requestId
+function usePeerRequestStatus(requestId?: string): BotPeerRequestStatus | null | undefined {
   const [snapshot, setSnapshot] = useState<{ requestId: string; status: BotPeerRequestStatus | null }>()
   useEffect(() => {
     if (!requestId) return
@@ -414,8 +427,99 @@ function BotSendReceipt({ receipt }: { receipt: Extract<McpActionReceiptData, { 
       unlisten?.()
     }
   }, [requestId])
+  return requestId && snapshot?.requestId === requestId ? snapshot.status : undefined
+}
 
-  const status = snapshot?.requestId === requestId ? snapshot?.status : undefined
+export function BotWorkReplyReceipt({
+  receipt,
+  standalone = false,
+}: {
+  receipt: BotWorkReplyReceiptData
+  standalone?: boolean
+}) {
+  const zh = useLang() === 'zh'
+  const openConversation = useContext(OpenDelegatedConversation)
+  const workTargets = useContext(BotWorkRequestTargets)
+  const status = usePeerRequestStatus(receipt.requestId)
+  const origin = workTargets.get(receipt.requestId)
+  const targetConversationId = receipt.targetConversationId ?? origin?.sourceConversationId
+  const displayName = receipt.targetConversationTitle
+    || origin?.senderName
+    || (zh ? '当前工作会话' : 'Work chat')
+  const deliveryFailed = status?.phase === 'reply_failed' || status?.phase === 'failed'
+  const reportedFailure = receipt.replyKind === 'failed'
+  const needsInput = receipt.replyKind === 'needs_input'
+  const actionText = deliveryFailed
+    ? (zh ? '未能回复对话' : 'Failed to reply to chat')
+    : (zh ? '已回复对话' : 'Replied to chat')
+  const phaseSuffix = deliveryFailed
+    ? peerPhaseLabels[status.phase][zh ? 0 : 1]
+    : reportedFailure
+      ? (zh ? '协作失败' : 'Failed')
+      : needsInput
+        ? (zh ? '等待补充' : 'Needs input')
+        : null
+  const isDanger = deliveryFailed || reportedFailure
+  const tooltip = [actionText, displayName, origin?.subject].filter(Boolean).join(' · ')
+  const focusId = receipt.messageId ?? receipt.requestId
+
+  const content = (
+    <>
+      <span className="shrink-0">{actionText}</span>
+      <span className="kv-timeline-notice-entity">
+        <GitBranch size={14} className="shrink-0" aria-hidden="true" />
+        <span className="kv-timeline-notice-name">{displayName}</span>
+      </span>
+    </>
+  )
+
+  return (
+    <div
+      className="not-prose kv-timeline-notice"
+      data-standalone={standalone || undefined}
+      data-timeline-notice="bot-work-reply"
+    >
+      <div className="kv-timeline-notice-row">
+        {targetConversationId && openConversation ? (
+          <button
+            type="button"
+            className="kv-timeline-notice-pill"
+            data-tone={isDanger ? 'danger' : undefined}
+            title={tooltip}
+            onClick={() => openConversation(targetConversationId, focusId)}
+          >
+            {content}
+          </button>
+        ) : (
+          <span
+            className="kv-timeline-notice-pill"
+            data-tone={isDanger ? 'danger' : undefined}
+            title={tooltip}
+          >
+            {content}
+          </span>
+        )}
+        {phaseSuffix && (
+          <span className="kv-timeline-notice-status" data-tone={isDanger ? 'danger' : undefined}>
+            · {phaseSuffix}
+          </span>
+        )}
+      </div>
+      {status?.detail && deliveryFailed && (
+        <div className="kv-timeline-notice-detail" data-tone="danger">
+          {status.detail}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function BotSendReceipt({ receipt }: { receipt: Extract<McpActionReceiptData, { resource: 'bot-send' }> }) {
+  const zh = useLang() === 'zh'
+  const openConversation = useContext(OpenDelegatedConversation)
+  const { bots } = useBotsSnapshot()
+  const requestId = receipt.requestId
+  const status = usePeerRequestStatus(requestId)
   const targetBot = resolveBotByRef(bots, {
     id: receipt.toBotId,
     name: receipt.toBotName,
@@ -429,9 +533,13 @@ function BotSendReceipt({ receipt }: { receipt: Extract<McpActionReceiptData, { 
   const isQuietNote = receipt.delivery === 'recorded_quietly' || receipt.purpose === 'status'
   const actionText = detailIsError
     ? (zh ? '未能发消息给' : 'Failed to send message to')
-    : isQuietNote
-      ? (zh ? '已同步事项备注给' : 'Status note sent to')
-      : (zh ? '已发消息给' : 'Message sent to')
+    : receipt.delivery === 'created_and_dispatched'
+      ? (zh ? '已创建并派发任务给' : 'Created and assigned to')
+      : receipt.delivery === 'created'
+        ? (zh ? '已创建数字员工' : 'Created bot')
+        : isQuietNote
+          ? (zh ? '已同步事项备注给' : 'Status note sent to')
+          : (zh ? '已发消息给' : 'Message sent to')
   const phaseSuffix = status && (detailIsError || status.phase === 'needs_input')
     ? peerPhaseLabels[status.phase][zh ? 0 : 1]
     : null

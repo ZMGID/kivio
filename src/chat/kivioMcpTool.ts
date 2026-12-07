@@ -172,7 +172,7 @@ const actionLabels: Record<string, Record<string, string>> = {
     create: 'Enable schedule webhook',
     revoke: 'Revoke schedule webhook',
   },
-  bot_send: { list: 'List bots', items: 'List bot items' },
+  bot_send: { list: 'List bots', items: 'List bot items', chats: 'List bot chats' },
   bot_items: { list: 'List items', get: 'Read item' },
 }
 

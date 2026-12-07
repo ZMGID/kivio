@@ -18,8 +18,10 @@ import { hasEstablishedRuntime, isPlainBlankConversation } from '../conversation
 import type { Conversation } from '../types'
 import { BotChatsPanel } from './BotChatsPanel'
 import { BotItemsPanel } from './BotItemsPanel'
+import { BotSettingsPanel } from './BotSettingsPanel'
 import { BotSoulMemoryPanel } from './BotSoulMemoryPanel'
 import { NewBotModal } from './NewBotModal'
+import { SidebarBotsSection } from './SidebarBotsSection'
 import { setBotsSnapshotLocal } from './botsStore'
 
 vi.mock('../../api/tauri', () => ({
@@ -179,36 +181,14 @@ describe('BotsWorkbench', () => {
       lines: ['主人已完成拍板选择：', '- 发给谁？ -> 仅核心组'],
     })
 
-    const peerReqRaw =
-      '[跨数字员工请求 · 来自「数据参谋」(id: `bot_2`) · 类型：question · 主题：核对周报时间]\n对方正在等待你的直接答复…\n\n<peer_bot_message from="数据参谋">\n周五几点汇总？\n</peer_bot_message>'
-    expect(summarizeBotSystemTurnPreview(peerReqRaw)).toBe('来自「数据参谋」的协同提问：核对周报时间')
-    expect(parseBotSystemTurnMessage(peerReqRaw)).toEqual({
-      kind: 'peer_request',
-      senderName: '数据参谋',
-      senderBotId: 'bot_2',
-      purpose: 'question',
-      subject: '核对周报时间',
-      body: '周五几点汇总？',
-    })
-
-    const peerReplyRaw =
-      '[跨数字员工问题回执 · 来自「日常全能助理」]\n对方已答复你之前的提问…\n<peer_bot_reply from="日常全能助理">\n每周五 17:00。\n</peer_bot_reply>'
-    expect(summarizeBotSystemTurnPreview(peerReplyRaw)).toBe('来自「日常全能助理」的协同答复')
-    expect(parseBotSystemTurnMessage(peerReplyRaw)).toEqual({
-      kind: 'peer_reply',
-      senderName: '日常全能助理',
-      body: '每周五 17:00。',
-    })
-
     const workConvHandoffRaw =
       '[工作会话协同请求 · 来自对话「登录模块联调」(conv: `conv_work_9`) · 类型：handoff · 主题：整理接口文档与回归验收]\n这是一项正式移交…\n\n<peer_bot_message from="登录模块联调">\n登录接口已通过自测，请接手整理文档并盯测试验收。\n</peer_bot_message>'
     expect(summarizeBotSystemTurnPreview(workConvHandoffRaw)).toBe(
       '来自对话「登录模块联调」的任务移交：整理接口文档与回归验收',
     )
     expect(parseBotSystemTurnMessage(workConvHandoffRaw)).toEqual({
-      kind: 'peer_request',
+      kind: 'work_request',
       senderName: '登录模块联调',
-      senderKind: 'conversation',
       sourceConversationId: 'conv_work_9',
       purpose: 'handoff',
       subject: '整理接口文档与回归验收',
@@ -243,6 +223,7 @@ describe('BotsWorkbench', () => {
         }),
       }),
       structuredContent: {
+        receiptKind: 'work_request',
         status: 'queued',
         toBotId: 'bot_1',
         toBotName: '日常全能助理',
@@ -281,6 +262,7 @@ describe('BotsWorkbench', () => {
           {
             type: 'text',
             text: JSON.stringify({
+              receiptKind: 'work_request',
               status: 'deduplicated',
               messageId: 'msg_peer_existing',
               toBotId: 'bot_1',
@@ -301,6 +283,59 @@ describe('BotsWorkbench', () => {
       purpose: 'question',
       subject: '核对客户名单路径',
       targetConversationId: 'conv_bot_home_1',
+    })
+
+    const mcpCreateAndDispatch = mcpActionReceipt({
+      id: 'tc_3',
+      name: 'mcp__Kivio-server__tool_call',
+      serverName: 'Kivio-server',
+      source: 'external_cli',
+      status: 'completed',
+      arguments: JSON.stringify({
+        name: 'bot_send',
+        arguments: {
+          action: 'create',
+          name: '架构审查员',
+          task: '检查模块边界与测试覆盖',
+        },
+      }),
+      result: JSON.stringify({
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              receiptKind: 'bot_created',
+              status: 'created_and_dispatched',
+              bot: {
+                id: 'bot_rev_1',
+                slug: 'pr-reviewer',
+                name: '架构审查员',
+                avatar: { kind: 'mascot', id: 'owl' },
+                color: '#6d48e5',
+                homeConversationId: 'conv_bot_rev_home',
+              },
+              delivery: {
+                receiptKind: 'work_request',
+                status: 'queued',
+                messageId: 'msg_peer_create_1',
+                purpose: 'handoff',
+                targetConversationId: 'conv_bot_rev_home',
+              },
+            }),
+          },
+        ],
+      }),
+    } as never)
+    expect(mcpCreateAndDispatch).toEqual({
+      resource: 'bot-send',
+      delivery: 'created_and_dispatched',
+      requestId: 'msg_peer_create_1',
+      toBotId: 'bot_rev_1',
+      toBotName: '架构审查员',
+      purpose: 'handoff',
+      targetConversationId: 'conv_bot_rev_home',
+      embeddedAvatar: { kind: 'mascot', id: 'owl' },
+      embeddedColor: '#6d48e5',
     })
   })
 
@@ -340,13 +375,16 @@ describe('BotsWorkbench', () => {
     })
 
     const shortReply = parseBotSystemTurnMessage(
-      '[跨数字员工问题回执 · 来自「小D」 (conv: `conv_xiaod`) (message: `msg_peer_question`)]\n对方已答复：\n<peer_bot_reply from="小D">\nonboarding-template.csv 精确字节数为 25 字节。\n</peer_bot_reply>',
+      '[工作会话咨询回执 · 来自「小D」 (conv: `conv_xiaod`) (message: `msg_peer_question`)]\n对方已答复：\n<peer_bot_reply from="小D">\nonboarding-template.csv 精确字节数为 25 字节。\n</peer_bot_reply>',
     )!
-    expect(shortReply.kind).toBe('peer_reply')
+    expect(shortReply.kind).toBe('work_reply')
     const openSource = vi.fn()
     const { container, rerender } = render(
       <BotSystemTurnCard turn={shortReply as Exclude<typeof shortReply, { kind: 'kickoff' }>} zh onOpenSourceConversation={openSource} />,
     )
+    expect(screen.getByText('onboarding-template.csv 精确字节数为 25 字节。')).not.toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /消息来自.*小D/ }))
+    expect(screen.getByText('onboarding-template.csv 精确字节数为 25 字节。')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: '查看来源对话' }))
     expect(openSource).toHaveBeenCalledWith('conv_xiaod', 'msg_peer_question')
     expect(container.querySelector('.kv-bot-avatar-momo')).not.toBeNull()
@@ -361,16 +399,17 @@ describe('BotsWorkbench', () => {
       `[工作会话协同请求 · 来自对话「当前可用bot有哪些」(conv: \`conv_work_1\`) · 类型：handoff · 主题：优化简历]\n正式移交：\n\n<peer_bot_message from="当前可用bot有哪些">\n${longBody}\n</peer_bot_message>`,
     )!
     rerender(
-      <BotSystemTurnCard turn={convHandoff as Exclude<typeof convHandoff, { kind: 'kickoff' }>} zh />,
+      <BotSystemTurnCard key="handoff" turn={convHandoff as Exclude<typeof convHandoff, { kind: 'kickoff' }>} zh />,
     )
     expect(container.querySelector('.kv-bot-avatar-momo')).toBeNull()
     expect(screen.getByTestId('bot-system-fallback-icon')).toBeVisible()
-    const bodyEl = container.querySelector('.chat-bot-system-body')!
-    expect(bodyEl).toHaveClass('is-collapsed')
-    const expandBtn = screen.getByRole('button', { name: '展开全文' })
-    fireEvent.click(expandBtn)
-    expect(bodyEl).not.toHaveClass('is-collapsed')
-    expect(screen.getByRole('button', { name: '收起' })).toBeVisible()
+    const notice = screen.getByRole('button', { name: /消息来自对话.*任务移交/ })
+    expect(notice).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(notice)
+    expect(notice).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText('优化简历')).toBeVisible()
+    expect(screen.getByText(/10\. 保持一页/)).toBeVisible()
+
   })
 
   it('treats blank Bot Topic Chats as established runtime conversations so bot_id is never stripped on first send', () => {
@@ -384,6 +423,22 @@ describe('BotsWorkbench', () => {
     } as unknown as Conversation
     expect(hasEstablishedRuntime(blankBotTopic)).toBe(true)
     expect(isPlainBlankConversation(blankBotTopic)).toBe(false)
+  })
+
+  it('confirms permanent removal of the Bot home and only deletes after acceptance', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    try {
+      render(<BotSettingsPanel botId={sampleBot.id} lang="zh" active />)
+      const remove = screen.getByRole('button', { name: '删除此 Bot' })
+      await act(async () => fireEvent.click(remove))
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining('家目录及其文件'))
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining('已写入工作对话的消息会随聊天保留'))
+      expect(api.botsDelete).not.toHaveBeenCalled()
+      await act(async () => fireEvent.click(remove))
+      expect(api.botsDelete).toHaveBeenCalledWith(sampleBot.id)
+    } finally {
+      confirm.mockRestore()
+    }
   })
 
   it('applies template in NewBotModal and submits botsCreate with skills & default-off schedules', async () => {
@@ -769,5 +824,132 @@ describe('BotsWorkbench', () => {
     render(<BotChatsPanel botId="bot_1" active currentConversationId={null} lang="zh" />)
     expect(await screen.findByRole('button', { name: '专项巡检子话题' })).toBeInTheDocument()
     expect(screen.getByText('子话题 (1)')).toBeInTheDocument()
+  })
+
+  it('clears unseen blue dot permanently after clicking a Bot and keeps all trailing status slots aligned in .kv-bot-row-meta', async () => {
+    const botSchedule: BotSummary = {
+      ...sampleBot,
+      id: 'bot_sched',
+      slug: 'inspector',
+      name: '模型库巡检',
+      avatar: { kind: 'mascot', id: 'sunbird' },
+      color: '#e07b18',
+      homeConversationId: 'conv_sched_home',
+      needsYouCount: 0,
+      workingCount: 0,
+      unseenItemActivity: false,
+    }
+    const botWorking: BotSummary = {
+      ...sampleBot,
+      id: 'bot_work',
+      slug: 'daily',
+      name: '日常全能助理',
+      avatar: { kind: 'mascot', id: 'seahorse' },
+      color: '#1d6bf0',
+      homeConversationId: 'conv_work_home',
+      needsYouCount: 0,
+      workingCount: 3,
+      unseenItemActivity: false,
+    }
+    const botUnread: BotSummary = {
+      ...sampleBot,
+      id: 'bot_xiaod',
+      slug: 'xiaod',
+      name: '小D',
+      avatar: { kind: 'mascot', id: 'otter' },
+      color: '#1d8f65',
+      homeConversationId: 'conv_xiaod_home',
+      needsYouCount: 0,
+      workingCount: 0,
+      itemsSeenEventId: 2,
+      itemsLastEventId: 8,
+      unseenItemActivity: true,
+    }
+    setBotsSnapshotLocal({ bots: [botSchedule, botWorking, botUnread] })
+
+    const onSelectConversation = vi.fn()
+    const scheduleNames = new Map<string, string[]>([['conv_sched_home', ['每日巡检']]])
+    const conversationsList = [
+      {
+        id: 'conv_xiaod_home',
+        bot_id: 'bot_xiaod',
+        title: '小D',
+        preview: '',
+        provider_id: '',
+        model: '',
+        message_count: 2,
+        created_at: 1,
+        updated_at: 2,
+      },
+      {
+        id: 'conv_xiaod_topic',
+        bot_id: 'bot_xiaod',
+        title: '子话题跟进',
+        preview: '',
+        provider_id: '',
+        model: '',
+        message_count: 2,
+        created_at: 1,
+        updated_at: 3,
+      },
+    ]
+
+    const baseProps = {
+      lang: 'zh' as const,
+      conversations: conversationsList,
+      conversationPins: {},
+      onSaveConversationPins: vi.fn(),
+      scheduledTaskNamesByConversation: scheduleNames,
+      onSelectConversation,
+      onRenameConversation: vi.fn(async () => {}),
+      onRegenerateConversationTitle: vi.fn(async () => {}),
+      onTogglePinConversation: vi.fn(async () => {}),
+      onArchiveConversation: vi.fn(async () => {}),
+      onExportConversation: vi.fn(async () => {}),
+      onDeleteConversation: vi.fn(async () => {}),
+      onSidebarMutated: vi.fn(),
+    }
+
+    const { container, rerender } = render(
+      <SidebarBotsSection {...baseProps} currentConversationId="conv_other" />,
+    )
+
+    // All 3 rows render their indicator inside `.kv-bot-row-meta` and `小D` shows the unread blue dot.
+    const metaSlots = container.querySelectorAll('.kv-bot-row-meta')
+    expect(metaSlots).toHaveLength(3)
+    expect(metaSlots[1]).toHaveTextContent('3')
+    expect(screen.getByLabelText('有新进展或回复')).toBeInTheDocument()
+
+    // Clicking `小D` opens its Home Chat AND clears `unseenItemActivity` so switching back to `conv_other` does NOT bring the blue dot back!
+    fireEvent.click(screen.getByRole('button', { name: '小D' }))
+    expect(onSelectConversation).toHaveBeenCalledWith(
+      'conv_xiaod_home',
+      expect.objectContaining({ id: 'conv_xiaod_home' }),
+      { project: null, set: null },
+    )
+    rerender(<SidebarBotsSection {...baseProps} currentConversationId="conv_xiaod_home" />)
+    expect(screen.queryByLabelText('有新进展或回复')).not.toBeInTheDocument()
+
+    rerender(<SidebarBotsSection {...baseProps} currentConversationId="conv_other" />)
+    expect(screen.queryByLabelText('有新进展或回复')).not.toBeInTheDocument()
+
+    // If a collapsed sub-topic receives an unread mark, `小D` shows the blue dot and clicking `小D` expands and opens that sub-topic!
+    const topicMarks = new Map([['conv_xiaod_topic', 'unread' as const]])
+    rerender(
+      <SidebarBotsSection
+        {...baseProps}
+        currentConversationId="conv_other"
+        conversationRunMarks={topicMarks}
+      />,
+    )
+    expect(screen.getByLabelText('有新进展或回复')).toBeInTheDocument()
+
+    onSelectConversation.mockClear()
+    fireEvent.click(screen.getByRole('button', { name: '小D' }))
+    expect(onSelectConversation).toHaveBeenCalledWith(
+      'conv_xiaod_topic',
+      expect.objectContaining({ id: 'conv_xiaod_topic' }),
+      { project: null, set: null },
+    )
   })
 })

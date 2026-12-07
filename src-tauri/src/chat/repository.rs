@@ -589,6 +589,28 @@ impl ConversationRepository {
         Ok(conversations)
     }
 
+    pub(crate) async fn bot_conversation_ids(
+        &self,
+        app: &AppHandle,
+        bot_id: &str,
+    ) -> RepositoryResult<Vec<String>> {
+        let _barrier = self.barrier.read().await;
+        let app = app.clone();
+        let bot_id = bot_id.to_owned();
+        Self::spawn_storage(
+            move || {
+                Ok(super::storage::load_index_or_scan(&app)?
+                    .conversations
+                    .into_iter()
+                    .filter(|item| item.bot_id.as_deref() == Some(bot_id.as_str()))
+                    .map(|item| item.id)
+                    .collect())
+            },
+            "list all Bot conversations",
+        )
+        .await
+    }
+
     pub async fn list_by_ids(
         &self,
         app: &AppHandle,

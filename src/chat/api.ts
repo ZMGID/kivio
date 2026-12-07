@@ -451,7 +451,10 @@ const mockChatApi = {
     return withMockContext(conversation)
   },
 
-  async getConversationWindow(conversationId: string, anchorMessageId?: string): Promise<Conversation> {
+  async getConversationWindow(
+    conversationId: string,
+    anchorMessageId?: string,
+  ): Promise<Conversation> {
     const conversation = await mockChatApi.getConversation(conversationId)
     const total = conversation.messages.length
     const tailStart = historyWindowStart(conversation.messages, total)
@@ -1376,7 +1379,11 @@ export const chatApi = {
     return result.conversation
   },
 
-  async getConversationWindow(conversationId: string, anchorMessageId?: string): Promise<Conversation> {
+  async getConversationWindow(
+    conversationId: string,
+    anchorMessageId?: string,
+    options?: { markViewed?: boolean },
+  ): Promise<Conversation> {
     if (!isTauriRuntime()) return mockChatApi.getConversationWindow(conversationId, anchorMessageId)
     const started = performance.now()
     const result = await invoke<{
@@ -1392,7 +1399,12 @@ export const chatApi = {
       history_artifacts?: Conversation['history_artifacts']
       read_ms: number
       prepare_ms: number
-    } & HistoryToolResults>('chat_get_conversation_window', { conversationId, anchorMessageId, deferToolResults: true })
+    } & HistoryToolResults>('chat_get_conversation_window', {
+      conversationId,
+      anchorMessageId,
+      deferToolResults: true,
+      ...(options?.markViewed ? { markViewed: true } : {}),
+    })
     if (!result.success) throw new Error('Failed to get conversation window')
     recordChatPerfSample({
       name: 'conversation-window-load', durationMs: performance.now() - started,

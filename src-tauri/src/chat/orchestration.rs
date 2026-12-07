@@ -293,6 +293,287 @@ async fn enqueue_bot_message(
     Ok(queued.id)
 }
 
+pub(crate) async fn enqueue_voice_to_bot_conversation(
+    app: &AppHandle,
+    conversation_id: &str,
+    text: &str,
+) -> Result<Value, String> {
+    let queue = app
+        .try_state::<OrchestrationQueue>()
+        .ok_or("协作队列不可用")?;
+    let entry = Caller::Voice
+        .enqueue(
+            app,
+            &queue,
+            conversation_id,
+            text,
+            None,
+            threads::SendMode::Queue,
+            None,
+            false,
+            Default::default(),
+        )
+        .await?;
+    receipt(entry)
+}
+
+fn trim_nonempty(v: Option<&str>) -> Option<&str> {
+    v.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) async fn resolve_bot_runtime_for_conversation(
+    app: &AppHandle,
+    caller: &Conversation,
+    agent: Option<&str>,
+    provider_id: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+    approval_arguments: &Value,
+) -> Result<crate::bots::types::BotRuntimeSelection, String> {
+    if is_read_only(caller) {
+        return Err("当前会话处于只读或纯问答模式，不能自动创建 Bot".into());
+    }
+    if caller.archived {
+        return Err("当前会话已归档，不能创建 Bot".into());
+    }
+    if app
+        .try_state::<OrchestrationQueue>()
+        .is_some_and(|queue| queue.owner(&caller.id).is_some())
+    {
+        return Err("受委派的子对话不能自动创建 Bot".into());
+    }
+    if app
+        .try_state::<crate::scheduled_tasks::ScheduledTasks>()
+        .is_some_and(|tasks| tasks.is_scheduled_conversation_busy(&caller.id))
+    {
+        return Err("定时任务轮次不能自动创建 Bot".into());
+    }
+
+    let agent = trim_nonempty(agent);
+    let provider_id = trim_nonempty(provider_id);
+    let model = trim_nonempty(model);
+    let reasoning = trim_nonempty(reasoning);
+    let policy = builtin_approval_policy(app);
+
+    if (agent.is_none() || agent == Some("default"))
+        && provider_id.is_none()
+        && model.is_none()
+        && reasoning.is_none()
+    {
+        let mut default_rt = app
+            .state::<AppState>()
+            .settings_read()
+            .chat
+            .default_agent_runtime
+            .clone();
+        if default_rt.is_chat() {
+            default_rt.kind = AgentRuntimeKind::Builtin;
+        }
+        let default_agent_id = if default_rt.is_external() {
+            default_rt
+                .external_agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("kivio")
+                .to_string()
+        } else {
+            "kivio".to_string()
+        };
+        if default_agent_id == "kivio" {
+            default_rt = AgentRuntimeConfig::default();
+        }
+        let route = delegated_route(caller, &default_agent_id, &[], &policy)?;
+        let source_authority = runtime_authority(&caller.agent_runtime, &policy)?;
+        let default_authority = runtime_authority(&default_rt, &policy)?;
+        if route.requires_confirmation() || !source_authority.permits(default_authority) {
+            let mut details = approval_arguments.clone();
+            details["agent"] = json!(route.name());
+            details["sandbox"] = json!(if default_rt.is_external() {
+                default_rt.external_sandbox.as_deref()
+            } else {
+                Some(policy.as_str())
+            });
+            details["sandbox_label"] = json!(route.sandbox_label(&policy));
+            details["cwd"] = json!(app.path().app_data_dir().ok().map(|dir| dir.join("bots")));
+            approve_once(
+                app,
+                &caller.id,
+                super::interaction_state::DELEGATED_RUNTIME_APPROVAL,
+                &details,
+            )
+            .await?;
+        }
+        return Ok(crate::bots::types::BotRuntimeSelection::default());
+    }
+
+    let target_agent = agent.filter(|a| *a != "default").unwrap_or("kivio");
+    let route = delegated_route(caller, target_agent, &[], &policy)?;
+    if !route.available(app, caller, true).await {
+        return Err(format!("指定的代理当前不可用或未安装: {target_agent}"));
+    }
+
+    let mut runtime = match route {
+        DelegatedRoute::Builtin { .. } => AgentRuntimeConfig::default(),
+        DelegatedRoute::External(delegated) => AgentRuntimeConfig {
+            kind: AgentRuntimeKind::External,
+            external_agent_id: Some(delegated.def.id.into()),
+            external_sandbox: delegated.sandbox.map(str::to_owned),
+            ..Default::default()
+        },
+    };
+    let mut resolved_provider = None;
+    let mut resolved_model = None;
+    let mut thinking_level = None;
+    if let Some(selection) =
+        threads::select_runtime_config(app, caller, &runtime, provider_id, model, reasoning, true)
+            .await?
+    {
+        if runtime.is_external() {
+            runtime.external_model = selection.model;
+            runtime.external_reasoning = selection.reasoning;
+        } else {
+            resolved_provider = Some(selection.provider_id);
+            resolved_model = selection.model;
+            thinking_level = selection.reasoning;
+        }
+    }
+
+    if route.requires_confirmation() {
+        let mut details = approval_arguments.clone();
+        details["agent"] = json!(route.name());
+        details["sandbox"] = json!(route.display_sandbox(&policy));
+        details["sandbox_label"] = json!(route.sandbox_label(&policy));
+        details["cwd"] = json!(app.path().app_data_dir().ok().map(|dir| dir.join("bots")));
+        approve_once(
+            app,
+            &caller.id,
+            super::interaction_state::DELEGATED_RUNTIME_APPROVAL,
+            &details,
+        )
+        .await?;
+    }
+
+    Ok(crate::bots::types::BotRuntimeSelection {
+        follow_default: false,
+        agent_runtime: runtime,
+        provider_id: resolved_provider,
+        model: resolved_model,
+        thinking_level,
+    })
+}
+
+pub(crate) async fn resolve_bot_runtime_for_voice(
+    app: &AppHandle,
+    agent: Option<&str>,
+    provider_id: Option<&str>,
+    model: Option<&str>,
+    reasoning: Option<&str>,
+) -> Result<crate::bots::types::BotRuntimeSelection, String> {
+    let agent = trim_nonempty(agent);
+    let provider_id = trim_nonempty(provider_id);
+    let model = trim_nonempty(model);
+    let reasoning = trim_nonempty(reasoning);
+    if (agent.is_none() || agent == Some("default"))
+        && provider_id.is_none()
+        && model.is_none()
+        && reasoning.is_none()
+    {
+        return Ok(crate::bots::types::BotRuntimeSelection::default());
+    }
+    let target_agent = agent.filter(|a| *a != "default").unwrap_or("kivio");
+    if target_agent == "kivio" {
+        let state = app.state::<AppState>();
+        let settings = state.settings_read();
+        let (default_provider, default_model) = settings.effective_chat_model();
+        let p = match provider_id {
+            Some(pid) => settings.providers.iter().find(|p| p.enabled && p.id == pid),
+            None => settings
+                .providers
+                .iter()
+                .find(|p| {
+                    p.enabled
+                        && p.id == default_provider
+                        && model.is_none_or(|req| p.enabled_models.iter().any(|m| m == req))
+                })
+                .or_else(|| match model {
+                    Some(req) => settings
+                        .providers
+                        .iter()
+                        .find(|p| p.enabled && p.enabled_models.iter().any(|m| m == req)),
+                    None => settings
+                        .providers
+                        .iter()
+                        .find(|p| p.enabled && !p.enabled_models.is_empty()),
+                }),
+        }
+        .ok_or("Unknown or disabled provider")?;
+        let m = match model {
+            Some(req) => p.enabled_models.iter().find(|m| m.as_str() == req),
+            None => p
+                .enabled_models
+                .iter()
+                .find(|m| **m == default_model)
+                .or_else(|| p.enabled_models.first()),
+        }
+        .ok_or("Model is unavailable for the selected provider")?;
+        let thinking_level = if let Some(requested) = reasoning {
+            let choices = threads::builtin_reasoning_choices(Some(p), m);
+            threads::resolve_reasoning_choice(Some(requested), None, false, &choices, m)?
+        } else {
+            None
+        };
+        Ok(crate::bots::types::BotRuntimeSelection {
+            follow_default: false,
+            agent_runtime: AgentRuntimeConfig::default(),
+            provider_id: Some(p.id.clone()),
+            model: Some(m.clone()),
+            thinking_level,
+        })
+    } else {
+        let def = registry::get_agent_def(target_agent)
+            .ok_or_else(|| format!("未知的外部 CLI 代理: {target_agent}"))?;
+        if !external_agent_available(def, true).await {
+            return Err(format!("指定的代理当前不可用或未安装: {target_agent}"));
+        }
+        let external_reasoning = if let Some(requested) = reasoning {
+            let catalog = threads::model_catalog(app, target_agent, None).await?;
+            let effective_model = model
+                .filter(|m| *m != "default")
+                .or_else(|| catalog["currentModel"].as_str());
+            let choices = threads::catalog_reasoning_choices(&catalog, effective_model);
+            let resolved = threads::resolve_reasoning_choice(
+                Some(requested),
+                None,
+                false,
+                &choices,
+                effective_model.unwrap_or(target_agent),
+            )?;
+            threads::finalize_external_reasoning(
+                target_agent,
+                effective_model,
+                Some(requested),
+                resolved,
+            )?
+        } else {
+            None
+        };
+        Ok(crate::bots::types::BotRuntimeSelection {
+            follow_default: false,
+            agent_runtime: AgentRuntimeConfig {
+                kind: AgentRuntimeKind::External,
+                external_agent_id: Some(target_agent.to_string()),
+                external_model: model.map(str::to_string),
+                external_reasoning,
+                ..Default::default()
+            },
+            provider_id: None,
+            model: None,
+            thinking_level: None,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Caller<'a> {
     Chat {
@@ -2047,6 +2328,7 @@ pub(super) fn authorize_delivery_target(
             return Err("The destination thread no longer belongs to this bot".into());
         }
         let bots = crate::bots::try_service(app).ok_or_else(|| "Bots unavailable".to_string())?;
+        bots.ensure_available(bot_id)?;
         let bot = bots.store.get_bot(bot_id)?;
         if bot.paused && !allow_paused {
             return Err(format!("Bot {} is paused", bot.name));

@@ -244,6 +244,7 @@
 }
 
 .kv-bot-sidebar-row {
+  height: 32px;
   color: color-mix(in srgb, var(--text) 88%, var(--text-muted));
   transition:
     background-color var(--kv-dur-fast) var(--kv-ease-out),
@@ -280,16 +281,24 @@
 .kv-bot-row-trailing {
   position: relative;
   display: flex;
+  min-width: 28px;
   height: 24px;
   flex-shrink: 0;
   align-items: center;
-  justify-content: flex-end;
-  margin-right: 4px;
+  justify-content: center;
+}
+
+.kv-bot-row-meta {
+  display: inline-flex;
+  min-width: 28px;
+  height: 24px;
+  align-items: center;
+  justify-content: center;
 }
 
 .kv-bot-row-actions {
   position: absolute;
-  right: 0;
+  right: 3px;
   top: 50%;
   transform: translateY(-50%);
   display: flex;

@@ -16,9 +16,9 @@ const MAX_SEARCH_ENTRY_BYTES: usize = 12 * 1024;
 
 pub(super) fn discovery_definitions(scope: ToolScope, schedules: bool) -> [Value; 2] {
     let services = if matches!(scope, ToolScope::Voice) {
-        ""
+        " Search by name or purpose: threads and tasks (kivio_thread_*, delegate_task, task_status, task_cancel) and Bots creation/collaboration (bot_send)."
     } else {
-        " Search by name or purpose: threads and tasks (kivio_thread_*, create_threads, task_cancel), Bot items/memory/peer messaging (bot_items, bot_memory_forget, bot_send), canvas automations (automation), projects, Git worktrees and workflows (kivio_project_*, kivio_worktree_*, kivio_background_*, kivio_workflow), HTML and live browser preview (html_preview, html_render, kivio_preview), GitHub PRs, issues, review guides and CI (pull_request_*, link_pull_request, watch_pull_request, ci_*, *_issue*), mobile devices and simulators (device_*), secrets (request_secret), user messages and attachments (send_to_user, kivio_attachment_*), structured output (kivio_submit_output), linked environments (kivio_environment_links), Kivio settings/theme (kivio_environment, kivio_theme), and configured services (kivio_web_search, kivio_web_fetch, kivio_knowledge_search, kivio_generate_image)."
+        " Search by name or purpose: threads and tasks (kivio_thread_*, create_threads, task_cancel), Bots creation/items/memory/messaging (bot_send, bot_items, bot_memory_forget), canvas automations (automation), projects, Git worktrees and workflows (kivio_project_*, kivio_worktree_*, kivio_background_*, kivio_workflow), HTML and live browser preview (html_preview, html_render, kivio_preview), GitHub PRs, issues, review guides and CI (pull_request_*, link_pull_request, watch_pull_request, ci_*, *_issue*), mobile devices and simulators (device_*), secrets (request_secret), user messages and attachments (send_to_user, kivio_attachment_*), structured output (kivio_submit_output), linked environments (kivio_environment_links), Kivio settings/theme (kivio_environment, kivio_theme), and configured services (kivio_web_search, kivio_web_fetch, kivio_knowledge_search, kivio_generate_image)."
     };
     let schedule_hint = if schedules {
         " Search for schedule to manage this chat's scheduled tasks and reminders."

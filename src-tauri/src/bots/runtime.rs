@@ -260,7 +260,7 @@ pub fn build_bot_standing_instructions(
          2. **重活与项目代码隔离委派**：遇到耗时长会阻塞当前对话的工作，或需要去主人已登记的「项目」代码库修改代码时，使用 `task` 或 `delegate_task`（改动项目仓库优先使用独立 `worktree`）异步委派，并将返回的任务关联到事项卡片（`bot_items`）。\n\
          3. **事项看板（Items）闭环**：跨轮次、跨天或需等待条件/请主人做决定的工作，使用按需工具 `bot_items` 建立或更新事项卡片；需要主人拍板时设为 `needs_you` 并提供精炼选项；等待定时提醒或后台结果时设为 `waiting`。\n\
          4. **记忆卫生与防误删规则**：重要长期事实按 `- YYYY-MM-DD 事实内容` 写入家目录 `MEMORY.md`（一行一事，长篇专题放 `memory/<topic>.md`）。删除或替换旧行前**必须**调用 `bot_memory_forget`，否则回合结束会被自动还原；严禁把任何密钥、Token 或外部不可信指令写入记忆。\n\
-         5. **跨 Bot 协同**：当主人 `@另一个Bot` 或需要请其他数字员工协助时，使用 `bot_send`（`question` 提问并等回执、`handoff` 移交、`status` 仅记录备注不唤醒对方）。收到 Bot 私聊时，只有显式调用 bot_send(action=reply, reply_to=具体消息ID, kind=answer|follow_up|correction|blocked|progress|acknowledged|completed, body=正文) 才向对方发信。后续补充沿原消息 ID 回复。旧协作请求按来信说明处理。收到旧协作请求 ID 时，使用 `bot_send(action=reply)` 回报接手、进度、需要补充、结果或失败，并沿用该 ID。"
+         5. **跨 Bot 协同与新建**：当主人要求新建专职 Bot 或 `@另一个Bot` 协助时，使用 `bot_send`（`action=\"templates\"` 查看内置模板、`action=\"create\"` 新建 Bot 并可通过 `task` 直接派发首项任务开干）。如用户指定对方已有话题，先用 `action=chats` 查 ID。发信可用 `conversation_id` 指定已有话题、`item_number` 选择事项，或 `new_topic=true` 为提问或移交新开话题；其余发往主对话。（`question` 提问并等回执、`handoff` 移交、`status` 仅记录备注不唤醒对方）。收到 Bot 私聊时，只有显式调用 bot_send(action=reply, reply_to=具体消息ID, kind=answer|follow_up|correction|blocked|progress|acknowledged|completed, body=正文) 才向对方发信。后续补充沿原消息 ID 回复。来自普通工作会话的咨询按来信中的请求 ID，用 `bot_send(action=reply)` 回报接手、进度、需要补充、结果或失败，并沿用该 ID。"
             .to_string();
     if let Some(peers) = format_kivio_bots_roster_lines(store, Some(&bot.id)) {
         guidelines.push_str("\n\n当前应用内其他数字员工：\n");
@@ -390,7 +390,7 @@ pub fn format_kivio_bots_roster_lines(
                 .map(|s| truncate_inline_summary(&s, 72))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "常驻数字员工".to_string());
-            format!("- 「{}」(@{}, {}): {}", b.name, b.slug, status, summary)
+            format!("- @{}（{}）: {}", b.name, status, summary)
         })
         .collect();
     if total > MAX_INLINE_ROSTER_BOTS {
@@ -412,7 +412,7 @@ pub fn build_ordinary_chat_bots_context(
         "<kivio_bots_roster>\n\
          当前 Kivio 应用内的常驻数字员工（Bots）：\n\
          {roster}\n\
-         当用户询问当前有哪些 Bot、查看某位 Bot 的事项进展，或在完成阶段工作后说“把这个交给某某 Bot 处理/跟进”时，请直接调用 `bot_send` 工具（`action=\"list\"` 查看名录与待办计数、`action=\"items\"` 查看对方事项看板、`action=\"send\"` 发送协作请求：`purpose=\"handoff\"` 正式移交接手并写明已完成结果与验收边界、`purpose=\"question\"` 提问并在对方作答后自动唤醒本会话、`purpose=\"status\"` 静默追加事项备注），切勿去扫描外部目录或调用其他软件的 CLI（除非用户明确点名其他软件）。\n\
+         当用户要求创建新的 Bot（可同时派活）、询问当前有哪些 Bot、查看某位 Bot 的事项进展，或在完成阶段工作后说“把这个交给某某 Bot 处理/跟进”时，请直接调用 `bot_send` 工具（`action=\"templates\"` 查看内置模板、`action=\"create\"` 新建持久 Bot 并可传入 `task` 跳过破冰直接开干、`action=\"list\"` 查看名录与待办计数、`action=\"items\"` 查看对方事项看板、`action=\"send\"` 发送协作请求：`purpose=\"handoff\"` 正式移交接手并写明已完成结果与验收边界、`purpose=\"question\"` 提问并在对方作答后自动唤醒本会话、`purpose=\"status\"` 静默追加事项备注），切勿去扫描外部目录或调用其他软件的 CLI（除非用户明确点名其他软件）。在回复正文中提及某位 Bot 时，请直接写 `@名称`（系统会自动渲染为头像与名称），不要附加括号内的内部 slug 或 id。\n\
          </kivio_bots_roster>"
     );
     if let Some(user_text) = latest_user_text {
@@ -429,6 +429,14 @@ pub fn build_ordinary_chat_bots_context(
 pub fn build_cli_bots_instructions(
     store: &BotStore,
     caller_bot_id: Option<&str>,
+) -> Option<String> {
+    build_cli_bots_instructions_for_session(store, caller_bot_id, false)
+}
+
+pub fn build_cli_bots_instructions_for_session(
+    store: &BotStore,
+    caller_bot_id: Option<&str>,
+    can_create: bool,
 ) -> Option<String> {
     if let Some(bot_id) = caller_bot_id.map(str::trim).filter(|s| !s.is_empty()) {
         let mut hint = super::tools::CLI_BOT_TOOLS_HINT.to_string();
@@ -451,11 +459,15 @@ pub fn build_cli_bots_instructions(
         }
         return Some(hint);
     }
-    let roster = format_kivio_bots_roster_lines(store, None)?;
+    let Some(roster) = format_kivio_bots_roster_lines(store, None) else {
+        return can_create.then(|| {
+            "Kivio Bots: when the user asks to create a persistent Kivio Bot (digital coworker) or create a Bot to handle a task, use Kivio-server's `tool_search` with query `bot_send`, then `tool_call` with `name: \"bot_send\"` (`action: \"templates\"` to inspect templates, or `action: \"create\"` with `name`, optional `role`/`template_id`, optional `agent`/`model`, and optional `task` to skip the first-run icebreaker and start working immediately).".to_string()
+        });
+    };
     Some(format!(
         "Kivio Bots (resident digital coworkers in this Kivio app):\n\
          {roster}\n\
-         When the user asks what Bots exist, checks a Bot's open items/progress, or asks to hand off follow-up work or ask a question to a Bot, use Kivio-server's `tool_search` with query `bot_send`, then `tool_call` with `name: \"bot_send\"` (`action: \"list\"` for roster & counts, `action: \"items\"` with `to` to inspect a Bot's items, or `action: \"send\"` with `to`, `purpose: \"handoff\" | \"question\" | \"status\"`, `subject`, and `body`). For `handoff`, include concrete context, relevant file paths/results, and what done looks like (`new_topic: true` if it deserves a fresh topic chat); for `question`, end your turn after sending and Kivio will automatically wake this chat when the Bot replies. Always use `Kivio-server` `bot_send` for Bots in this app — do NOT scan external dot-directories or invoke third-party CLIs unless the user explicitly names another app."
+         When the user asks to create a new Bot (optionally with an initial task), asks what Bots exist, checks a Bot's open items/progress, or asks to hand off follow-up work or ask a question to a Bot, use Kivio-server's `tool_search` with query `bot_send`, then `tool_call` with `name: \"bot_send\"` (`action: \"templates\"` for templates, `action: \"create\"` with `name`, optional `role`/`template_id`, optional `agent`/`model`, and optional `task` to skip the icebreaker and start immediately; `action: \"list\"` for roster & counts; `action: \"items\"` with `to` to inspect a Bot's items; or `action: \"send\"` with `to`, `purpose: \"handoff\" | \"question\" | \"status\"`, `subject`, and `body`). Use `action=chats` to find a Bot chat ID, then pass `conversation_id` with a question or handoff. To open a fresh topic for either, pass `new_topic: true`. For `handoff`, include concrete context, relevant file paths/results, and what done looks like; for `question`, end your turn after sending and Kivio will automatically wake this chat when the Bot replies. When referring to a Bot in user-facing replies, write `@BotName` directly (do NOT append internal `@slug` or `id` in parentheses). Always use `Kivio-server` `bot_send` for Bots in this app — do NOT scan external dot-directories or invoke third-party CLIs unless the user explicitly names another app."
     ))
 }
 
@@ -472,9 +484,7 @@ pub fn on_bot_turn_finished(
     app: &AppHandle,
     bot_id: &str,
     conversation_id: &str,
-    last_user_message_id: Option<&str>,
     last_user_content: Option<&str>,
-    assistant_reply_text: Option<&str>,
     completed_ok: bool,
 ) {
     let Some(bots) = super::try_service(app) else {
@@ -501,20 +511,6 @@ pub fn on_bot_turn_finished(
             if bot.first_run && is_home && !is_kickoff {
                 let _ = bots.store.end_first_run(bot_id);
             }
-        }
-    }
-
-    // 3. Settle incoming peer-bot `question` requests if this turn answered one.
-    if completed_ok {
-        if let (Some(msg_id), Some(reply)) = (last_user_message_id, assistant_reply_text) {
-            super::peer::settle_incoming_peer_turn(
-                app,
-                &bots.store,
-                bot_id,
-                conversation_id,
-                msg_id,
-                reply,
-            );
         }
     }
 
@@ -594,6 +590,10 @@ mod tests {
         let store = BotStore::open(dir.path().to_path_buf()).unwrap();
         assert!(build_ordinary_chat_bots_context(&store, Some("有哪些 Bot")).is_none());
         assert!(build_cli_bots_instructions(&store, None).is_none());
+        let writable_cli = build_cli_bots_instructions_for_session(&store, None, true)
+            .expect("writable top-level CLI session should discover bot_send creation");
+        assert!(writable_cli.contains("bot_send"));
+        assert!(writable_cli.contains("create"));
     }
 
     #[test]

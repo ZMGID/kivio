@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../../api/tauri'
 import type { BotDirectMessage, BotDirectMessagePage, BotSummary } from '../../api/botContracts'
 import { LangContext } from '../../components/i18n'
-import { chatApi } from '../api'
 import { draftKey, getComposerDraft, setComposerDraft } from '../composerDraft'
 import { BotChatsPanel } from './BotChatsPanel'
 import { BotDirectHistoryProvider, BotDirectHistorySurface, BotDirectReceipt } from './BotDirectHistory'
@@ -15,6 +14,7 @@ vi.mock('../../api/tauri', () => ({
   isTauriRuntime: () => tauriActive,
   api: {
     botDirectContacts: vi.fn(),
+    botDirectReceivingTopics: vi.fn(),
     botDirectPage: vi.fn(),
     botDirectRetry: vi.fn(),
     botDirectRebind: vi.fn(),
@@ -27,7 +27,7 @@ vi.mock('../../api/tauri', () => ({
 
 vi.mock('../api', () => ({
   chatApi: {
-    getBotConversations: vi.fn(),
+    getBotConversations: vi.fn(async () => []),
   },
 }))
 
@@ -114,10 +114,10 @@ describe('BotDirectHistory & BotChatsPanel', () => {
       const filtered = query.threadId ? rows.filter(m => m.threadId === query.threadId) : rows
       return { messages: structuredClone(filtered), hasEarlier: false, hasLater: false }
     })
-    vi.mocked(chatApi.getBotConversations).mockResolvedValue([
-      { id: 'conv_archived', title: '旧归档话题', archived: true, created_at: 1, updated_at: 1, message_count: 1 },
-      { id: 'conv_mail_inbox', title: '邮件管家 · 新收件话题', archived: false, created_at: 2, updated_at: 2, message_count: 0 },
-    ] as never)
+    vi.mocked(api.botDirectReceivingTopics).mockResolvedValue([
+      { id: 'conv_mail_home', title: '邮件管家', isHome: true },
+      { id: 'conv_mail_inbox', title: '邮件管家 · 新收件话题', isHome: false },
+    ])
     vi.mocked(api.botDirectRebind).mockImplementation(async (_botId, messageId, convId, version) => {
       const target = rows.find(m => m.messageId === messageId)
       if (!target || target.bindingVersion !== version) throw new Error('version mismatch')
@@ -176,6 +176,7 @@ describe('BotDirectHistory & BotChatsPanel', () => {
     const deliverBtn = within(archivedArticle).getByRole('button', { name: '重新投递' })
     expect(deliverBtn).toBeDisabled()
     fireEvent.click(reopenedSelect)
+    expect(screen.getByRole('option', { name: '主对话 · 邮件管家' })).toBeVisible()
     fireEvent.click(screen.getByRole('option', { name: '邮件管家 · 新收件话题' }))
     expect(deliverBtn).toBeEnabled()
     deliverBtn.focus()
@@ -186,6 +187,22 @@ describe('BotDirectHistory & BotChatsPanel', () => {
     fireEvent.click(within(privateChat).getByRole('button', { name: '关闭聊天' }))
     expect(screen.queryByRole('region', { name: '首席日常助理 ⇄ 邮件管家' })).toBeNull()
     await waitFor(() => expect(receiptBtn).toHaveFocus())
+  })
+
+  it('opens the receiving topic attached to a delivered message', async () => {
+    const openTopic = vi.fn()
+    const message = makeMessage({ messageId: 'msg_topic', sequence: 1, targetConversationId: 'conv_mail_inbox' })
+    vi.mocked(api.botDirectPage).mockResolvedValue({ messages: [message], hasEarlier: false, hasLater: false })
+    render(
+      <LangContext.Provider value="zh">
+        <BotDirectHistoryProvider botId={chiefBot.id} conversationId="conv_chief_home" onOpenTopic={openTopic}>
+          <BotDirectHistorySurface><BotDirectReceipt reference={message} /></BotDirectHistorySurface>
+        </BotDirectHistoryProvider>
+      </LangContext.Provider>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '已发消息给 邮件管家' }))
+    fireEvent.click(await screen.findByRole('button', { name: '打开接收话题' }))
+    expect(openTopic).toHaveBeenCalledWith('conv_mail_inbox', 'msg_topic')
   })
 
   it('shows the latest 25 messages across exchanges as new messages arrive', async () => {
@@ -264,5 +281,47 @@ describe('BotDirectHistory & BotChatsPanel', () => {
     expect(screen.getAllByRole('article')).toHaveLength(25)
     expect(screen.getByText('往来记录 0')).toBeVisible()
     expect(screen.queryByText('往来记录 25')).toBeNull()
+  })
+
+  it('surfaces recipient turn failures on delivered messages and allows retrying without rebinding', async () => {
+    const failedTurn = makeMessage({
+      messageId: 'msg_turn_err',
+      sequence: 1,
+      deliveryState: 'delivered',
+      roundFinished: true,
+      hasReply: false,
+      error: 'Codex CLI 未启动',
+      canRetry: true,
+    })
+    vi.mocked(api.botDirectPage).mockImplementation(async () => ({
+      messages: [structuredClone(failedTurn)],
+      hasEarlier: false,
+      hasLater: false,
+    }))
+    vi.mocked(api.botDirectRetry).mockImplementation(async () => {
+      failedTurn.error = null
+      failedTurn.roundFinished = false
+      failedTurn.canRetry = false
+    })
+
+    render(
+      <LangContext.Provider value="zh">
+        <BotDirectHistoryProvider botId={chiefBot.id} conversationId="conv_chief_home">
+          <BotDirectHistorySurface>
+            <BotDirectReceipt reference={failedTurn} />
+          </BotDirectHistorySurface>
+        </BotDirectHistoryProvider>
+      </LangContext.Provider>,
+    )
+
+    expect(await screen.findByText('· 回合执行失败')).toBeVisible()
+    expect(screen.getByText('Codex CLI 未启动')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '查看并重试' }))
+
+    const privateChat = await screen.findByRole('region', { name: '首席日常助理 ⇄ 邮件管家' })
+    expect(await within(privateChat).findByText(/回合执行失败 · Codex CLI 未启动/)).toBeVisible()
+    fireEvent.click(within(privateChat).getByRole('button', { name: '重试' }))
+    await waitFor(() => expect(api.botDirectRetry).toHaveBeenCalledWith(chiefBot.id, 'msg_turn_err'))
+    await waitFor(() => expect(within(privateChat).getByText('已送达，尚无答复')).toBeVisible())
   })
 })

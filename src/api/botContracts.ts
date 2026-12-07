@@ -23,10 +23,8 @@ export type ParsedBotSystemTurn =
       lines: string[]
     }
   | {
-      kind: 'peer_request'
+      kind: 'work_request'
       senderName: string
-      senderBotId?: string
-      senderKind?: 'bot' | 'conversation'
       sourceConversationId?: string
       sourceMessageId?: string
       purpose: string
@@ -34,7 +32,7 @@ export type ParsedBotSystemTurn =
       body: string
     }
   | {
-      kind: 'peer_reply'
+      kind: 'work_reply'
       senderName: string
       senderBotId?: string
       sourceConversationId?: string
@@ -67,14 +65,11 @@ export function parseBotSystemTurnMessage(
       lines,
     }
   }
-  const isWorkConvRequest = trimmed.startsWith('[工作会话协同请求 · ')
-  if (trimmed.startsWith('[跨数字员工请求 · ') || isWorkConvRequest) {
+  if (trimmed.startsWith('[工作会话协同请求 · ')) {
     const nl = trimmed.indexOf('\n')
     const head = nl >= 0 ? trimmed.slice(0, nl) : trimmed
     const senderName =
-      head.match(/来自(?:对话)?「([^」]+)」/)?.[1]?.trim() ||
-      (isWorkConvRequest ? '当前工作会话' : '其他数字员工')
-    const senderBotId = head.match(/\(id:\s*`([^`]+)`\)/)?.[1]?.trim()
+      head.match(/来自对话「([^」]+)」/)?.[1]?.trim() || '当前工作会话'
     const sourceConversationId = head.match(/\(conv:\s*`([^`]+)`\)/)?.[1]?.trim()
     const sourceMessageId = head.match(/\(message:\s*`([^`]+)`\)/)?.[1]?.trim()
     const purpose = head.match(/类型：([a-z_]+)/i)?.[1]?.trim() || 'question'
@@ -82,10 +77,8 @@ export function parseBotSystemTurnMessage(
     const xmlBody = trimmed.match(/<peer_bot_message[^>]*>([\s\S]*?)<\/peer_bot_message>/)?.[1]?.trim()
     const body = xmlBody ?? (nl >= 0 ? trimmed.slice(nl + 1).trim() : '')
     return {
-      kind: 'peer_request',
+      kind: 'work_request',
       senderName,
-      ...(senderBotId ? { senderBotId } : {}),
-      ...(isWorkConvRequest ? { senderKind: 'conversation' as const } : {}),
       ...(sourceConversationId ? { sourceConversationId } : {}),
       ...(sourceMessageId ? { sourceMessageId } : {}),
       purpose,
@@ -93,7 +86,7 @@ export function parseBotSystemTurnMessage(
       body,
     }
   }
-  if (trimmed.startsWith('[跨数字员工问题回执 · ')) {
+  if (trimmed.startsWith('[工作会话咨询回执 · ') || trimmed.startsWith('[跨数字员工问题回执 · ')) {
     const nl = trimmed.indexOf('\n')
     const head = nl >= 0 ? trimmed.slice(0, nl) : trimmed
     const senderName = head.match(/来自「([^」]+)」/)?.[1]?.trim() || '其他数字员工'
@@ -104,7 +97,7 @@ export function parseBotSystemTurnMessage(
     const xmlBody = trimmed.match(/<peer_bot_reply[^>]*>([\s\S]*?)<\/peer_bot_reply>/)?.[1]?.trim()
     const body = xmlBody ?? (nl >= 0 ? trimmed.slice(nl + 1).trim() : '')
     return {
-      kind: 'peer_reply',
+      kind: 'work_reply',
       senderName,
       ...(senderBotId ? { senderBotId } : {}),
       ...(sourceConversationId ? { sourceConversationId } : {}),
@@ -133,8 +126,30 @@ export function parseBotDirectPromptMessageId(content: string | undefined | null
   return /^本条消息 ID：(msg_dm_[A-Za-z0-9_-]+)(?=。|\s|$)/m.exec(content)?.[1]
 }
 
+export function parseBotWorkRequestId(content: string | undefined | null): string | undefined {
+  if (!content) return undefined
+  return /^协作请求 ID：(msg_(?:peer|ord)_[A-Za-z0-9_-]+)(?=。|\s|$)/m.exec(content)?.[1]
+}
+
+const RETIRED_BOT_RELAY_HEADERS = [
+  { prefix: '[跨数字员工请求 · ', bodyTag: '<peer_bot_message', botOnly: false },
+  { prefix: '[跨数字员工问题回执 · ', bodyTag: '<peer_bot_reply', botOnly: true },
+]
+
+export function isRetiredBotRelayTitle(title: string, inBotConversation = true): boolean {
+  const trimmed = title.trimStart()
+  return RETIRED_BOT_RELAY_HEADERS.some(({ prefix, botOnly }) => (!botOnly || inBotConversation) && trimmed.startsWith(prefix))
+}
+
+export function isRetiredBotRelay(content: string | undefined | null, inBotConversation = true): boolean {
+  const text = content?.trimStart() ?? ''
+  return RETIRED_BOT_RELAY_HEADERS.some(
+    ({ prefix, bodyTag, botOnly }) => (!botOnly || inBotConversation) && text.startsWith(prefix) && text.includes(bodyTag),
+  )
+}
+
 export function isBotSyntheticUserMessage(content: string | undefined | null): boolean {
-  return parseBotSystemTurnMessage(content) !== null || parseBotDirectPromptHeader(content) !== null
+  return isRetiredBotRelay(content) || parseBotSystemTurnMessage(content) !== null || parseBotDirectPromptHeader(content) !== null
 }
 
 export function summarizeBotSystemTurnPreview(content: string | undefined | null): string | null {
@@ -151,16 +166,13 @@ export function summarizeBotSystemTurnPreview(content: string | undefined | null
       return '初始建档引导'
     case 'item_wakeup':
       return parsed.header
-    case 'peer_request': {
+    case 'work_request': {
       const action = parsed.purpose === 'handoff' ? '任务移交' : '协同提问'
-      const prefix =
-        parsed.senderKind === 'conversation'
-          ? `来自对话「${parsed.senderName}」的${action}`
-          : `来自「${parsed.senderName}」的${action}`
+      const prefix = `来自对话「${parsed.senderName}」的${action}`
       return parsed.subject ? `${prefix}：${parsed.subject}` : prefix
     }
-    case 'peer_reply':
-      return `来自「${parsed.senderName}」的协同答复`
+    case 'work_reply':
+      return `消息来自「${parsed.senderName}」`
   }
 }
 
@@ -303,11 +315,18 @@ export interface BotDirectMessage extends BotDirectMessageRef {
   targetConversationId: string
   roundFinished?: boolean
   hasReply?: boolean
+  canRetry?: boolean
 }
 
 export interface BotDirectContact {
   botId: string
   name: string
+}
+
+export interface BotReceivingTopic {
+  id: string
+  title: string
+  isHome: boolean
 }
 
 export interface BotDirectMessageQuery {

@@ -47,7 +47,7 @@ import { useTauriEvent } from '../hooks/useTauriEvent'
 import { useScheduledTasks } from '../scheduledTasks/useScheduledTasks'
 import { BotAvatar } from './BotAvatar'
 import { SmoothCollapse } from './SmoothCollapse'
-import { botErrorMessage, findBotById, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
+import { botErrorMessage, findBotById, markBotActivitySeen, refreshBotsSnapshot, useBotsSnapshot } from './botsStore'
 
 const OWNER_STATUS_OPTIONS: Array<{ value: BotItemStatus; labelZh: string; labelEn: string }> = [
   { value: 'planned', labelZh: '计划中', labelEn: 'Planned' },
@@ -863,16 +863,14 @@ export function BotItemsPanel({
       setItems(list)
       if (active && bot?.unseenItemActivity) {
         const maxLoaded = list.reduce((mx, it) => Math.max(mx, it.lastEventId || 0), 0)
-        void api
-          .botsMarkItemsSeen(botId, maxLoaded > 0 ? maxLoaded : undefined)
-          .catch(() => {})
+        markBotActivitySeen(botId, Math.max(bot.itemsLastEventId || 0, maxLoaded))
       }
     } catch (err) {
       notifyError(botErrorMessage(err))
     } finally {
       setLoading(false)
     }
-  }, [active, bot?.unseenItemActivity, botId, showClosed])
+  }, [active, bot?.itemsLastEventId, bot?.unseenItemActivity, botId, showClosed])
 
   useEffect(() => {
     if (!active || !botId) return

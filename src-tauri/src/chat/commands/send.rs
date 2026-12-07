@@ -986,7 +986,7 @@ async fn send_reserved(
             .bot_id
             .as_deref()
             .ok_or("只有参与私聊的 Bot 话题可以引用消息")?;
-        crate::bots::direct::validate_binding(&conversation, bot)?;
+        crate::bots::routing::validate_binding(&conversation, bot)?;
         crate::bots::service(&app)
             .store
             .direct_check_quote(id, bot, &conversation_id)?;
@@ -1200,6 +1200,11 @@ async fn send_reserved(
         None
     };
 
+    let is_direct_retry = check_target.is_some()
+        && user_message_id.starts_with(crate::bots::direct::PREFIX)
+        && conversation.messages.last().is_some_and(|item| {
+            item.id == user_message_id && item.role == "user" && item.bot_direct_message.is_some()
+        });
     // 创建用户消息
     let user_message = ChatMessage {
         turn_model: None,
@@ -1213,6 +1218,7 @@ async fn send_reserved(
                 &app,
                 &conversation,
                 &user_message_id,
+                is_direct_retry,
             )?)
         } else {
             None
@@ -1246,7 +1252,9 @@ async fn send_reserved(
 
     let user_fact = prepared_user_fact(&api_content, &user_message.attachments);
 
-    conversation.messages.push(user_message.clone());
+    if !is_direct_retry {
+        conversation.messages.push(user_message.clone());
+    }
     conversation.updated_at = chrono::Local::now().timestamp();
     let provisional_title = {
         let candidate = generate_title(&title_source);
@@ -1285,32 +1293,52 @@ async fn send_reserved(
                 if let Some(check) = check_target {
                     check(latest)?;
                 }
+                let reusing_direct_input = user_message.bot_direct_message.is_some()
+                    && latest.messages.last().is_some_and(|item| {
+                        item.id == user_message.id
+                            && item.role == "user"
+                            && item.bot_direct_message.is_some()
+                    });
                 if user_message.bot_direct_message.is_some() {
-                    crate::bots::direct::incoming(&app,latest,&user_message.id)?;
+                    crate::bots::direct::incoming(&app,latest,&user_message.id,reusing_direct_input)?;
                 }
                 if let Some(quoted)=user_message.bot_direct_reply_to.as_deref() {
                     let bot=latest.bot_id.as_deref().ok_or("当前话题不属于 Bot")?;
-                    crate::bots::direct::validate_binding(latest,bot)?;
+                    crate::bots::routing::validate_binding(latest,bot)?;
                     crate::bots::service(&app).store.direct_check_quote(quoted,bot,&latest.id)?;
                 }
-                if latest
-                    .messages
-                    .iter()
-                    .any(|item| item.id == user_message.id)
-                {
-                    return Err(format!("message already exists: {}", user_message.id));
-                }
-                if latest.agent_runtime.is_external() {
-                    crate::external_agents::session::handoff::check_before_user_append(&app, latest)?;
+                if reusing_direct_input {
+                    if !latest.agent_runtime.is_external() {
+                        crate::chat::session_history::ensure_migrated(latest)?;
+                        crate::chat::session_history::admit_pending_reports(latest)?;
+                    }
+                    if let Some(last) = latest.messages.last_mut() {
+                        last.stream_outcome = None;
+                    }
+                    if !fan_out {
+                        let index = latest.messages.len() - 1;
+                        record_turn_model(latest, index, &app_state.settings_read());
+                    }
                 } else {
-                    crate::chat::session_history::ensure_migrated(latest)?;
-                    crate::chat::session_history::admit_pending_reports(latest)?;
-                    crate::chat::session_history::admit_input(latest, &user_message.id, vec![user_fact])?;
-                }
-                latest.messages.push(user_message);
-                if !fan_out {
-                    let index = latest.messages.len() - 1;
-                    record_turn_model(latest, index, &app_state.settings_read());
+                    if latest
+                        .messages
+                        .iter()
+                        .any(|item| item.id == user_message.id)
+                    {
+                        return Err(format!("message already exists: {}", user_message.id));
+                    }
+                    if latest.agent_runtime.is_external() {
+                        crate::external_agents::session::handoff::check_before_user_append(&app, latest)?;
+                    } else {
+                        crate::chat::session_history::ensure_migrated(latest)?;
+                        crate::chat::session_history::admit_pending_reports(latest)?;
+                        crate::chat::session_history::admit_input(latest, &user_message.id, vec![user_fact])?;
+                    }
+                    latest.messages.push(user_message);
+                    if !fan_out {
+                        let index = latest.messages.len() - 1;
+                        record_turn_model(latest, index, &app_state.settings_read());
+                    }
                 }
                 // 往归档对话里继续发 = 重新启用。否则侧栏排除归档后，乐观行一剪这条就消失。
                 latest.archived = false;

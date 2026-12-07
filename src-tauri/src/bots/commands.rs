@@ -41,6 +41,15 @@ pub(crate) fn bot_dm_contacts(
 }
 
 #[tauri::command]
+pub(crate) async fn bot_dm_receiving_topics(
+    app: AppHandle,
+    bot_id: String,
+) -> Result<Vec<super::routing::ReceivableTopic>, String> {
+    let bot = service(&app).store.get_bot(&bot_id)?;
+    super::routing::list_topics(&app, &bot).await
+}
+
+#[tauri::command]
 pub(crate) fn bot_dm_page(
     app: AppHandle,
     bot_id: String,
@@ -51,7 +60,7 @@ pub(crate) fn bot_dm_page(
     after: Option<i64>,
     limit: Option<u32>,
 ) -> Result<DirectPage, String> {
-    service(&app).store.direct_page(&DirectPageQuery {
+    let mut page = service(&app).store.direct_page(&DirectPageQuery {
         bot_id,
         peer_bot_id,
         thread_id,
@@ -59,7 +68,9 @@ pub(crate) fn bot_dm_page(
         before,
         after,
         limit,
-    })
+    })?;
+    super::direct::enrich_page(&app, &mut page);
+    Ok(page)
 }
 
 fn participant_message(app: &AppHandle, bot_id: &str, id: &str) -> Result<DirectMessage, String> {
@@ -85,6 +96,8 @@ pub(crate) async fn bot_dm_retry(
         bots.store.direct_retry(&message_id, m.binding_version)?;
         super::direct::changed(&app, &message_id);
         bots.peer_mail_changed.notify_one();
+    } else if m.delivery == DirectDelivery::Delivered && !m.has_reply {
+        super::direct::retry_delivered(&app, &m).await?;
     }
     Ok(())
 }
@@ -107,7 +120,7 @@ pub(crate) async fn bot_dm_rebind(
         return Err("接收话题已变更，请刷新往来后重试".into());
     }
     let target = crate::chat::storage::load_conversation(&app, &conversation_id)?;
-    super::direct::validate_binding(&target, &m.to_bot_id)?;
+    super::routing::validate_receiving_topic(&app, &target, &m.to_bot_id)?;
     // A rebind also retargets siblings in this direction. Settle inputs committed just
     // before a crash and fence a queued send's final chat write while switching the binding.
     if crate::chat::storage::conversation_file_path(&app, &m.target_conversation_id)?
@@ -206,7 +219,11 @@ pub async fn bots_delete(
     bot_id: String,
     delete_home_folder: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    delete_bot_and_cleanup(&app, &bot_id, delete_home_folder.unwrap_or(false)).await?;
+    // Older clients may have promised the user that their files would be kept.
+    if delete_home_folder != Some(true) {
+        return Err("请刷新界面，确认同时删除 Bot 及其家目录后重试。".into());
+    }
+    delete_bot_and_cleanup(&app, &bot_id).await?;
     Ok(serde_json::json!({ "success": true }))
 }
 

@@ -2433,6 +2433,15 @@ pub(crate) async fn chat_reply_with_model(
     );
     let _arm_guard = arm.register(&app, &conversation_id, conversation.revision);
     let run_entry = agent_run_entry_label(crate::chat::agent::AgentRunEntry::Send);
+    let _bot_activity = arm_conversation
+        .bot_id
+        .as_deref()
+        .map(|bot_id| {
+            crate::bots::service(&app)
+                .inner()
+                .begin_activity(bot_id, &conversation_id)
+        })
+        .transpose()?;
     let bot_guard = arm_conversation
         .bot_id
         .as_deref()
@@ -2458,7 +2467,7 @@ pub(crate) async fn chat_reply_with_model(
     .await;
     if let Some((bot_id, conv_id)) = bot_guard {
         let ok = outcome.as_ref().is_ok_and(|r| r.error.is_none());
-        crate::bots::runtime::on_bot_turn_finished(&app, &bot_id, &conv_id, None, None, None, ok);
+        crate::bots::runtime::on_bot_turn_finished(&app, &bot_id, &conv_id, None, ok);
     }
 
     let outcome = arm.normalize_outcome(outcome, run_entry, user_skill_id.as_deref());

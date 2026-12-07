@@ -1,3 +1,5 @@
+use crate::bots::routing::SendDestination;
+
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -112,8 +114,7 @@ pub(crate) struct DirectSend<'a> {
     pub subject: &'a str,
     pub body: &'a str,
     pub kind: DirectKind,
-    pub item_number: Option<i64>,
-    pub new_topic: bool,
+    pub destination: SendDestination,
     pub causal_message_id: Option<&'a str>,
 }
 
@@ -156,6 +157,8 @@ pub(crate) struct DirectMessage {
     pub binding_version: i64,
     pub round_finished: bool,
     pub has_reply: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_retry: bool,
 }
 
 #[derive(Debug)]
@@ -225,6 +228,7 @@ fn read_message(row: &Row<'_>) -> rusqlite::Result<DirectMessage> {
         binding_version: row.get(16)?,
         round_finished: row.get(17)?,
         has_reply: row.get(18)?,
+        can_retry: false,
     })
 }
 
@@ -324,11 +328,13 @@ fn send_fingerprint(send: &DirectSend<'_>) -> String {
         send.subject,
         send.body,
         send.kind.as_str(),
-        send.item_number,
-        send.new_topic,
+        send.destination.item_number(),
+        send.destination == SendDestination::NewTopic,
     );
-    // A tuple of strings, booleans and optional strings always serializes.
-    sha256_json(&fields)
+    match send.destination.topic_id() {
+        Some(topic_id) => sha256_json(&(fields, topic_id)),
+        None => sha256_json(&fields),
+    }
 }
 
 fn sha256_json(value: &impl Serialize) -> String {
@@ -410,11 +416,18 @@ fn start_thread(
     if !send.kind.is_first() || source.bot_id == route.to_bot_id {
         return Err("需要向另一位 Bot 发起提问或移交。".into());
     }
-    if let Some(number) = send.item_number {
+    if send
+        .destination
+        .topic_id()
+        .is_some_and(|id| id != route.target_conversation_id)
+    {
+        return Err("接收话题与指定话题不一致".into());
+    }
+    if let Some(number) = send.destination.item_number() {
         let owned = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM bot_items WHERE uid = ?1 AND owner_bot_id = ?2 AND number = ?3)",
-                params![route.item_uid, route.to_bot_id, number],
+                "SELECT EXISTS(SELECT 1 FROM bot_items WHERE uid = ?1 AND owner_bot_id = ?2 AND number = ?3 AND conversation_id = ?4)",
+                params![route.item_uid, route.to_bot_id, number, route.target_conversation_id],
                 |row| row.get::<_, bool>(0),
             )
             .map_err(sql_error)?;
@@ -505,16 +518,17 @@ fn causal_hop(
     let Some(id) = causal_message_id else {
         return Ok(0);
     };
-    tx.query_row(
-        "SELECT m.hop FROM bot_dm_messages m JOIN bot_dm_outbox o USING (message_id)
+    Ok(tx
+        .query_row(
+            "SELECT m.hop FROM bot_dm_messages m JOIN bot_dm_outbox o USING (message_id)
          WHERE m.message_id = ?1 AND m.to_bot_id = ?2 AND o.target_conversation_id = ?3
            AND (?4 IS NULL OR m.thread_id = ?4)",
-        params![id, source.bot_id, source.conversation_id, reply_thread_id],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(sql_error)?
-    .ok_or_else(|| "当前会话无法继承该 Bot 私聊的投递上下文。".into())
+            params![id, source.bot_id, source.conversation_id, reply_thread_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .unwrap_or(0))
 }
 
 fn quote_thread(
@@ -675,6 +689,7 @@ impl BotStore {
                 binding_version: destination.binding_version,
                 round_finished: false,
                 has_reply: false,
+                can_retry: false,
             };
             let prompt = build_prompt(&message)?;
             tx.execute(
@@ -797,14 +812,34 @@ impl BotStore {
         })
     }
 
-    pub(crate) fn direct_finish_round(&self, id: &str) -> Result<(), String> {
+    pub(crate) fn direct_settle_round(&self, id: &str, error: Option<&str>) -> Result<(), String> {
         self.with_conn(|conn| {
             conn.execute(
-                "UPDATE bot_dm_outbox SET round_finished = 1
+                "UPDATE bot_dm_outbox SET round_finished = 1, error = ?2
                  WHERE message_id = ?1 AND state = 'delivered'",
-                [id],
+                params![id, error],
             )
             .map(|_| ())
+            .map_err(sql_error)
+        })
+    }
+
+    pub(crate) fn direct_finish_round(&self, id: &str) -> Result<(), String> {
+        self.direct_settle_round(id, None)
+    }
+
+    pub(crate) fn direct_clear_round(
+        &self,
+        id: &str,
+        expected_version: i64,
+    ) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE bot_dm_outbox SET error = NULL, round_finished = 0
+                 WHERE message_id = ?1 AND binding_version = ?2 AND state = 'delivered'",
+                params![id, expected_version],
+            )
+            .map(|updated| updated == 1)
             .map_err(sql_error)
         })
     }

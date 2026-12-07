@@ -11,6 +11,7 @@ pub(crate) mod direct;
 pub mod items;
 pub mod memory;
 pub mod peer;
+pub(crate) mod routing;
 pub mod runtime;
 pub mod store;
 pub mod templates;
@@ -36,12 +37,61 @@ use types::{Bot, BotCreateInput, BotSummary, BotUpdateInput, BOT_KICKOFF_PREFIX}
 
 pub const CHANGED_EVENT: &str = "bots-changed";
 
+#[derive(Default)]
+struct BotActivity {
+    deleting: bool,
+    conversations: HashMap<String, usize>,
+}
+
+pub(crate) struct BotActivityGuard<'a> {
+    bots: &'a Bots,
+    bot_id: String,
+    conversation_id: String,
+}
+
+impl Drop for BotActivityGuard<'_> {
+    fn drop(&mut self) {
+        let mut activities = self.bots.activities.lock();
+        if let Some(activity) = activities.get_mut(&self.bot_id) {
+            if let Some(count) = activity.conversations.get_mut(&self.conversation_id) {
+                *count -= 1;
+                if *count == 0 {
+                    activity.conversations.remove(&self.conversation_id);
+                }
+            }
+            if activity.conversations.is_empty() && !activity.deleting {
+                activities.remove(&self.bot_id);
+            }
+        }
+        self.bots.activity_changed.notify_waiters();
+    }
+}
+
+struct BotDeletionGuard<'a> {
+    bots: &'a Bots,
+    bot_id: &'a str,
+}
+
+impl Drop for BotDeletionGuard<'_> {
+    fn drop(&mut self) {
+        let mut activities = self.bots.activities.lock();
+        if let Some(activity) = activities.get_mut(self.bot_id) {
+            activity.deleting = false;
+            if activity.conversations.is_empty() {
+                activities.remove(self.bot_id);
+            }
+        }
+    }
+}
+
 pub struct Bots {
     pub store: BotStore,
     pub memory_turns: memory::MemoryTurnRegistry,
     pub context_cache: runtime::BotTurnContextCache,
     peer_send_lock: tokio::sync::Mutex<()>,
     peer_mail_changed: tokio::sync::Notify,
+    activities: parking_lot::Mutex<HashMap<String, BotActivity>>,
+    activity_changed: tokio::sync::Notify,
     home_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -54,8 +104,83 @@ impl Bots {
             context_cache: runtime::BotTurnContextCache::default(),
             peer_send_lock: tokio::sync::Mutex::new(()),
             peer_mail_changed: tokio::sync::Notify::new(),
+            activities: Default::default(),
+            activity_changed: tokio::sync::Notify::new(),
             home_locks: parking_lot::Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(crate) fn ensure_available(&self, bot_id: &str) -> Result<(), String> {
+        let activities = self.activities.lock();
+        self.check_activity_admission(&activities, bot_id)
+    }
+
+    fn check_activity_admission(
+        &self,
+        activities: &HashMap<String, BotActivity>,
+        bot_id: &str,
+    ) -> Result<(), String> {
+        if activities
+            .get(bot_id)
+            .is_some_and(|activity| activity.deleting)
+            || self.store.has_retired_home(bot_id)
+        {
+            return Err("Bot 正在删除，请等待删除完成".into());
+        }
+        self.store.get_bot(bot_id).map(|_| ())
+    }
+
+    pub(crate) fn begin_activity(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+    ) -> Result<BotActivityGuard<'_>, String> {
+        let mut activities = self.activities.lock();
+        self.check_activity_admission(&activities, bot_id)?;
+        let activity = activities.entry(bot_id.to_owned()).or_default();
+        *activity
+            .conversations
+            .entry(conversation_id.to_owned())
+            .or_default() += 1;
+        Ok(BotActivityGuard {
+            bots: self,
+            bot_id: bot_id.into(),
+            conversation_id: conversation_id.into(),
+        })
+    }
+
+    fn begin_deletion<'a>(&'a self, bot_id: &'a str) -> Result<BotDeletionGuard<'a>, String> {
+        let mut activities = self.activities.lock();
+        self.store.get_bot(bot_id)?;
+        let activity = activities.entry(bot_id.to_owned()).or_default();
+        if activity.deleting {
+            return Err("Bot 已有删除操作正在执行".into());
+        }
+        activity.deleting = true;
+        Ok(BotDeletionGuard { bots: self, bot_id })
+    }
+
+    pub(crate) fn active_conversations(&self, bot_id: &str) -> Vec<String> {
+        self.activities
+            .lock()
+            .get(bot_id)
+            .map(|activity| activity.conversations.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    async fn wait_until_idle(&self, bot_id: &str) -> Result<(), String> {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let mut notified = std::pin::pin!(self.activity_changed.notified());
+                notified.as_mut().enable();
+                if self.active_conversations(bot_id).is_empty() {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .map_err(|_| "Bot 的后台任务仍在停止中，请重试删除".to_owned())
     }
 
     pub fn home_mutex(&self, bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -170,11 +295,23 @@ pub fn ordinary_chat_bots_context(
     runtime::build_ordinary_chat_bots_context(&bots.store, latest_user_text)
 }
 
-/// Returns CLI daemon instructions for `Kivio-server` Bot tools (for both Bot conversations and
-/// ordinary CLI conversations when at least 1 Bot exists; `None` when 0 Bots exist).
+/// Returns CLI daemon instructions for `Kivio-server` Bot tools (for Bot conversations, ordinary
+/// CLI conversations with existing Bots, and writable top-level CLI conversations that can create Bots).
 pub fn cli_bots_instructions(app: &AppHandle, conversation: &Conversation) -> Option<String> {
     let bots = try_service(app)?;
-    runtime::build_cli_bots_instructions(&bots.store, conversation.bot_id.as_deref())
+    let can_create = !crate::chat::orchestration::is_read_only(conversation)
+        && !conversation.archived
+        && !app
+            .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+            .is_some_and(|queue| queue.owner(&conversation.id).is_some())
+        && !app
+            .try_state::<crate::scheduled_tasks::ScheduledTasks>()
+            .is_some_and(|tasks| tasks.is_scheduled_conversation_busy(&conversation.id));
+    runtime::build_cli_bots_instructions_for_session(
+        &bots.store,
+        conversation.bot_id.as_deref(),
+        can_create,
+    )
 }
 
 /// Resolves `@BotName` / `@slug` mentions in an ordinary CLI turn so mentioning a Bot in a local
@@ -365,6 +502,7 @@ pub async fn ensure_home_conversation(
     let home_mutex = service(app).home_mutex(bot_id);
     let _guard = home_mutex.lock().await;
 
+    service(app).ensure_available(bot_id)?;
     let bot = service(app).store.get_bot(bot_id)?;
     if let Some(existing_id) = bot.home_conversation_id.as_deref() {
         if let Ok(conv) = crate::chat::storage::load_conversation(app, existing_id) {
@@ -403,6 +541,9 @@ pub async fn create_bot_topic_conversation(
     bot_id: &str,
     title: Option<String>,
 ) -> Result<Conversation, String> {
+    let home_mutex = service(app).home_mutex(bot_id);
+    let _guard = home_mutex.lock().await;
+    service(app).ensure_available(bot_id)?;
     let bot = service(app).store.get_bot(bot_id)?;
     // Default to PLACEHOLDER_CONVERSATION_TITLE so Kivio's auto-title generator kicks in on the first message!
     let topic_title = title
@@ -434,12 +575,20 @@ pub async fn create_bot_and_home_chat(
     app: &AppHandle,
     input: BotCreateInput,
 ) -> Result<(BotSummary, Conversation), String> {
+    create_bot_and_home_chat_with_kickoff(app, input, true).await
+}
+
+pub async fn create_bot_and_home_chat_with_kickoff(
+    app: &AppHandle,
+    input: BotCreateInput,
+    run_kickoff: bool,
+) -> Result<(BotSummary, Conversation), String> {
     let include_schedules = input.include_schedules.unwrap_or(true);
     let (bot, template) = service(app).store.create_bot(input)?;
     let home_conv = match ensure_home_conversation(app, &bot.id).await {
         Ok(conv) => conv,
         Err(err) => {
-            let _ = service(app).store.delete_bot(&bot.id, true);
+            let _ = service(app).store.delete_bot(&bot.id);
             return Err(err);
         }
     };
@@ -472,26 +621,31 @@ pub async fn create_bot_and_home_chat(
         }
     }
 
+    if !run_kickoff {
+        let _ = service(app).store.end_first_run(&bot.id);
+    }
     let refreshed_bot = service(app).store.get_bot(&bot.id)?;
-    // Enqueue first-run kickoff turn asynchronously via OrchestrationQueue so UI opens instantaneously.
-    let kickoff_text = build_kickoff_prompt(&refreshed_bot);
-    let app_for_kickoff = app.clone();
-    let bot_id_for_kickoff = refreshed_bot.id.clone();
-    let home_id_for_kickoff = home_conv.id.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(err) = crate::chat::orchestration::enqueue_bot_event(
-            &app_for_kickoff,
-            &bot_id_for_kickoff,
-            &home_id_for_kickoff,
-            &kickoff_text,
-            "bot-created-kickoff",
-            true,
-        )
-        .await
-        {
-            eprintln!("[bots] first-run kickoff enqueue skipped/failed: {err}");
-        }
-    });
+    if run_kickoff {
+        // Enqueue first-run kickoff turn asynchronously via OrchestrationQueue so UI opens instantaneously.
+        let kickoff_text = build_kickoff_prompt(&refreshed_bot);
+        let app_for_kickoff = app.clone();
+        let bot_id_for_kickoff = refreshed_bot.id.clone();
+        let home_id_for_kickoff = home_conv.id.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = crate::chat::orchestration::enqueue_bot_event(
+                &app_for_kickoff,
+                &bot_id_for_kickoff,
+                &home_id_for_kickoff,
+                &kickoff_text,
+                "bot-created-kickoff",
+                true,
+            )
+            .await
+            {
+                eprintln!("[bots] first-run kickoff enqueue skipped/failed: {err}");
+            }
+        });
+    }
 
     let snapshot = service(app).store.snapshot()?;
     let summary = snapshot
@@ -509,6 +663,7 @@ pub async fn update_bot_and_sync(
     bot_id: &str,
     patch: BotUpdateInput,
 ) -> Result<BotSummary, String> {
+    service(app).ensure_available(bot_id)?;
     let runtime_changed = patch.runtime.is_some();
     let name_changed = patch.name.is_some();
     let unpaused = patch.paused == Some(false);
@@ -642,73 +797,106 @@ pub async fn update_bot_and_sync(
     Ok(summary)
 }
 
-pub async fn delete_bot_and_cleanup(
-    app: &AppHandle,
-    bot_id: &str,
-    delete_home_folder: bool,
-) -> Result<(), String> {
+pub async fn delete_bot_and_cleanup(app: &AppHandle, bot_id: &str) -> Result<(), String> {
+    let bots = service(app);
+    let _deletion = bots.begin_deletion(bot_id)?;
     let repo = crate::chat::repository::repository(app);
     let state = app.state::<AppState>();
 
-    // 1. Collect all conversations owned by this Bot (+ delegated worker descendants).
-    let mut bot_conv_ids: Vec<String> = repo
-        .list(app, 0, 10_000, None, None, None)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| c.bot_id.as_deref() == Some(bot_id))
-        .map(|c| c.id)
-        .collect();
-    if let Ok(bot) = service(app).store.get_bot(bot_id) {
-        if let Some(home_id) = bot.home_conversation_id {
-            if !bot_conv_ids.contains(&home_id) {
-                bot_conv_ids.push(home_id);
-            }
-        }
-    }
-    let descendants = app
-        .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
-        .map(|q| q.delegated_descendants(&bot_conv_ids))
-        .unwrap_or_default();
-    let mut all_conv_ids: HashSet<String> = bot_conv_ids.into_iter().collect();
-    all_conv_ids.extend(descendants);
+    let mut roots: HashSet<String> = {
+        let home = bots.home_mutex(bot_id);
+        let _creation = home.lock().await;
+        repo.bot_conversation_ids(app, bot_id)
+            .await
+            .map_err(crate::chat::repository::repository_error)?
+            .into_iter()
+            .collect()
+    };
+    roots.extend(bots.active_conversations(bot_id));
+    roots.extend(bots.store.get_bot(bot_id)?.home_conversation_id);
+    let root_ids = roots.iter().cloned().collect::<Vec<_>>();
+    roots.extend(crate::chat::orchestration::prepare_deletion_scope(app, &root_ids).await?);
 
-    // 2. Retire any running built-in/external CLI turns BEFORE touching/deleting the home folder!
-    for cid in &all_conv_ids {
+    for cid in &roots {
         state.cancel_chat_generation(cid);
-        let _ = state
-            .external_live_sessions()
-            .retire_conversation(cid)
-            .await;
+    }
+    let mut retirements = Vec::with_capacity(roots.len());
+    for cid in &roots {
+        retirements.push(
+            state
+                .external_live_sessions()
+                .retire_conversation(cid)
+                .await?,
+        );
         crate::external_agents::session::clear_live_handle(app, cid);
     }
-
-    // 3. Delete scheduled tasks & queued orchestration events targeting this Bot's conversations.
-    crate::scheduled_tasks::delete_tasks_for_conversations(app, &all_conv_ids);
-    crate::chat::orchestration::forget_deleted_conversations(app, &all_conv_ids);
-
-    // 4. Delete Bot row (cascades items/events/links/requests/history) & optional home folder.
-    {
-        let _admission = direct::admission_lock(app).await;
-        service(app).store.delete_bot(bot_id, delete_home_folder)?;
+    bots.wait_until_idle(bot_id).await?;
+    for cid in crate::chat::orchestration::prepare_deletion_scope(app, &root_ids).await? {
+        if roots.insert(cid.clone()) {
+            state.cancel_chat_generation(&cid);
+            retirements.push(
+                state
+                    .external_live_sessions()
+                    .retire_conversation(&cid)
+                    .await?,
+            );
+            crate::external_agents::session::clear_live_handle(app, &cid);
+        }
     }
-    service(app).memory_turns.evict_bot(bot_id);
-    service(app)
-        .context_cache
-        .evict_conversations(&all_conv_ids);
-    service(app).home_locks.lock().remove(bot_id);
+    for cid in &roots {
+        state.forget_chat_conversation_runtime(cid).await?;
+    }
 
-    // 5. Archive and detach Bot conversations so history isn't silently lost nor dumped into Recent.
-    let _ = repo
-        .bulk_mutate(app, |conv| {
-            if conv.bot_id.as_deref() != Some(bot_id) && !all_conv_ids.contains(&conv.id) {
-                return Ok(false);
-            }
-            conv.bot_id = None;
-            conv.archived = true;
-            Ok(true)
-        })
-        .await;
+    let _admission = direct::admission_lock(app).await;
+    bots.store.stage_home_deletion(bot_id)?;
+    crate::scheduled_tasks::delete_tasks_for_conversations(app, &roots);
+    crate::chat::orchestration::forget_deleted_conversations(app, &roots);
+
+    repo.bulk_mutate(app, |conv| {
+        if conv.bot_id.as_deref() != Some(bot_id) && !roots.contains(&conv.id) {
+            return Ok(false);
+        }
+        conv.bot_id = None;
+        conv.archived = true;
+        Ok(true)
+    })
+    .await
+    .map_err(crate::chat::repository::repository_error)?;
+
+    bots.store.delete_bot(bot_id)?;
+    bots.memory_turns.evict_bot(bot_id);
+    bots.context_cache.evict_conversations(&roots);
+    bots.home_locks.lock().remove(bot_id);
     emit_changed(app);
+    drop(retirements);
     Ok(())
+}
+
+#[cfg(test)]
+mod deletion_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deletion_waits_for_active_bot_and_rejects_new_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let bots = Bots::load(directory.path().into()).unwrap();
+        let (bot, _) = bots
+            .store
+            .create_bot(BotCreateInput {
+                name: "Active Bot".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let run = bots.begin_activity(&bot.id, "archived-workflow").unwrap();
+        let deletion = bots.begin_deletion(&bot.id).unwrap();
+        assert_eq!(bots.active_conversations(&bot.id), ["archived-workflow"]);
+        assert!(bots.begin_activity(&bot.id, "new-turn").is_err());
+
+        let mut wait = std::pin::pin!(bots.wait_until_idle(&bot.id));
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        drop(run);
+        wait.await.unwrap();
+        drop(deletion);
+        assert!(bots.begin_activity(&bot.id, "new-turn").is_ok());
+    }
 }

@@ -120,6 +120,17 @@ impl BotStore {
         self.root.join(&bot.slug)
     }
 
+    fn retired_home(&self, bot_id: &str) -> PathBuf {
+        self.root.join(format!(
+            ".deleting-{}",
+            hex_prefix(&Sha256::digest(bot_id.as_bytes()), 32)
+        ))
+    }
+
+    pub(super) fn has_retired_home(&self, bot_id: &str) -> bool {
+        self.retired_home(bot_id).symlink_metadata().is_ok()
+    }
+
     pub fn bot_home_dir_by_id(&self, bot_id: &str) -> Result<PathBuf, String> {
         let bot = self.get_bot(bot_id)?;
         Ok(self.bot_home_dir(&bot))
@@ -237,6 +248,13 @@ impl BotStore {
         Ok(BotsSnapshot { bots: summaries })
     }
 
+    pub fn validate_new_bot_name(&self, raw: &str) -> Result<String, String> {
+        let name = normalize_bot_name(raw)?;
+        let existing = self.list_bots();
+        ensure_unique_bot_name(&existing, &name, None)?;
+        Ok(name)
+    }
+
     pub fn create_bot(&self, input: BotCreateInput) -> Result<(Bot, Option<BotTemplate>), String> {
         let name = normalize_bot_name(&input.name)?;
         let template = input.template_id.as_deref().and_then(find_template);
@@ -253,22 +271,13 @@ impl BotStore {
 
         let now = now_secs();
         let bot_id = format!("bot_{}", Uuid::new_v4());
-        let avatar = input.avatar.unwrap_or_else(|| {
-            template
-                .as_ref()
-                .map(|tpl| BotAvatar::Mascot {
-                    id: tpl.mascot.clone(),
-                })
-                .unwrap_or_default()
-        });
-        let color = input
+        let requested_avatar = input.avatar;
+        let requested_color = input
             .color
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| template.as_ref().map(|tpl| tpl.color.clone()))
-            .unwrap_or_else(|| "#1d6bf0".to_string());
+            .map(str::to_string);
         let runtime = input.runtime.unwrap_or_default();
         let inherit_global_l1 = input.inherit_global_l1.unwrap_or(true);
 
@@ -277,6 +286,12 @@ impl BotStore {
         let (bot, home_dir) = self.with_conn(|conn| {
             let existing = load_all_bots_from_conn(conn)?;
             ensure_unique_bot_name(&existing, &name, None)?;
+            let (avatar, color) = pick_distinct_bot_look(
+                &existing,
+                requested_avatar,
+                requested_color.as_deref(),
+                template.as_ref(),
+            );
             let mut slug = allocate_unique_slug(&self.root, &existing, &name, template.as_ref());
             let mut claimed_dir = None;
             for attempt in 0..32 {
@@ -515,25 +530,35 @@ impl BotStore {
         })
     }
 
-    pub fn delete_bot(&self, bot_id: &str, delete_home_folder: bool) -> Result<Bot, String> {
+    pub(super) fn stage_home_deletion(&self, bot_id: &str) -> Result<(), String> {
         let bot = self.get_bot(bot_id)?;
         if !is_safe_slug(&bot.slug) {
             return Err(format!("非法 Bot 目录标识: {}", bot.slug));
         }
-        let home_dir = self.bot_home_dir(&bot);
-        if delete_home_folder && home_dir.exists() {
-            verify_home_ownership_strict(&home_dir, &bot.id)?;
+        self.with_conn(|_| {
+            retire_owned_home(&self.bot_home_dir(&bot), &self.retired_home(bot_id), bot_id)
+        })
+    }
+
+    pub fn delete_bot(&self, bot_id: &str) -> Result<Bot, String> {
+        let bot = self.get_bot(bot_id)?;
+        if !is_safe_slug(&bot.slug) {
+            return Err(format!("非法 Bot 目录标识: {}", bot.slug));
         }
         self.with_conn(|conn| {
-            conn.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])
                 .map_err(|e| format!("delete bot row: {e}"))?;
+            let retired = self.retired_home(bot_id);
+            retire_owned_home(&self.bot_home_dir(&bot), &retired, bot_id)?;
+            remove_retired_home(&retired, bot_id)?;
+            tx.commit().map_err(|e| e.to_string())?;
             let refreshed = load_all_bots_from_conn(conn)?;
             self.cache.write().rebuild_from(refreshed);
             Ok(())
         })?;
-        if delete_home_folder && home_dir.exists() {
-            fs::remove_dir_all(&home_dir).map_err(|e| format!("删除 Bot 家目录失败: {e}"))?;
-        }
         Ok(bot)
     }
 
@@ -839,6 +864,100 @@ fn ensure_unique_bot_name(
     }
 }
 
+const BOT_MASCOT_PRESETS: &[(&str, &str)] = &[
+    ("seahorse", "#1d6bf0"),
+    ("sunbird", "#e07b18"),
+    ("otter", "#1d8f65"),
+    ("owl", "#6d48e5"),
+    ("fox", "#d94e34"),
+    ("beaver", "#475e7b"),
+    ("penguin", "#c43c72"),
+    ("dolphin", "#14849b"),
+    ("sprout", "#3d8b40"),
+    ("bunny", "#8b4be0"),
+    ("onigiri", "#2b4c7e"),
+    ("drop", "#0f7490"),
+    ("crown", "#b86214"),
+    ("bolt", "#d46b08"),
+    ("ghost", "#554971"),
+    ("heart", "#d63b64"),
+    ("ufo", "#2855c7"),
+    ("horns", "#b93829"),
+    ("sleepy", "#526b76"),
+    ("clover", "#0d8a72"),
+];
+
+const BOT_COLOR_PALETTE: &[&str] = &[
+    "#1d6bf0", "#2855c7", "#0f7490", "#0d8a72", "#1d8f65", "#3d8b40", "#e07b18", "#d94e34",
+    "#c43c72", "#6d48e5", "#475e7b",
+];
+
+fn bot_appearance_key(avatar: &BotAvatar, color: &str) -> String {
+    let ink = color.trim().to_ascii_lowercase();
+    match avatar {
+        BotAvatar::Image { data_url } => format!("image:{data_url}"),
+        BotAvatar::Emoji { emoji } => format!("emoji:{emoji}:{ink}"),
+        BotAvatar::Mascot { id } => {
+            let known = BOT_MASCOT_PRESETS.iter().any(|(preset, _)| *preset == id);
+            let shape = if known { id.as_str() } else { "seahorse" };
+            format!("mascot:{shape}:{ink}")
+        }
+    }
+}
+
+fn pick_distinct_bot_look(
+    existing: &[Bot],
+    requested_avatar: Option<BotAvatar>,
+    requested_color: Option<&str>,
+    template: Option<&BotTemplate>,
+) -> (BotAvatar, String) {
+    if let Some(avatar) = requested_avatar {
+        let color = requested_color
+            .map(str::to_string)
+            .or_else(|| template.map(|tpl| tpl.color.clone()))
+            .unwrap_or_else(|| "#1d6bf0".to_string());
+        return (avatar, color);
+    }
+    let occupied: std::collections::HashSet<String> = existing
+        .iter()
+        .map(|b| bot_appearance_key(&b.avatar, &b.color))
+        .collect();
+    if let Some(tpl) = template {
+        let preferred_avatar = BotAvatar::Mascot {
+            id: tpl.mascot.clone(),
+        };
+        let preferred_color = requested_color
+            .map(str::to_string)
+            .unwrap_or_else(|| tpl.color.clone());
+        if !occupied.contains(&bot_appearance_key(&preferred_avatar, &preferred_color)) {
+            return (preferred_avatar, preferred_color);
+        }
+    } else if let Some(color) = requested_color {
+        let preferred_avatar = BotAvatar::default();
+        if !occupied.contains(&bot_appearance_key(&preferred_avatar, color)) {
+            return (preferred_avatar, color.to_string());
+        }
+    }
+    for round in 0usize..64 {
+        for (mascot_id, default_color) in BOT_MASCOT_PRESETS {
+            let color = if round == 0 {
+                (*default_color).to_string()
+            } else if let Some(palette_color) = BOT_COLOR_PALETTE.get(round - 1) {
+                (*palette_color).to_string()
+            } else {
+                format!("#{:06x}", (round * 0x9e3779) & 0xff_ffff)
+            };
+            let candidate = BotAvatar::Mascot {
+                id: (*mascot_id).to_string(),
+            };
+            if !occupied.contains(&bot_appearance_key(&candidate, &color)) {
+                return (candidate, color);
+            }
+        }
+    }
+    (BotAvatar::default(), "#1d6bf0".to_string())
+}
+
 pub fn slugify_bot_name(raw: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = false;
@@ -937,14 +1056,65 @@ pub fn is_safe_slug(slug: &str) -> bool {
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+fn retire_owned_home(home: &Path, retired: &Path, bot_id: &str) -> Result<(), String> {
+    match fs::symlink_metadata(home) {
+        Ok(meta) if meta.is_dir() => {
+            verify_home_ownership_strict(home, bot_id)?;
+            if retired.symlink_metadata().is_ok() {
+                return Err("Bot 家目录和待清理目录同时存在，无法继续删除".into());
+            }
+            fs::rename(home, retired).map_err(|e| format!("无法移出 Bot 家目录: {e}"))?;
+        }
+        Ok(_) => return Err("Bot 家目录不是独立目录，无法删除".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("读取 Bot 家目录失败: {e}")),
+    }
+    Ok(())
+}
+
+fn remove_retired_home(retired: &Path, bot_id: &str) -> Result<(), String> {
+    match retired.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err("Bot 待清理目录不是独立目录，无法删除".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("读取 Bot 待清理目录失败: {e}")),
+    }
+
+    let marker = retired.join("bot.json");
+    let remove = || -> std::io::Result<()> {
+        for entry in fs::read_dir(retired)? {
+            let entry = entry?;
+            if entry.file_name() == "bot.json" {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        fs::remove_file(&marker)?;
+        fs::remove_dir(retired)
+    };
+    let result = match marker.symlink_metadata() {
+        Ok(_) => {
+            verify_home_ownership_strict(retired, bot_id)?;
+            remove()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::remove_dir(retired),
+        Err(e) => Err(e),
+    };
+    result.map_err(|e| format!("删除 Bot 待清理目录失败，可重试: {e}"))
+}
+
 pub fn verify_home_ownership_strict(home_dir: &Path, expected_bot_id: &str) -> Result<(), String> {
     let lock_file = home_dir.join("bot.json");
-    if !lock_file.is_file() {
+    if !fs::symlink_metadata(&lock_file).is_ok_and(|meta| meta.is_file()) {
         return Err(
             "bot_folder_not_owned: 家目录缺少所有权锁文件 bot.json，拒绝执行破坏性操作".to_string(),
         );
     }
-    verify_home_ownership(home_dir, expected_bot_id)
+    check_owner_id(&lock_file, expected_bot_id)
 }
 
 pub fn verify_home_ownership(home_dir: &Path, expected_bot_id: &str) -> Result<(), String> {
@@ -952,15 +1122,17 @@ pub fn verify_home_ownership(home_dir: &Path, expected_bot_id: &str) -> Result<(
     if !lock_file.exists() {
         return Ok(());
     }
-    let raw = fs::read_to_string(&lock_file).map_err(|e| format!("读取 bot.json 失败: {e}"))?;
+    check_owner_id(&lock_file, expected_bot_id)
+}
+
+fn check_owner_id(lock_file: &Path, expected_bot_id: &str) -> Result<(), String> {
+    let raw = fs::read_to_string(lock_file).map_err(|e| format!("读取 bot.json 失败: {e}"))?;
     let parsed: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("解析 bot.json 失败: {e}"))?;
-    if let Some(owner_id) = parsed.get("id").and_then(serde_json::Value::as_str) {
-        if owner_id != expected_bot_id {
-            return Err(format!(
-                "bot_folder_not_owned: 家目录归属于 {owner_id}，与当前 {expected_bot_id} 不一致"
-            ));
-        }
+    if parsed.get("id").and_then(serde_json::Value::as_str) != Some(expected_bot_id) {
+        return Err(format!(
+            "bot_folder_not_owned: 家目录所有权与当前 Bot {expected_bot_id} 不一致"
+        ));
     }
     Ok(())
 }
@@ -1204,6 +1376,9 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         );
         CREATE INDEX IF NOT EXISTS idx_bot_requests_pair
             ON bot_requests(from_bot_id, to_bot_id, created_at DESC);
+
+        CREATE VIEW IF NOT EXISTS bot_work_requests AS
+            SELECT * FROM bot_requests WHERE from_bot_id IS NULL AND root_key GLOB 'work_request_*';
 
         CREATE TABLE IF NOT EXISTS bot_peer_mail (
             message_id           TEXT PRIMARY KEY,
@@ -1559,6 +1734,10 @@ mod tests {
             })
             .unwrap();
         let home = store.bot_home_dir(&bot);
+        let marker = fs::read(home.join("bot.json")).unwrap();
+        let output = home.join("outputs/nested");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("report.txt"), "work").unwrap();
         // Tamper bot.json owner id -> ownership check must block read/write/delete
         fs::write(
             home.join("bot.json"),
@@ -1567,5 +1746,57 @@ mod tests {
         .unwrap();
         let err = store.read_soul_document(&bot.id).unwrap_err();
         assert!(err.contains("bot_folder_not_owned"));
+        for invalid in [r#"{"id":"another"}"#, "{}"] {
+            fs::write(home.join("bot.json"), invalid).unwrap();
+            assert!(store
+                .delete_bot(&bot.id)
+                .unwrap_err()
+                .contains("bot_folder_not_owned"));
+            assert!(store.get_bot(&bot.id).is_ok());
+            assert!(output.join("report.txt").is_file());
+        }
+        fs::write(home.join("bot.json"), marker).unwrap();
+        store.delete_bot(&bot.id).unwrap();
+        assert!(!home.exists());
+        assert!(store.get_bot(&bot.id).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn home_deletion_preserves_files_on_failed_rename_and_can_resume_after_reopen() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bots");
+        let store = BotStore::open(root.clone()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "Retry".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let home = store.bot_home_dir(&bot);
+        fs::write(home.join("output.txt"), "keep on failure").unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            let deletion = store.delete_bot(&bot.id);
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(deletion.unwrap_err().contains("无法移出 Bot 家目录"));
+            assert_eq!(
+                fs::read_to_string(home.join("output.txt")).unwrap(),
+                "keep on failure"
+            );
+            assert!(home.join("bot.json").is_file());
+        }
+
+        store.stage_home_deletion(&bot.id).unwrap();
+        assert!(!home.exists());
+        assert!(store.has_retired_home(&bot.id));
+        drop(store);
+
+        let reopened = BotStore::open(root).unwrap();
+        reopened.delete_bot(&bot.id).unwrap();
+        assert!(reopened.get_bot(&bot.id).is_err());
+        assert!(!reopened.has_retired_home(&bot.id));
     }
 }

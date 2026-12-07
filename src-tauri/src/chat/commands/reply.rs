@@ -55,6 +55,15 @@ pub(super) async fn complete_assistant_reply(
     entry: crate::chat::agent::AgentRunEntry,
     resumed_jobs: Option<&[String]>,
 ) -> Result<Option<String>, String> {
+    let _bot_activity = conversation
+        .bot_id
+        .as_deref()
+        .map(|bot_id| {
+            crate::bots::service(app)
+                .inner()
+                .begin_activity(bot_id, &conversation.id)
+        })
+        .transpose()?;
     let bot_turn_meta = conversation
         .bot_id
         .as_deref()
@@ -181,14 +190,11 @@ pub(super) async fn complete_assistant_reply(
                     Some("cancelled" | "error" | "failed")
                 )
             });
-        let assistant_text = assistant_after_user.map(|m| m.content.clone());
         crate::bots::runtime::on_bot_turn_finished(
             app,
             &bot_id,
             &conv_id,
-            user_msg_id.as_deref(),
             user_content.as_deref(),
-            assistant_text.as_deref(),
             completed_ok,
         );
     }

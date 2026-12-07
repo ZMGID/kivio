@@ -216,7 +216,8 @@ function ChatPopoutBody({
   )
 
   return (
-    <BotDirectHistoryProvider botId={session.conversation?.bot_id ?? session.conversation?.botId ?? null} conversationId={conversationId}>
+    <BotDirectHistoryProvider botId={session.conversation?.bot_id ?? session.conversation?.botId ?? null} conversationId={conversationId}
+      onOpenTopic={session.messageListProps.onOpenConversation}>
     <div className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}>
       {!usesNativeTitlebar && titlebar}
       <div className="flex min-h-0 w-full flex-1">

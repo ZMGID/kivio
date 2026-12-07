@@ -464,9 +464,12 @@ pub(crate) async fn chat_get_conversation_window(
     conversation_id: String,
     anchor_message_id: Option<String>,
     defer_tool_results: Option<bool>,
+    mark_viewed: Option<bool>,
 ) -> Result<HistoryWindowResponse, String> {
     let started = std::time::Instant::now();
-    crate::chat::repository::repository(&app)
+    let app_for_view = app.clone();
+    let id_for_view = conversation_id.clone();
+    let response = crate::chat::repository::repository(&app)
         .with_existing_conversation_storage(&app, &conversation_id, move |app, id| {
             crate::chat::history_projection::read(app, id, |view| {
                 let mut conversation = view.metadata(app)?;
@@ -497,7 +500,23 @@ pub(crate) async fn chat_get_conversation_window(
                 })
             })
         })
-        .await
+        .await?;
+    if mark_viewed == Some(true) {
+        if let Some(queue) =
+            app_for_view.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+        {
+            match queue.mark_viewed(&id_for_view) {
+                Ok(true) => {
+                    let _ = app_for_view.emit("chat-conversations-changed", ());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("mark conversation viewed ({id_for_view}): {error}");
+                }
+            }
+        }
+    }
+    Ok(response)
 }
 
 #[tauri::command]

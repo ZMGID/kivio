@@ -3,15 +3,14 @@ import { ArrowLeft, Check, Copy, FolderOpen, Pause, Plug, Save, Sparkles, Trash2
 import { api } from '../../api/tauri'
 import type { TidyUpFrequency } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
-import { Checkbox, Select, Toggle } from '../../settings/public/controls'
+import { Select, Toggle } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
-import { confirmDialog } from '../../components/dialogQueue'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
 import { BotAvatarEditor } from './BotAvatar'
 import { BotRuntimeFields } from './BotRuntimeFields'
 import { SmoothCollapse } from './SmoothCollapse'
-import { botErrorMessage, botUsingLook, findBotById, refreshBotsSnapshot, saveBotRuntime, useBotsSnapshot, usePendingBotRuntime } from './botsStore'
+import { confirmAndDeleteBot, botErrorMessage, botUsingLook, findBotById, refreshBotsSnapshot, saveBotRuntime, useBotsSnapshot, usePendingBotRuntime } from './botsStore'
 
 export function BotSettingsPanel({
   botId,
@@ -34,7 +33,6 @@ export function BotSettingsPanel({
 
   const pendingRuntime = usePendingBotRuntime(botId)
   const [nameDraft, setNameDraft] = useState(bot?.name ?? '')
-  const [deleteHomeFiles, setDeleteHomeFiles] = useState(false)
   const [savingName, setSavingName] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
   const [runningTidyNow, setRunningTidyNow] = useState(false)
@@ -101,20 +99,8 @@ export function BotSettingsPanel({
   }
 
   const handleDelete = async () => {
-    const confirmed = await confirmDialog({
-      message: deleteHomeFiles
-        ? zh
-          ? `确定永久删除「${bot.name}」及其家目录吗？它的对话、事项以及双方的私聊记录都会被删除。此操作不可恢复。`
-          : `Permanently delete "${bot.name}" and its home folder? Its chats, items, and both sides of its private chat history will be deleted.`
-        : zh
-          ? `确定删除数字员工「${bot.name}」吗？它的对话、事项以及双方的私聊记录都会被删除。家目录文件将保留在磁盘上。`
-          : `Delete bot "${bot.name}"? Its chats, items, and both sides of its private chat history will be deleted. Its home folder stays on disk.`,
-      confirmLabel: zh ? '删除' : 'Delete',
-      danger: true,
-    })
-    if (!confirmed) return
     try {
-      await api.botsDelete(bot.id, deleteHomeFiles)
+      if (!await confirmAndDeleteBot(bot, zh)) return
       await refreshBotsSnapshot()
       onBotDeleted?.(bot.id)
     } catch (err) {
@@ -380,11 +366,6 @@ export function BotSettingsPanel({
 
       {/* 6. 删除区（平铺，不再套红底卡片） */}
       <section className="space-y-2.5 py-3.5">
-        <Checkbox checked={deleteHomeFiles} onChange={(v) => setDeleteHomeFiles(v)}>
-          {zh
-            ? '同时从磁盘彻底删除家目录（含 SOUL.md、MEMORY.md 与产出文件）'
-            : 'Also permanently delete home directory files from disk'}
-        </Checkbox>
         <div>
           <Button size="sm" variant="danger" onClick={() => void handleDelete()}>
             <Trash2 size={13} />
