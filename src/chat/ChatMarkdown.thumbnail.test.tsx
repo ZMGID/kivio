@@ -92,22 +92,49 @@ describe('Markdown artifact thumbnail', () => {
     expect(loadAttachmentDataUrl).toHaveBeenCalledTimes(2)
   })
 
-  it('opens the workspace screenshot named by an explicit relative path, even with a same-name attachment', async () => {
+  it.each(['./output/chart.png', 'output/chart.png'])('opens the workspace screenshot at %s ahead of saved attachments', async (reference) => {
     const path = 'C:/Work/Kivio/output/chart.png'
     const src = 'data:image/png;base64,AAAA'
     loadWorkspaceImagePreview.mockResolvedValue({ path, src })
     const opened = vi.fn()
     const unsubscribe = onChatImageViewerOpen(opened)
     try {
-      render(<ChatMarkdown content="![图表](./output/chart.png)" conversationId="cli-conversation"
-        artifacts={[{ name: 'chart.png', mime_type: 'image/png', data_url: 'data:image/png;base64,BBBB' }]} />)
+      render(<ChatMarkdown content={`![图表](${reference})`} conversationId="cli-conversation"
+        artifacts={[
+          { name: 'chart.png', mime_type: 'image/png', data_url: 'data:image/png;base64,BBBB' },
+          { name: 'output/chart.png', mime_type: 'image/png', data_url: 'data:image/png;base64,CCCC' },
+        ]} />)
       expect(await screen.findByRole('img', { name: '图表' })).toHaveAttribute('src', src)
       fireEvent.click(screen.getByRole('button', { name: '预览图片' }))
       expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path, src }))
-      expect(loadWorkspaceImagePreview).toHaveBeenCalledWith('./output/chart.png', 'cli-conversation')
     } finally {
       unsubscribe()
     }
+  })
+
+  it('recovers the exact saved image in an old reply when the workspace file is missing', async () => {
+    const src = 'data:image/png;base64,AAAA'
+    const opened = vi.fn()
+    const unsubscribe = onChatImageViewerOpen(opened)
+    try {
+      render(<ChatMarkdown content="![图表](./chart.png)" conversationId="history"
+        artifacts={[
+          { name: 'draft/chart.png', mime_type: 'image/png', data_url: 'data:image/png;base64,BBBB' },
+          { name: 'chart.png', mime_type: 'image/png', path: 'saved-chart.png', data_url: src },
+        ]} />)
+      expect(await screen.findByRole('img', { name: '图表' })).toHaveAttribute('src', src)
+      fireEvent.click(screen.getByRole('button', { name: '预览图片' }))
+      expect(opened).toHaveBeenCalledWith(expect.objectContaining({ path: 'saved-chart.png', src }))
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('keeps an unavailable workspace image unavailable when only its basename matches a saved image', async () => {
+    render(<ChatMarkdown content="![图表](output/chart.png)" conversationId="history"
+      artifacts={[{ name: 'chart.png', mime_type: 'image/png', data_url: 'data:image/png;base64,BBBB' }]} />)
+    expect(await screen.findByRole('button', { name: '重试加载原图' })).toBeVisible()
+    expect(screen.queryByRole('img', { name: '图表' })).not.toBeInTheDocument()
   })
 
   it('keeps web images as web URLs and skips native reads for non-image paths', () => {

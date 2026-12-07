@@ -1447,16 +1447,8 @@ function decodeKivioInternalUrl(value: string): string {
   return internalLink ? safeDecodeURIComponent(internalLink[2]) : value
 }
 
-function artifactKey(name: string): string {
-  return safeDecodeURIComponent(name)
-    .trim()
-    .replace(/^\.?\//, '')
-    .replace(/\\/g, '/')
-    .toLowerCase()
-}
-
-function artifactBasename(name: string): string {
-  return artifactKey(name).split('/').filter(Boolean).pop() ?? artifactKey(name)
+function artifactPathKey(name: string): string {
+  return safeDecodeURIComponent(name).trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
 }
 
 function isBrowserImageSrc(src: string): boolean {
@@ -1481,8 +1473,9 @@ const chatMarkdownUrlTransform: UrlTransform = (url) => {
   return url
 }
 
-function buildArtifactLookup(artifacts: ChatToolArtifact[]): Map<string, ChatToolArtifact> {
-  const lookup = new Map<string, ChatToolArtifact>()
+function buildArtifactLookup(artifacts: ChatToolArtifact[]) {
+  const byPath = new Map<string, ChatToolArtifact>()
+  const byBasename = new Map<string, ChatToolArtifact>()
   for (const artifact of artifacts) {
     if (!artifact.name) continue
     const dataUrl = artifactDataUrl(artifact)
@@ -1491,20 +1484,22 @@ function buildArtifactLookup(artifacts: ChatToolArtifact[]): Map<string, ChatToo
       Boolean((artifact.path ?? '').trim()) ||
       (artifact.mimeType ?? artifact.mime_type ?? '').toLowerCase().startsWith('image/')
     if (!hasImage) continue
-    // 同 basename 多张图时保留第一张，避免后写覆盖；唯一文件名应在 MCP 侧保证
-    const key = artifactKey(artifact.name)
-    const base = artifactBasename(artifact.name)
-    if (!lookup.has(key)) lookup.set(key, artifact)
-    if (!lookup.has(base)) lookup.set(base, artifact)
+    const path = artifactPathKey(artifact.name)
+    const basename = path.split('/').filter(Boolean).pop()?.toLowerCase()
+    if (!byPath.has(path)) byPath.set(path, artifact)
+    if (basename && !byBasename.has(basename)) byBasename.set(basename, artifact)
   }
-  return lookup
+  return { byPath, byBasename }
 }
+
+type MarkdownImagePreview = { src: string; name: string; path?: string | null }
 
 /** Markdown 内图片优先显示已有缩略图；查看器按需读取原图。 */
 function MarkdownArtifactImage({
   rawSrc,
   alt,
   artifact,
+  workspaceFirst = false,
   conversationId,
   onImageClick,
   linkFallback,
@@ -1512,46 +1507,57 @@ function MarkdownArtifactImage({
   rawSrc: string
   alt: string
   artifact?: ChatToolArtifact
+  workspaceFirst?: boolean
   conversationId?: string | null
   onImageClick?: (src: string, alt: string, name?: string) => void
   linkFallback?: ReactNode
 }) {
   const t = useT()
-  const inline = artifact ? artifactDataUrl(artifact) : ''
-  const absolute = isLocalImageReference(rawSrc)
-  const local = !artifact && (absolute || conversationId) ? localMarkdownImageTarget(rawSrc) : null
-  const localPath = local?.path
-  const path = artifact?.path ?? localPath
-  const name = artifact?.name ?? local?.name ?? rawSrc
+  const source = useMemo(() => {
+    const absolute = isLocalImageReference(rawSrc)
+    const local = (!artifact || workspaceFirst) && (absolute || conversationId) ? localMarkdownImageTarget(rawSrc) : null
+    const saved = artifact && {
+      name: artifact.name, path: artifact.path ?? artifact.filePath ?? artifact.localPath, src: artifactDataUrl(artifact),
+    }
+    return { absolute, local, saved, artifact, conversationId }
+  }, [artifact, conversationId, rawSrc, workspaceFirst])
   const [retry, setRetry] = useState(0)
-  const [loadedImage, setLoadedImage] = useState<{
-    referencePath: string
-    conversationId?: string | null
-    image: { src: string; path: string } | null
-  } | null>(null)
-  // Cached Markdown keeps this component mounted. A new file/conversation must
-  // never display the previous file while its read is pending or after failure.
-  const loaded = loadedImage?.referencePath === path && loadedImage?.conversationId === conversationId ? loadedImage : null
-  const src = inline || (path ? loaded?.image?.src : isBrowserImageSrc(rawSrc) ? rawSrc : '')
-  const resolvedPath = loaded?.image?.path ?? path
+  const [loadedImage, setLoadedImage] = useState<{ source: typeof source; image: MarkdownImagePreview | null } | null>(null)
+  const loaded = loadedImage?.source === source ? loadedImage : null
+  const image = !source.local && source.saved?.src ? source.saved : loaded?.image
+  const src = image?.src || (isBrowserImageSrc(rawSrc) ? rawSrc : '')
+  const name = image?.name ?? rawSrc
+  const resolvedPath = image?.path
 
   useEffect(() => {
-    if (inline || !path) return
+    const { absolute, local, saved, artifact, conversationId } = source
+    if (!local && (saved?.src || !artifact?.path)) return
     let cancelled = false
-    const preview = localPath && !absolute && conversationId
-      ? loadWorkspaceImagePreview(localPath, conversationId)
-      : (artifact ? loadArtifactDataUrl(artifact, conversationId) : loadAttachmentDataUrl({ path, name, type: 'image' }, null, true))
-          .then(src => src ? { path, src } : null)
-    void preview.then((image) => {
-      if (!cancelled) setLoadedImage({ referencePath: path, conversationId, image })
+    async function read(): Promise<MarkdownImagePreview | null> {
+      if (local) {
+        if (!absolute && conversationId) {
+          const preview = await loadWorkspaceImagePreview(local.path, conversationId)
+          if (preview) return { ...preview, name: local.name }
+        } else {
+          const src = await loadAttachmentDataUrl({ path: local.path, name: local.name, type: 'image' }, null, true)
+          if (src) return { path: local.path, name: local.name, src }
+        }
+      }
+      if (cancelled || !saved || !artifact) return null
+      if (saved.src) return saved
+      const src = await loadArtifactDataUrl(artifact, conversationId)
+      return src ? { ...saved, src } : null
+    }
+    void read().then(image => {
+      if (!cancelled) setLoadedImage({ source, image })
     })
     return () => {
       cancelled = true
     }
-  }, [absolute, artifact, conversationId, inline, localPath, name, path, retry])
+  }, [source, retry])
 
   if (!src && linkFallback) return <span className="mr-2 inline-block">{linkFallback}</span>
-  if (!src) return localPath && loaded ? (
+  if (!src) return source.local && loaded ? (
     <span className="inline-flex items-center gap-1 text-sm text-muted-foreground">
       <span role="status">{t.chatImagePreviewFailed}</span>
       <Button variant="ghost" size="sm" onClick={() => {
@@ -1575,7 +1581,7 @@ function MarkdownArtifactImage({
         src={src}
         alt={alt}
         name={name}
-        path={resolvedPath ?? artifact?.filePath ?? artifact?.localPath}
+        path={resolvedPath}
         conversationId={conversationId}
         onOpenViewer={openViewer}
         className={linkFallback ? undefined : 'mb-2 mr-2'}
@@ -1589,12 +1595,12 @@ function MarkdownArtifactImage({
 // Resolve IDs through context so late artifact events update only these nodes.
 const MarkdownReferencesContext = createContext<{
   artifacts: ReadonlyMap<string, ChatToolArtifact>
-  artifactLookup: ReadonlyMap<string, ChatToolArtifact>
+  artifactLookup: ReturnType<typeof buildArtifactLookup>
   citations?: ReadonlyMap<CitationKey, CitationView>
   conversationId?: string | null
   onImageClick?: ChatMarkdownProps['onImageClick']
   onSendPrompt?: ChatMarkdownProps['onSendPrompt']
-}>({ artifacts: new Map(), artifactLookup: new Map() })
+}>({ artifacts: new Map(), artifactLookup: buildArtifactLookup([]) })
 
 function MarkdownArtifactReference({ url, label, image }: { url: string; label: string; image: boolean }) {
   const t = useT()
@@ -1758,11 +1764,14 @@ const referencedMarkdownComponents: Components = {
     const rawSrc = decodeKivioInternalUrl(typeof src === 'string' ? src : '')
     const altText = alt ?? ''
     if (rawSrc.startsWith('artifact:')) return <MarkdownArtifactReference url={rawSrc} label={altText} image />
-    const explicitPath = isLocalImageReference(rawSrc) || /^\.{1,2}[\\/]/.test(rawSrc)
-    const artifact = rawSrc && !explicitPath && !isBrowserImageSrc(rawSrc)
-      ? context.artifactLookup.get(artifactKey(rawSrc)) ?? context.artifactLookup.get(artifactBasename(rawSrc))
-      : undefined
-    return <MarkdownArtifactImage rawSrc={rawSrc} alt={altText} artifact={artifact}
+    const reference = !isBrowserImageSrc(rawSrc) && !isLocalImageReference(rawSrc) ? safeDecodeURIComponent(rawSrc) : ''
+    const workspaceFirst = /[\\/]/.test(reference)
+    let artifact: ChatToolArtifact | undefined
+    if (reference && !isLocalImageReference(reference) && !isBrowserImageSrc(reference)) {
+      const key = artifactPathKey(rawSrc)
+      artifact = workspaceFirst ? context.artifactLookup.byPath.get(key) : context.artifactLookup.byBasename.get(key.toLowerCase())
+    }
+    return <MarkdownArtifactImage rawSrc={rawSrc} alt={altText} artifact={artifact} workspaceFirst={workspaceFirst}
       conversationId={context.conversationId} onImageClick={context.onImageClick} />
   },
 }
