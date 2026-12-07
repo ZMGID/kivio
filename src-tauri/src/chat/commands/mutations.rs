@@ -238,6 +238,43 @@ pub(super) fn prepare_reply_with_model(
     })
 }
 
+fn bind_reply_sibling(message: &mut ChatMessage, group_id: &str, provider_id: &str, model: &str) {
+    let (provider, model) = assistant_arm_key(message, provider_id, model);
+    message.group_id = Some(group_id.to_owned());
+    message.provider_id = Some(provider);
+    message.model = Some(model);
+}
+
+/// A first alternative can be interrupted before its original answer receives a group ID.
+/// Restrict recovery to the same contiguous siblings validated when the run began.
+pub(crate) fn restore_added_model_group(
+    messages: &mut [ChatMessage],
+    group: &crate::chat::protocol::ChatRunRecoveryMetadata,
+    provider_id: &str,
+    model: &str,
+) -> Option<usize> {
+    let end = messages
+        .iter()
+        .rposition(|message| !is_subagent_report(message))?
+        + 1;
+    let start = end.checked_sub(group.arm_index as usize)?;
+    let siblings = &mut messages[start..end];
+    if siblings.iter().any(|message| {
+        message.role != "assistant"
+            || is_subagent_report(message)
+            || message
+                .group_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && id != group.group_id)
+    }) {
+        return None;
+    }
+    for sibling in siblings {
+        bind_reply_sibling(sibling, &group.group_id, provider_id, model);
+    }
+    Some(end)
+}
+
 pub(super) fn apply_reply_with_model_result(
     conversation: &mut Conversation,
     prep: &ReplyWithModelPrep,
@@ -249,25 +286,12 @@ pub(super) fn apply_reply_with_model_result(
             .iter_mut()
             .find(|item| item.id == *sibling_id)
         {
-            existing.group_id = Some(prep.group_id.clone());
-            if existing
-                .provider_id
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                existing.provider_id = Some(conversation.provider_id.clone());
-            }
-            if existing
-                .model
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                existing.model = Some(conversation.model.clone());
-            }
+            bind_reply_sibling(
+                existing,
+                &prep.group_id,
+                &conversation.provider_id,
+                &conversation.model,
+            );
         }
     }
     let new_id = message.id.clone();
@@ -2475,6 +2499,7 @@ pub(crate) async fn chat_reply_with_model(
     let outcome = arm.normalize_outcome(outcome, run_entry, user_skill_id.as_deref());
     let history = outcome.history;
     let Some(produced) = outcome.message else {
+        crate::chat::protocol::close_committed_run_journal(&app, &conversation_id, &arm.message_id);
         crate::chat::protocol::finish_run(
             &app,
             &arm.run_id,
@@ -2550,6 +2575,7 @@ pub(crate) async fn chat_reply_with_model(
         Err(error) => return Err(crate::chat::repository::repository_error(error)),
     };
 
+    crate::chat::protocol::close_committed_run_journal(&app, &conversation_id, &arm.message_id);
     emit_chat_context_state(&app, &latest.id, latest.revision, &latest.context_state);
 
     crate::chat::protocol::finish_run(&app, &arm.run_id, &outcome_label, &content, latest.revision);

@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { readConversation } from './probe-conversation.mjs'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
@@ -142,7 +143,7 @@ async function turn(name, request) {
   return result
 }
 function conversation(id) {
-  return json(path.join(dataDir, 'conversations', `${id}.json`))
+  return readConversation(dataDir, id)
 }
 function workers(id) {
   const dir = path.join(dataDir, 'subagents', id)
@@ -469,8 +470,8 @@ console.log(${JSON.stringify(fixtures.recovery)})
 
 function preserve() {
   for (const id of created) {
-    const file = path.join(dataDir, 'conversations', `${id}.json`)
-    if (fs.existsSync(file)) fs.copyFileSync(file, path.join(evidenceDir, `${id}.conversation.json`))
+    const saved = readConversation(dataDir, id)
+    if (saved) fs.writeFileSync(path.join(evidenceDir, `${id}.conversation.json`), JSON.stringify(saved))
     const source = path.join(dataDir, 'subagents', id)
     if (fs.existsSync(source)) fs.cpSync(source, path.join(evidenceDir, id), { recursive: true })
   }

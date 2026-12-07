@@ -2,6 +2,7 @@
 //! update before advancing its sequence or publishing it to a subscriber.
 
 mod store;
+pub(super) use store::TextReader;
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -80,6 +81,12 @@ impl StreamJournal {
             failed: false,
             on_failure: Some(Box::new(on_failure)),
         })
+    }
+
+    pub(super) fn text_reader(&self) -> Result<TextReader, String> {
+        self.store
+            .text_reader()
+            .map_err(|e| format!("Opening committed run text failed: {e}"))
     }
 
     pub(super) fn has_failed(&self) -> bool {
@@ -349,7 +356,7 @@ impl RecoveredStream {
         )
     }
 
-    pub(super) fn merge(self, conversation: &mut Conversation) -> Result<(), String> {
+    pub(super) fn merge(self, conversation: &mut Conversation) -> Result<bool, String> {
         let Self {
             header,
             snapshot,
@@ -362,8 +369,21 @@ impl RecoveredStream {
                 .iter()
                 .position(|message| message.id == id && message.role == "user")
         }) else {
-            return Ok(());
+            return Ok(false);
         };
+        let added_model = header
+            .group
+            .as_ref()
+            .filter(|group| group.active_arm_count == Some(1) && group.arm_index > 0);
+        // Older writers left the journal behind after publishing the added answer.
+        // Its absence from a later revision means the user has since removed it.
+        if added_model.is_some()
+            && matches!(&snapshot.terminal,
+            Some(protocol::ChatTerminalSnapshot::RunCompleted { conversation_revision, .. })
+                if conversation.revision >= *conversation_revision)
+        {
+            return Ok(false);
+        }
         if let Some(todo) = snapshot.todo_state {
             if todo.updated_at >= conversation.agent_todo_state.updated_at {
                 use super::{AgentTodoItem, AgentTodoState, AgentTodoStatus};
@@ -448,7 +468,7 @@ impl RecoveredStream {
             && artifacts.is_empty()
             && host_messages.is_empty()
         {
-            return Ok(());
+            return Ok(true);
         }
 
         let mut tools: Vec<_> = snapshot.tools.into_iter().map(recovered_tool).collect();
@@ -547,6 +567,23 @@ impl RecoveredStream {
         for tool in &mut tools {
             cancel_pending_question(tool);
         }
+        let after = anchor + 1;
+        let insert_at = conversation.messages[after..]
+            .iter()
+            .position(|message| message.role == "user")
+            .map_or(conversation.messages.len(), |offset| after + offset);
+        let sibling_end = added_model.and_then(|group| {
+            let end = existing_index
+                .filter(|index| (after..insert_at).contains(index))
+                .unwrap_or(insert_at);
+            super::commands::mutations::restore_added_model_group(
+                &mut conversation.messages[after..end],
+                group,
+                &header.provider_id,
+                &header.model,
+            )
+            .map(|offset| after + offset)
+        });
         let group = header.group.map(|g| (g.group_id, g.provider_id, g.model));
         let mut recovered = super::commands::build_assistant_message(
             header.message_id,
@@ -580,14 +617,9 @@ impl RecoveredStream {
             restore_subagent(&mut recovered, update);
         }
 
-        let after = anchor + 1;
-        let insert_at = conversation.messages[after..]
-            .iter()
-            .position(|message| message.role == "user")
-            .map_or(conversation.messages.len(), |offset| after + offset);
         if !conversation.agent_runtime.is_external()
-            && insert_at == conversation.messages.len()
-            && recovered.group_id.is_none()
+            && ((insert_at == conversation.messages.len() && recovered.group_id.is_none())
+                || sibling_end.is_some())
             && outcome != "error"
             && !recovered.content.trim().is_empty()
         {
@@ -597,11 +629,17 @@ impl RecoveredStream {
                 &user_id,
                 &recovered.id,
                 &recovered.content,
+                sibling_end.is_some(),
             )?;
         }
 
         if let Some(index) = existing_index {
             let existing = &mut conversation.messages[index];
+            if recovered.group_id.is_some() {
+                existing.group_id = recovered.group_id;
+                existing.provider_id = recovered.provider_id;
+                existing.model = recovered.model;
+            }
             existing.stream_outcome = recovered.stream_outcome;
             existing.content = recovered.content;
             existing.reasoning = recovered.reasoning;
@@ -616,14 +654,16 @@ impl RecoveredStream {
                     existing.artifacts.push(artifact);
                 }
             }
-            return Ok(());
+            return Ok(true);
         }
 
         if let Some(history) = conversation.builtin_history.as_mut() {
             history.bindings.entry(recovered.id.clone()).or_insert(None);
         }
-        conversation.messages.insert(insert_at, recovered);
-        Ok(())
+        conversation
+            .messages
+            .insert(sibling_end.unwrap_or(insert_at), recovered);
+        Ok(true)
     }
 }
 
@@ -1087,6 +1127,99 @@ mod tests {
             tool.structured_content.as_ref().unwrap()["askUser"]["phase"],
             "cancelled"
         );
+    }
+
+    #[test]
+    fn added_model_reopens_in_the_original_answer_group_only_while_unsettled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conv_test.msg_second.stream.sqlite3");
+        let group = ChatRunRecoveryMetadata {
+            group_id: "grp_test".into(),
+            group_size: 2,
+            active_arm_count: Some(1),
+            arm_index: 1,
+            provider_id: "provider_b".into(),
+            model: "model_b".into(),
+        };
+        let snapshot =
+            protocol::empty_run_snapshot("conv_test", "run", "msg_second", 1, Some(group.clone()));
+        let header = Header {
+            message_id: "msg_second".into(),
+            user_message_id: Some("msg_user".into()),
+            group: Some(group),
+            provider_id: "provider_a".into(),
+            model: "model_a".into(),
+            started_at: 1000,
+        };
+        let mut store = store::Store::create(&path, header, snapshot).unwrap();
+        store
+            .append(RecordRef::Event(&ChatRunEvent::TextDelta {
+                delta: "second".into(),
+                segment: None,
+            }))
+            .unwrap();
+        let original: Conversation = serde_json::from_value(serde_json::json!({
+            "id":"conv_test", "title":"", "provider_id":"provider_a", "model":"model_a",
+            "created_at":1, "updated_at":1,
+            "messages":[
+                {"id":"msg_user","role":"user","content":"question","timestamp":1},
+                {"id":"msg_first","role":"assistant","content":"first","timestamp":1}
+            ]
+        }))
+        .unwrap();
+        let mut interrupted = original.clone();
+        super::super::session_history::ensure_migrated(&mut interrupted).unwrap();
+        read("conv_test", &path)
+            .unwrap()
+            .merge(&mut interrupted)
+            .unwrap();
+        assert_eq!(
+            interrupted.messages[1].group_id.as_deref(),
+            Some("grp_test")
+        );
+        assert_eq!(interrupted.messages[1].model.as_deref(), Some("model_a"));
+        assert_eq!(
+            interrupted.messages[2].group_id,
+            interrupted.messages[1].group_id
+        );
+        assert_eq!(interrupted.messages[2].content, "second");
+        let selected_answer = |conversation: &Conversation| {
+            conversation
+                .builtin_history
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .history()
+                .context()
+                .last()
+                .unwrap()
+                .text_content()
+        };
+        assert_eq!(selected_answer(&interrupted), "first");
+        super::super::session_history::select_group_answer(
+            &mut interrupted,
+            "grp_test",
+            "msg_second",
+        )
+        .unwrap();
+        assert_eq!(selected_answer(&interrupted), "second");
+
+        // Older installations kept the completed journal even after deleting this answer.
+        store
+            .append(RecordRef::Event(&ChatRunEvent::RunCompleted {
+                full: "second".into(),
+                conversation_revision: 2,
+            }))
+            .unwrap();
+        drop(store);
+        let mut deleted = original;
+        deleted.revision = 3;
+        assert!(!read("conv_test", &path)
+            .unwrap()
+            .merge(&mut deleted)
+            .unwrap());
+        assert_eq!(deleted.messages.len(), 2);
+        assert!(deleted.messages[1].group_id.is_none());
     }
 
     #[test]

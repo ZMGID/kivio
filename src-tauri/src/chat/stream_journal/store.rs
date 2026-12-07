@@ -69,6 +69,19 @@ impl Store {
         })
     }
 
+    pub(super) fn text_reader(&self) -> StoreResult<TextReader> {
+        let path = self.connection.path().ok_or("Missing run history path")?;
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.execute_batch("BEGIN")?;
+        // BEGIN is deferred. Pin the WAL view while the hub still owns the live cursor.
+        db.query_row(
+            "SELECT sequence FROM projection_cursor WHERE id=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        Ok(TextReader(db))
+    }
+
     pub(super) fn append(&mut self, record: RecordRef<'_>) -> StoreResult<()> {
         let tx = self.connection.transaction()?;
         tx.execute(
@@ -88,6 +101,16 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+pub(in crate::chat) struct TextReader(Connection);
+
+impl TextReader {
+    pub(in crate::chat) fn restore(self, snapshot: &mut ChatRunSnapshot) -> Result<(), String> {
+        snapshot.content.clear();
+        snapshot.reasoning.clear();
+        load_text(&self.0, snapshot).map_err(|e| format!("Reading committed run text failed: {e}"))
     }
 }
 

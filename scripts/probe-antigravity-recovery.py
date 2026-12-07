@@ -10,6 +10,8 @@ import time
 import uuid
 from pathlib import Path
 
+from probe_conversation import read_conversation
+
 IDENTIFIER = "com.zmair.kivio.test"
 PEER = Path(__file__).resolve().parents[1] / "tests/fixtures/external-cli/agy.py"
 
@@ -89,7 +91,7 @@ def run(binary, home):
             handle = bindings / f"live-{chat}.json"
             native = read_json(handle)["native_id"]
             assert read_json(bindings / f"{chat}.json")["sessionId"] == native
-            conversation = read_json(data / "conversations" / f"{chat}.json")
+            conversation = read_conversation(data, chat)
             assert conversation.get("external_history") is None, "Successful delivery was not settled"
             receipt = result["answer"]
             messages.extend([("user", prompt), ("assistant", receipt)])

@@ -1,6 +1,6 @@
-//! Rebuildable SQLite display projection of one atomically replaced conversation.
-//! JSON remains the replay and edit authority. A reader verifies the source file
-//! identity in the same transaction that supplies its metadata, rows and pages.
+//! SQLite display rows share a transaction with new conversation writes.
+//! Legacy JSON histories are projected on demand using their atomic file identity.
+pub(crate) mod conversation_db;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
@@ -36,6 +36,11 @@ const PAGE_TURNS: usize = 20;
 /// while committing this revision. Never rebuild a missing display cache just for a checkpoint.
 pub(crate) fn settled_message_digest(app: &AppHandle, id: &str, revision: u64) -> Option<String> {
     let source = super::storage::conversation_file_path(app, id).ok()?;
+    if conversation_db::is_primary(&source) {
+        return conversation_db::reader(&source).ok()?.query_row(
+            "SELECT lower(hex(messages)) FROM projection_digests JOIN snapshot USING(singleton) WHERE revision=?1",
+            [i64::try_from(revision).ok()?], |r| r.get(0)).ok();
+    }
     let source_stamp = stamp(&File::open(&source).ok()?).ok()?;
     let db = Connection::open_with_flags(
         database_path(&source),
@@ -196,6 +201,9 @@ pub(crate) fn read<T>(
     operation: impl Fn(&View<'_>) -> Result<T>,
 ) -> std::result::Result<T, String> {
     let source = super::storage::conversation_file_path(app, id)?;
+    if conversation_db::is_primary(&source) {
+        return conversation_db::read_view(&source, operation).map_err(|e| e.to_string());
+    }
     File::open(&source).map_err(|e| format!("读取对话失败（{id}）：{e}"))?;
     let result = open_database(&database_path(&source))
         .and_then(|mut db| with_snapshot(&mut db, &source, &operation));
@@ -240,7 +248,7 @@ fn with_snapshot<T>(
     if snapshot(&tx, &source_stamp)?.is_none() {
         let mut content = String::new();
         file.read_to_string(&mut content)?;
-        project(&tx, &source_stamp, &content)?;
+        project(&tx, &source_stamp, &content, false)?;
     }
     let view = snapshot(&tx, &source_stamp)?.ok_or("missing conversation projection")?;
     let result = operation(&view);
@@ -272,20 +280,26 @@ pub(crate) fn record_write(path: &Path, content: &str) -> Result<()> {
     let mut db = open_database(&database_path(path))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if snapshot(&tx, &source_stamp)?.is_none() {
-        project(&tx, &source_stamp, content)?;
+        project(&tx, &source_stamp, content, false)?;
     }
     tx.commit()?;
     Ok(())
 }
 
-fn project(tx: &Transaction<'_>, source_stamp: &str, source: &str) -> Result<()> {
+fn project(tx: &Transaction<'_>, source_stamp: &str, source: &str, primary: bool) -> Result<()> {
     // Borrow the original bytes. Only changed message bodies are deserialized,
-    // normalized and written. Hidden replay never gets its own SQLite copy.
+    // normalized and written. Hidden replay is excluded from the display rows.
     let mut header: BTreeMap<String, &RawValue> = serde_json::from_str(source)?;
     let empty: &RawValue = serde_json::from_str("[]")?;
     let raw_messages = header
         .insert("messages".to_string(), empty)
         .ok_or("conversation has no messages")?;
+    if primary {
+        tx.execute(
+            "INSERT OR REPLACE INTO source_header VALUES(1,?1)",
+            [serde_json::to_string(&header)?],
+        )?;
+    }
     header.remove("builtin_history");
     let mut metadata: Conversation = serde_json::from_slice(&serde_json::to_vec(&header)?)?;
     if let Some(summary) = &mut metadata.context_state.summary {
@@ -312,7 +326,7 @@ fn project(tx: &Transaction<'_>, source_stamp: &str, source: &str) -> Result<()>
         .as_ref()
         .is_none_or(|(old, _)| old != &message_digest[..]);
     if rows_changed {
-        update_rows(tx, raw_messages)?;
+        update_rows(tx, raw_messages, primary)?;
     }
     let structural = rows_changed
         || previous
@@ -415,7 +429,7 @@ fn record_metadata_replay(
     Ok(())
 }
 
-fn update_rows(tx: &Transaction<'_>, raw_messages: &RawValue) -> Result<()> {
+fn update_rows(tx: &Transaction<'_>, raw_messages: &RawValue, primary: bool) -> Result<()> {
     let messages: Vec<&RawValue> = serde_json::from_str(raw_messages.get())?;
     let old = tx
         .prepare("SELECT digest FROM items ORDER BY ordinal")?
@@ -429,11 +443,21 @@ fn update_rows(tx: &Transaction<'_>, raw_messages: &RawValue) -> Result<()> {
         {
             continue;
         }
+        if primary {
+            tx.prepare_cached("INSERT OR REPLACE INTO source_messages VALUES (?1,?2)")?
+                .execute(params![ordinal as i64, raw.get()])?;
+        }
         let mut message: ChatMessage = serde_json::from_str(raw.get())?;
         catalog::normalize_history_message(&mut message);
         write_message(tx, ordinal, &mut message, &digest)?;
     }
     if old.len() > messages.len() {
+        if primary {
+            tx.execute(
+                "DELETE FROM source_messages WHERE ordinal>=?1",
+                [messages.len() as i64],
+            )?;
+        }
         for table in ["items", "messages", "results", "artifacts", "message_usage"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE ordinal>=?1"),
@@ -896,6 +920,48 @@ mod tests {
     fn reopen<T>(path: &Path, query: impl FnOnce(&View<'_>) -> Result<T>) -> T {
         let mut db = open_database(&database_path(path)).unwrap();
         with_snapshot(&mut db, path, query).unwrap()
+    }
+
+    #[test]
+    fn cli_history_publishes_editable_rows_and_display_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conv_fixture.sqlite3");
+        let mut body = source(vec![message(0, "user"), message(1, "assistant")]);
+        body["messages"][1]["api_messages"] =
+            json!([{"role":"assistant","content":"private replay"}]);
+        body["revision"] = json!(1);
+        conversation_db::write(&path, &body.to_string()).unwrap();
+        let read_body =
+            || serde_json::from_str::<Value>(&conversation_db::read_body(&path).unwrap()).unwrap();
+        assert_eq!(read_body(), body);
+        let display = || {
+            conversation_db::read_view(&path, |view| {
+                let page = view.load_rows(&[0..view.total], false)?;
+                Ok((view.revision, page.messages))
+            })
+            .unwrap()
+        };
+        let (revision, visible) = display();
+        assert_eq!(revision, 1);
+        assert_eq!(visible[1].content, "text1");
+        assert!(visible[1].api_messages.is_empty());
+
+        let original = body.clone();
+        body["revision"] = json!(2);
+        body["messages"].as_array_mut().unwrap().remove(1);
+        body["messages"][0]["content"] = json!("edited");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_snapshot BEFORE INSERT ON snapshot BEGIN SELECT RAISE(ABORT,'disk fault'); END").unwrap();
+        assert!(conversation_db::write(&path, &body.to_string()).is_err());
+        assert_eq!(read_body(), original);
+        assert_eq!(display().0, 1);
+        db.execute_batch("DROP TRIGGER reject_snapshot").unwrap();
+        conversation_db::write(&path, &body.to_string()).unwrap();
+        assert_eq!(read_body(), body);
+        let (revision, visible) = display();
+        assert_eq!(revision, 2);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].content, "edited");
     }
 
     #[cfg(unix)]

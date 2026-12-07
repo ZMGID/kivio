@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { readConversation } from './probe-conversation.mjs'
 
 const options = {}
 for (let index = 2; index < process.argv.length; index++) {
@@ -129,7 +130,7 @@ async function turn(name, prompt, expectedOutcome, cancelAfterMs) {
   conversationId = result.conversationId
   assert.equal(result.streamOutcome, expectedOutcome, `Unexpected outcome for ${name}`)
   if (expectedOutcome === 'completed') assert(result.answer.trim(), 'A completed turn must have an answer')
-  const conversation = readJson(path.join(dataDir, 'conversations', `${conversationId}.json`))
+  const conversation = readConversation(dataDir, conversationId)
   assertSavedTurn(conversation, prompt, result, sequence)
   console.log(`PASS ${name} ${expectedOutcome} ${result.durationMs}ms`)
 }

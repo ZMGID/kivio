@@ -36,7 +36,19 @@ fn stage_path(root: &Path) -> PathBuf {
 }
 
 fn is_backup_sidecar(relative: &Path) -> bool {
-    crate::chat::history_projection::is_archive_sidecar(relative)
+    let name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let primary_sidecar = ["-journal", "-shm", "-wal"]
+        .iter()
+        .filter_map(|suffix| name.strip_suffix(suffix))
+        .any(|db| {
+            relative.parent() == Some(Path::new("conversations"))
+                && crate::chat::history_projection::conversation_db::is_primary(Path::new(db))
+        });
+    primary_sidecar
+        || crate::chat::history_projection::is_archive_sidecar(relative)
         || crate::chat::knowledge_base::is_backup_sidecar(relative)
         || (relative.parent() == Some(Path::new(BOT_DIRECTORY))
             && relative
@@ -107,7 +119,14 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
                 append(zip, root, &entry.map_err(error)?.path(), remaining)?;
             }
         } else if metadata.is_file() {
-            let name = relative
+            let primary = relative.parent() == Some(Path::new("conversations"))
+                && crate::chat::history_projection::conversation_db::is_primary(relative);
+            let portable = if primary {
+                relative.with_extension("json")
+            } else {
+                relative.to_owned()
+            };
+            let name = portable
                 .to_str()
                 .ok_or("备份路径不是 UTF-8")?
                 .replace('\\', "/");
@@ -118,11 +137,14 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
                     .large_file(metadata.len() >= u32::MAX as u64),
             )
             .map_err(error)?;
-            let copied = std::io::copy(
-                &mut fs::File::open(path).map_err(error)?.take(*remaining + 1),
-                zip,
-            )
-            .map_err(error)?;
+            let source: Box<dyn Read> = if primary {
+                let body = crate::chat::history_projection::conversation_db::read_body(path)
+                    .map_err(error)?;
+                Box::new(std::io::Cursor::new(body))
+            } else {
+                Box::new(fs::File::open(path).map_err(error)?)
+            };
+            let copied = std::io::copy(&mut source.take(*remaining + 1), zip).map_err(error)?;
             *remaining = remaining.checked_sub(copied).ok_or("聊天数据超过 50 GiB")?;
         } else {
             return Err("不支持的聊天文件类型".into());
@@ -920,6 +942,44 @@ mod tests {
         assert!(export(workspace.path(), &path).is_err());
         assert_eq!(fs::read(path).unwrap(), b"previous");
     }
+    #[test]
+    fn sqlite_and_legacy_conversations_share_the_portable_backup_format() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        let archive = temp.path().join("backup.zip");
+        let dir = source.join("conversations");
+        fs::create_dir_all(&dir).unwrap();
+        let document = |id: &str, root: &Path| {
+            serde_json::json!({
+                "id": id, "title":"test", "provider_id":"p", "model":"m", "created_at":1, "updated_at":2,
+                "messages":[{"id":"msg_a","role":"assistant","timestamp":1,"content":"完整回复",
+                "api_messages":[{"path":root.join("conversations/image.png")}]}]
+            })
+        };
+        fs::write(
+            dir.join("conv_old.json"),
+            document("conv_old", &source).to_string(),
+        )
+        .unwrap();
+        crate::chat::history_projection::conversation_db::write(
+            &dir.join("conv_new.sqlite3"),
+            &document("conv_new", &source).to_string(),
+        )
+        .unwrap();
+        export(&source, &archive).unwrap();
+        prepare(&target, &archive).unwrap();
+        restore_at_startup(&target).unwrap();
+        for id in ["conv_old", "conv_new"] {
+            let file =
+                fs::File::open(target.join("conversations").join(format!("{id}.json"))).unwrap();
+            assert_eq!(
+                serde_json::from_reader::<_, serde_json::Value>(file).unwrap(),
+                document(id, &target)
+            );
+        }
+    }
+
     #[test]
     fn round_trip_keeps_project_order_messages_and_binary_attachments() {
         let workspace = tempfile::tempdir().unwrap();

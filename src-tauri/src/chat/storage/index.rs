@@ -107,7 +107,7 @@ pub(super) fn load_index_or_scan_in_dir(dir: &Path) -> Result<(ConversationIndex
         .map(|(position, item)| (item.id.clone(), position))
         .collect();
     for id in file_ids {
-        let path = dir.join(format!("{id}.json"));
+        let path = conversation_path_in_dir(dir, &id)?;
         let position = positions.get(&id).copied();
         if let Some(position) = position {
             match index_revision(&path) {
@@ -176,7 +176,10 @@ pub(crate) fn conversation_file_ids_in_dir(dir: &Path) -> Result<Vec<String>, St
     for entry in fs::read_dir(dir).map_err(|e| format!("read conversations dir: {e}"))? {
         let entry = entry.map_err(|e| format!("read conversation directory entry: {e}"))?;
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        if !matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("json" | "sqlite3")
+        ) {
             continue;
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -185,6 +188,8 @@ pub(crate) fn conversation_file_ids_in_dir(dir: &Path) -> Result<Vec<String>, St
             }
         }
     }
+    ids.sort_unstable();
+    ids.dedup();
     Ok(ids)
 }
 

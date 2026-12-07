@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { readConversation } from './probe-conversation.mjs'
 
 const identifier = 'com.zmair.kivio.test'
 const owner = { kind: 'kivio-stack-fixture', identifier, version: 1 }
@@ -334,7 +335,7 @@ if (options.help) {
     assert(conversationId, 'Missing persisted conversation ID')
     assert.equal(result.streamOutcome, scenario === 'cancelled' ? 'cancelled' : 'completed')
     if (scenario !== 'cancelled') assert.equal(result.answer, `fixture-completed-${scenario}`)
-    const saved = readJson(path.join(appData, 'conversations', `${conversationId}.json`))
+    const saved = readConversation(appData, conversationId)
     assert.equal(saved.agent_runtime.kind, 'builtin')
     assert.equal(saved.messages.filter((message) => message.role === 'user').length, sequence, 'One persisted user message per IPC send')
     const userIndex = saved.messages.findLastIndex((message) => message.role === 'user')

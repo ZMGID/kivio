@@ -1,4 +1,6 @@
-use std::{cmp::Ordering, collections::HashSet, fs};
+#[cfg(test)]
+use std::fs;
+use std::{cmp::Ordering, collections::HashSet};
 
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
@@ -569,7 +571,7 @@ fn load_conversation_file_for_search(
     path: &std::path::Path,
     needle_lower: &str,
 ) -> Option<Conversation> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = super::conversations::conversation_content(path).ok()?;
     if !conversation_raw_might_contain(&raw, needle_lower) {
         return None;
     }

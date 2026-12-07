@@ -1088,6 +1088,28 @@ impl ChatProtocolState {
         self.hub.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn sync(&self, request: &ChatSyncRequest) -> Result<ChatSyncResult, String> {
+        let mut hub = self.hub();
+        let mut result = hub.sync(request);
+        let mut readers = Vec::new();
+        for run in &mut result.runs {
+            if let ChatRunSync::Snapshot { snapshot } = run {
+                if let Some(journal) = hub
+                    .runs
+                    .get(&snapshot.run_id)
+                    .and_then(|run| run.journal.as_ref())
+                {
+                    readers.push((journal.text_reader()?, snapshot));
+                }
+            }
+        }
+        drop(hub);
+        for (reader, snapshot) in readers {
+            reader.restore(snapshot)?;
+        }
+        Ok(result)
+    }
+
     fn subscribers(&self) -> std::sync::MutexGuard<'_, HashMap<String, ChatProtocolSubscriber>> {
         self.subscribers
             .lock()
@@ -3404,7 +3426,13 @@ pub async fn chat_sync_state(
             CHAT_PROTOCOL_VERSION, request.protocol_version
         ));
     }
-    let mut result = app.state::<AppState>().chat_protocol().hub().sync(&request);
+    let sync_app = app.clone();
+    let (mut result, request) = tauri::async_runtime::spawn_blocking(move || {
+        let result = sync_app.state::<AppState>().chat_protocol().sync(&request);
+        result.map(|result| (result, request))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let repository = crate::chat::repository::repository(&app);
     if let Some(after) = request.after {
         let app = app.clone();
@@ -3874,6 +3902,122 @@ mod tests {
             }],
         });
         assert!(matches!(result.runs[0], ChatRunSync::Snapshot { .. }));
+    }
+
+    #[test]
+    fn journalled_sync_restores_long_answers_and_replays_only_later_commits() {
+        use super::super::stream_journal::StreamJournal;
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().app.app_directories_override = Some(
+            tauri::utils::config::AppDirectoriesOverride::Root(dir.path().into()),
+        );
+        let app = tauri::test::mock_builder().build(context).unwrap();
+        let conversation = serde_json::from_value(serde_json::json!({
+            "id":"conv_sync","title":"sync","model":"test","provider_id":"test",
+            "messages":[],"created_at":1,"updated_at":1
+        }))
+        .unwrap();
+        let state = ChatProtocolState::default();
+        let mut hub = state.hub();
+        hub.register("conv_sync", "run", "msg_text", 1).unwrap();
+        let run = hub.runs.get_mut("run").unwrap();
+        let journal =
+            StreamJournal::new(app.handle(), &conversation, run.snapshot.clone(), |_| {}).unwrap();
+        run.journal = Some(journal);
+        let text = format!("开头{}结尾", "中文".repeat(100_000));
+        let segment = Some(text_segment("answer"));
+        hub.push(
+            "run",
+            ChatRunEvent::TextDelta {
+                delta: text.clone(),
+                segment: segment.clone(),
+            },
+        )
+        .unwrap();
+        let pinned = hub.runs["run"]
+            .journal
+            .as_ref()
+            .unwrap()
+            .text_reader()
+            .unwrap();
+        let mut earlier = hub.runs["run"].snapshot.clone();
+        assert!(earlier.content.len() < text.len());
+        let next = hub
+            .push(
+                "run",
+                ChatRunEvent::TextDelta {
+                    delta: "追加".into(),
+                    segment,
+                },
+            )
+            .unwrap();
+        drop(hub);
+        pinned.restore(&mut earlier).unwrap();
+        assert_eq!(earlier.content, text);
+        assert_eq!(earlier.segments[0].text.as_ref(), Some(&text));
+
+        let mut request = ChatSyncRequest {
+            conversation_id: "conv_sync".into(),
+            protocol_version: CHAT_PROTOCOL_VERSION,
+            cursors: vec![],
+            after: None,
+        };
+        for cursors in [
+            vec![],
+            vec![ChatRunCursor {
+                run_id: "run".into(),
+                last_seq: next.seq + 7,
+            }],
+        ] {
+            request.cursors = cursors;
+            let sync = state.sync(&request).unwrap();
+            let ChatRunSync::Snapshot { snapshot } = &sync.runs[0] else {
+                panic!("missing full snapshot")
+            };
+            assert_eq!(snapshot.content, format!("{text}追加"));
+            assert_eq!(snapshot.segments[0].text.as_ref(), Some(&snapshot.content));
+            assert_eq!(snapshot.last_seq, next.seq);
+        }
+
+        request.cursors = vec![ChatRunCursor {
+            run_id: "run".into(),
+            last_seq: earlier.last_seq,
+        }];
+        let sync = state.sync(&request).unwrap();
+        let ChatRunSync::Events { events, .. } = &sync.runs[0] else {
+            panic!("missing delta")
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, next.seq);
+
+        let path = app
+            .path()
+            .app_data_dir()
+            .unwrap()
+            .join("conversations/.stream-drafts/conv_sync.msg_text.stream.sqlite3");
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_text BEFORE INSERT ON text_parts BEGIN SELECT RAISE(ABORT,'disk fault'); END").unwrap();
+        let notice = state
+            .hub()
+            .push(
+                "run",
+                ChatRunEvent::TextDelta {
+                    delta: "未提交".into(),
+                    segment: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            notice.event,
+            ChatRunEvent::StatusNoteUpdated { .. }
+        ));
+        request.cursors.clear();
+        let sync = state.sync(&request).unwrap();
+        let ChatRunSync::Snapshot { snapshot } = &sync.runs[0] else {
+            panic!("missing committed snapshot")
+        };
+        assert_eq!(snapshot.content, format!("{text}追加"));
     }
 
     #[test]

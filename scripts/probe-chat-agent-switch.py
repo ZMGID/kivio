@@ -12,6 +12,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from probe_conversation import read_conversation
+
 IDENTIFIER = "com.zmair.kivio.test"
 FIXTURES = Path(__file__).resolve().parents[1] / "tests/fixtures/external-cli"
 PROVIDER = "runtime-switch-fixture"
@@ -135,7 +137,7 @@ def run(binary, home, base, trace):
         assert result.get("streamOutcome") == "completed" and not result.get("error"), (label, result)
         assert conversation_id is None or result["conversationId"] == conversation_id, result
         conversation_id = result["conversationId"]
-        saved = read_json(data / "conversations" / f"{conversation_id}.json")
+        saved = read_conversation(data, conversation_id)
         assert all(saved["agent_runtime"][key] == value for key, value in expected.items()), saved["agent_runtime"]
         assert [item["after_message_id"] for item in saved.get("agent_handoffs", [])] == handoff_anchors
         assert saved.get("external_history") is None, "Completed send left a pending history handoff"

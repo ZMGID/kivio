@@ -6,8 +6,17 @@ use super::*;
 use std::io::Seek;
 
 pub(crate) fn read_conversation_file(path: &Path, id: &str) -> Result<Conversation, String> {
-    let content = fs::read_to_string(path).map_err(|e| format!("读取对话文件失败（{id}）：{e}"))?;
+    let content =
+        conversation_content(path).map_err(|e| format!("读取对话文件失败（{id}）：{e}"))?;
     serde_json::from_str(&content).map_err(|e| format!("对话文件已损坏，无法加载（{id}）：{e}"))
+}
+
+pub(super) fn conversation_content(path: &Path) -> Result<String, String> {
+    if conversation_db::is_primary(path) {
+        conversation_db::read_body(path).map_err(|e| e.to_string())
+    } else {
+        fs::read_to_string(path).map_err(|e| e.to_string())
+    }
 }
 
 pub(crate) use crate::chat::types::RestartGoal;
@@ -17,6 +26,9 @@ pub(crate) use crate::chat::types::RestartGoal;
 const HEADER_BYTES: u64 = 8192;
 
 pub(super) fn index_revision(path: &Path) -> Result<u64, String> {
+    if conversation_db::is_primary(path) {
+        return conversation_db::revision(path);
+    }
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     read_conversation_field(file.take(HEADER_BYTES), "revision").map(|rev| rev.unwrap_or(0))
 }
@@ -30,15 +42,22 @@ pub(super) fn read_restart_goal(reader: impl Read) -> Result<Option<RestartGoal>
 }
 
 pub(crate) fn conversation_stop_goal(path: &Path) -> Result<Option<RestartGoal>, String> {
+    if conversation_db::is_primary(path) {
+        return conversation_db::header_field(path, "$.goal_state");
+    }
     let file = fs::File::open(path).map_err(|error| format!("open conversation Goal: {error}"))?;
     read_restart_goal(file)
 }
 
 pub(crate) fn conversation_uses_external_runtime(path: &Path) -> Result<bool, String> {
-    let file =
-        fs::File::open(path).map_err(|error| format!("open conversation runtime: {error}"))?;
-    read_conversation_field::<crate::chat::AgentRuntimeConfig>(file, "agent_runtime")
-        .map(|runtime| runtime.is_some_and(|runtime| runtime.is_external()))
+    let runtime = if conversation_db::is_primary(path) {
+        conversation_db::header_field::<crate::chat::AgentRuntimeConfig>(path, "$.agent_runtime")
+    } else {
+        let file =
+            fs::File::open(path).map_err(|error| format!("open conversation runtime: {error}"))?;
+        read_conversation_field(file, "agent_runtime")
+    };
+    runtime.map(|runtime| runtime.is_some_and(|runtime| runtime.is_external()))
 }
 
 /// Per-conversation freshness reads the authoritative atomic body, independently of index.json.
@@ -48,6 +67,9 @@ pub(crate) fn conversation_file_revision(path: &Path) -> Result<Option<u64>, Str
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("open conversation revision: {error}")),
     };
+    if conversation_db::is_primary(path) {
+        return index_revision(path).map(Some);
+    }
     let mut prefix = (&mut file).take(HEADER_BYTES);
     match read_conversation_field(&mut prefix, "revision") {
         Ok(rev) => return Ok(Some(rev.unwrap_or(0))),
@@ -134,7 +156,7 @@ pub(super) fn restart_goal_candidates_in_dir(dir: &Path) -> Result<RestartScan, 
         .collect();
     let mut scan = RestartScan::default();
     for id in conversation_file_ids_in_dir(dir)? {
-        let path = dir.join(format!("{id}.json"));
+        let path = conversation_path_in_dir(dir, &id)?;
         let row = rows.get(&id);
         let goal = match scan_restart_file(&path, row, &mut scan.verified_rows) {
             Ok(goal) => goal,
@@ -155,6 +177,9 @@ fn scan_restart_file(
     indexed: Option<&ConversationListItem>,
     verified: &mut Vec<ConversationListItem>,
 ) -> Result<Option<RestartGoal>, String> {
+    if conversation_db::is_primary(path) {
+        return conversation_stop_goal(path);
+    }
     let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     let stamp = crate::chat::history_projection::stamp(&file).ok();
     if let Some(cache) = indexed
@@ -221,6 +246,12 @@ pub(crate) fn write_conversation_file_at_path(
     // 且每个工具轮都要整本重写。人读导出走 export.rs,不靠这份文件的排版。
     let content =
         serde_json::to_string(&conversation).map_err(|e| format!("serialize conversation: {e}"))?;
+    if conversation_db::is_primary(path) {
+        #[cfg(test)]
+        check_test_write(path, "conversation")?;
+        conversation_db::write(path, &content).map_err(|e| format!("保存对话失败：{e}"))?;
+        return Ok(conversation);
+    }
     atomic_write(path, &content, "conversation")?;
     if let Err(error) = crate::chat::history_projection::record_write(path, &content) {
         // The JSON commit stands. The next view checks the fingerprint and repairs its rows.
@@ -230,13 +261,16 @@ pub(crate) fn write_conversation_file_at_path(
 }
 
 /// 保存对话详情
-/// Low-level JSON store primitive. Conversation business code must write via
+/// Low-level conversation store primitive. Conversation business code must write via
 /// `ConversationRepository`; this function deliberately does not touch the index.
 pub(crate) fn write_conversation_file(
     app: &AppHandle,
     mut conversation: Conversation,
 ) -> Result<Conversation, String> {
-    let path = conversation_file_path(app, &conversation.id)?;
+    let mut path = conversation_file_path(app, &conversation.id)?;
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        path.set_extension("sqlite3");
+    }
     if let Some(history) = &mut conversation.builtin_history {
         crate::chat::attachments::externalize_builtin_history_media(
             app,

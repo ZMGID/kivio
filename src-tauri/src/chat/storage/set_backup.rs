@@ -162,7 +162,8 @@ pub(crate) fn export_in(root: &Path, set_id: &str, path: &Path) -> Result<(), St
     let mut conversations = Vec::new();
     // Read actual files, including archived chats and chats absent from a stale index.
     for id in index::conversation_file_ids_in_dir(&dir)? {
-        let conversation = read_conversation_file(&dir.join(format!("{id}.json")), &id)?;
+        let conversation =
+            read_conversation_file(&super::conversation_path_in_dir(&dir, &id)?, &id)?;
         if conversation.set_id.as_deref() == Some(set_id) {
             conversations.push(conversation);
         }
@@ -319,7 +320,7 @@ pub(crate) fn import_in(root: &Path, path: &Path) -> Result<ChatSet, String> {
             format!("conv_{}", uuid::Uuid::new_v4())
         };
         if bound
-            && (dir.join(format!("{next}.json")).exists()
+            && (super::conversation_path_in_dir(&dir, &next)?.exists()
                 || ["", "live-", "imported-"].iter().any(|p| {
                     root.join("external-agent-sessions")
                         .join(format!("{p}{next}.json"))

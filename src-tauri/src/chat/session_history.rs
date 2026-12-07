@@ -557,12 +557,13 @@ pub(crate) fn admit_input(
 }
 
 /// The SDK checkpoint owns the completed tool rounds. The stream can add the
-/// interrupted answer only while that checkpoint (or its user) is still selected.
+/// interrupted answer to that checkpoint. An alternative keeps the original answer selected.
 pub(super) fn recover_answer(
     conversation: &mut Conversation,
     user_id: &str,
     ui_id: &str,
     answer: &str,
+    alternative: bool,
 ) -> Result<(), String> {
     ensure_migrated(conversation)?;
     let state = conversation
@@ -571,18 +572,23 @@ pub(super) fn recover_answer(
         .ok_or("External conversation")?;
     let checkpoint = state.bindings.get(ui_id).copied().flatten();
     let owner = checkpoint.or_else(|| state.bindings.get(user_id).copied().flatten());
-    if owner.is_none_or(|range| Some(range.last) != state.snapshot.active_leaf()) {
+    let Some(owner) = owner else { return Ok(()) };
+    let original_leaf = state.snapshot.active_leaf();
+    if !alternative && Some(owner.last) != original_leaf {
         return Ok(());
     }
-    let selected = state.snapshot.history();
+    let mut history = state.snapshot.clone().into_history();
+    if alternative {
+        history.switch_branch(Some(owner.last))?;
+    }
     let mut stored = String::new();
     if checkpoint.is_some()
-        && selected
+        && history
             .context()
             .last()
             .is_some_and(|last| last.role() == Some(ModelRole::Assistant))
     {
-        let messages = range_messages(selected, checkpoint)?;
+        let messages = range_messages(&history, checkpoint)?;
         let answer_start = messages
             .iter()
             .rposition(|message| message.role() != Some(ModelRole::Assistant))
@@ -596,12 +602,14 @@ pub(super) fn recover_answer(
         return Ok(());
     }
     let missing = answer.strip_prefix(&stored).unwrap_or(answer);
-    let mut history = state.snapshot.clone().into_history();
     history.push(tag(
         RuntimeMessage::text(ModelRole::Assistant, missing),
         ui_id,
     ));
     let last = history.active_leaf().expect("Appended recovered answer");
+    if alternative {
+        history.switch_branch(original_leaf)?;
+    }
     state.snapshot = history.snapshot()?;
     state.bindings.insert(
         ui_id.into(),

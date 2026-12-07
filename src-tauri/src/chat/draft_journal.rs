@@ -309,11 +309,12 @@ fn merge_pending(
         return Ok(false);
     }
     recovered.sort_by_key(|stream| stream.order());
+    let mut changed = !drafts.is_empty();
     merge_drafts(conversation, drafts)?;
     for stream in recovered {
-        stream.merge(conversation)?;
+        changed |= stream.merge(conversation)?;
     }
-    Ok(true)
+    Ok(changed)
 }
 
 fn merge_drafts(

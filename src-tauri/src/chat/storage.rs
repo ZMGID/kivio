@@ -15,6 +15,7 @@ use super::{
     ConversationPin, MAX_ADDITIONAL_DIRECTORIES,
 };
 
+use super::history_projection::conversation_db;
 mod search;
 #[cfg(test)]
 use search::{
@@ -169,12 +170,8 @@ pub(crate) fn fail_write_under_for_test(root: Option<(&Path, &str)>) {
         root.map(|(path, label)| (path.to_owned(), label.to_owned()));
 }
 
-pub(crate) fn atomic_write(path: &Path, content: &str, label: &str) -> Result<(), String> {
-    atomic_write_bytes(path, content.as_bytes(), label)
-}
-
-pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8], label: &str) -> Result<(), String> {
-    #[cfg(test)]
+#[cfg(test)]
+fn check_test_write(path: &Path, label: &str) -> Result<(), String> {
     if FAIL_WRITE_UNDER
         .lock()
         .unwrap()
@@ -183,6 +180,16 @@ pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8], label: &str) -> Re
     {
         return Err(format!("injected {label} write failure"));
     }
+    Ok(())
+}
+
+pub(crate) fn atomic_write(path: &Path, content: &str, label: &str) -> Result<(), String> {
+    atomic_write_bytes(path, content.as_bytes(), label)
+}
+
+pub(crate) fn atomic_write_bytes(path: &Path, content: &[u8], label: &str) -> Result<(), String> {
+    #[cfg(test)]
+    check_test_write(path, label)?;
     let parent = path
         .parent()
         .ok_or_else(|| format!("{label} path has no parent"))?;
@@ -268,7 +275,16 @@ pub fn assistants_file_path(app: &AppHandle) -> Result<PathBuf, String> {
 /// 获取对话文件路径
 pub fn conversation_file_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
     validate_conversation_id(id)?;
-    Ok(conversations_dir(app)?.join(format!("{}.json", id)))
+    conversation_path_in_dir(&conversations_dir(app)?, id)
+}
+
+pub(crate) fn conversation_path_in_dir(dir: &Path, id: &str) -> Result<PathBuf, String> {
+    let db = dir.join(format!("{id}.sqlite3"));
+    if db.try_exists().map_err(|e| e.to_string())? {
+        Ok(db)
+    } else {
+        Ok(dir.join(format!("{id}.json")))
+    }
 }
 
 /// 中断草稿日志路径(`{id}.draft.jsonl`,见 `chat::draft_journal`)。

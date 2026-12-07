@@ -456,6 +456,24 @@ describe('chat protocol sequencing', () => {
     ))).toEqual(['reasoning', 'tool', 'text'])
   })
 
+  it('restores mixed CLI chunks without dropping unsegmented prefixes or repeating segment text', () => {
+    const seen: ChatRunEventEnvelope[] = []
+    chatProtocolTesting.subscribe((event) => { if (event.scope === 'run') seen.push(event) })
+    chatProtocolTesting.applySnapshot(snapshot({
+      content: '开头—正文—结尾', reasoning: '先分析，再检查',
+      segments: [
+        { id: 'r', kind: 'reasoning', phase: 'tool_loop', order: 1, stepNumber: 1, round: 1, text: '检查', toolCallId: null },
+        { id: 't', kind: 'text', phase: 'synthesis', order: 2, stepNumber: 1, round: 1, text: '正文', toolCallId: null },
+      ],
+    }))
+    const text = seen.filter(event => event.type === 'text_delta')
+    const reasoning = seen.filter(event => event.type === 'reasoning_delta')
+    expect(text.map(event => event.delta).join('')).toBe('开头—正文—结尾')
+    expect(reasoning.map(event => event.delta).join('')).toBe('先分析，再检查')
+    expect(text[0].segment?.text).toBe('正文')
+    expect(reasoning[0].segment?.text).toBe('检查')
+  })
+
   it('restores retry and CLI connection progress when returning to a running conversation', () => {
     const seen: ChatRunEventEnvelope[] = []
     chatProtocolTesting.subscribe((item) => { if (item.scope === 'run') seen.push(item) })

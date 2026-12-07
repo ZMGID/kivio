@@ -89,9 +89,14 @@ pub(crate) fn read_source(file: &Path) -> Result<SeanceSource, String> {
     if !file.is_file() {
         return Err("Historical source is not a regular file.".into());
     }
-    let raw =
-        fs::read_to_string(&file).map_err(|e| format!("Cannot read historical session: {e}"))?;
-    if file.extension().and_then(|extension| extension.to_str()) == Some("json") {
+    let primary = crate::chat::history_projection::conversation_db::is_primary(&file);
+    let raw = if primary {
+        crate::chat::history_projection::conversation_db::read_body(&file)
+            .map_err(|e| e.to_string())?
+    } else {
+        fs::read_to_string(&file).map_err(|e| format!("Cannot read historical session: {e}"))?
+    };
+    if primary || file.extension().and_then(|extension| extension.to_str()) == Some("json") {
         let conversation: crate::chat::types::Conversation = serde_json::from_str(&raw)
             .map_err(|e| format!("Historical conversation is corrupt: {e}"))?;
         crate::chat::storage::validate_conversation_id(&conversation.id)?;
@@ -181,25 +186,12 @@ fn conversation_sources(selector: &str, artifacts: &Path) -> Result<Vec<PathBuf>
     };
     let directory = appdata.join("conversations");
     let mut matches = Vec::new();
-    for entry in
-        fs::read_dir(directory).map_err(|e| format!("Cannot list historical conversations: {e}"))?
-    {
-        let path = entry
-            .map_err(|e| format!("Cannot list historical conversations: {e}"))?
-            .path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+    for id in crate::chat::storage::conversation_file_ids_in_dir(&directory)? {
+        if !id.to_lowercase().starts_with(&selector.to_lowercase()) {
             continue;
         }
-        if !path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .is_some_and(|id| id.to_lowercase().starts_with(&selector.to_lowercase()))
-        {
-            continue;
-        }
-        let candidate: crate::chat::types::Conversation =
-            serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
-                .map_err(|e| format!("Historical conversation is corrupt: {e}"))?;
+        let path = crate::chat::storage::conversation_path_in_dir(&directory, &id)?;
+        let candidate = crate::chat::storage::read_conversation_file(&path, &id)?;
         crate::chat::storage::validate_conversation_id(&candidate.id)?;
         if path.file_stem().and_then(|stem| stem.to_str()) != Some(candidate.id.as_str()) {
             return Err("Historical conversation identity does not match its filename.".into());
@@ -247,11 +239,8 @@ pub(crate) fn fork_source(
             {
                 continue;
             }
-            let main = source
-                .file
-                .extension()
-                .and_then(|extension| extension.to_str())
-                == Some("json");
+            let main = source.file.extension().is_some_and(|ext| ext == "json")
+                || crate::chat::history_projection::conversation_db::is_primary(&source.file);
             if !main
                 && !path
                     .file_stem()
@@ -267,12 +256,18 @@ pub(crate) fn fork_source(
         }
         let mut copied = Vec::new();
         for path in files {
-            let target = destination.join(
+            let mut target = destination.join(
                 path.file_name()
                     .ok_or("Historical source has no filename.")?,
             );
-            let bytes =
-                fs::read(&path).map_err(|e| format!("Cannot read historical evidence: {e}"))?;
+            let bytes = if crate::chat::history_projection::conversation_db::is_primary(&path) {
+                target.set_extension("json");
+                crate::chat::history_projection::conversation_db::read_body(&path)
+                    .map_err(|e| e.to_string())?
+                    .into_bytes()
+            } else {
+                fs::read(&path).map_err(|e| format!("Cannot read historical evidence: {e}"))?
+            };
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

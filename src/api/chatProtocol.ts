@@ -330,32 +330,27 @@ function applySnapshot(snapshot: ChatRunSnapshot) {
   const restored = { source: 'snapshot' as const, pendingInteractions: snapshot.pendingInteractions }
   dispatch(syntheticEnvelope(snapshot, { type: 'run_started', recovery: snapshot.recovery }), restored)
   const orderedSegments = [...snapshot.segments].sort((left, right) => left.order - right.order)
-  let restoredContent = ''
-  let restoredReasoning = ''
+  // A CLI can interleave unsegmented text with timeline entries. Restore the
+  // aggregate independently when the segments cannot reproduce its prefix.
+  const segmentPrefix = (kind: 'text' | 'reasoning', full: string) => {
+    const text = orderedSegments.filter(segment => segment.kind === kind).map(segment => segment.text ?? '').join('')
+    return !full || full.startsWith(text) ? text : null
+  }
+  const contentPrefix = segmentPrefix('text', snapshot.content)
+  const reasoningPrefix = segmentPrefix('reasoning', snapshot.reasoning)
   for (const segment of orderedSegments) {
-    const delta = segment.text ?? ''
+    const text = segment.text ?? ''
     if (segment.kind === 'reasoning') {
-      restoredReasoning += delta
-      dispatch(syntheticEnvelope(snapshot, { type: 'reasoning_delta', delta, segment }), restored)
+      dispatch(syntheticEnvelope(snapshot, { type: 'reasoning_delta', delta: reasoningPrefix === null ? '' : text, segment }), restored)
     } else {
-      if (segment.kind === 'text') restoredContent += delta
-      dispatch(syntheticEnvelope(snapshot, { type: 'text_delta', delta: segment.kind === 'text' ? delta : '', segment }), restored)
+      const delta = segment.kind === 'text' && contentPrefix !== null ? text : ''
+      dispatch(syntheticEnvelope(snapshot, { type: 'text_delta', delta, segment }), restored)
     }
   }
-  if (!restoredReasoning && snapshot.reasoning) {
-    dispatch(syntheticEnvelope(snapshot, { type: 'reasoning_delta', delta: snapshot.reasoning, segment: null }), restored)
-  } else if (snapshot.reasoning.startsWith(restoredReasoning) && snapshot.reasoning.length > restoredReasoning.length) {
-    dispatch(syntheticEnvelope(snapshot, {
-      type: 'reasoning_delta', delta: snapshot.reasoning.slice(restoredReasoning.length), segment: null,
-    }), restored)
-  }
-  if (!restoredContent && snapshot.content) {
-    dispatch(syntheticEnvelope(snapshot, { type: 'text_delta', delta: snapshot.content, segment: null }), restored)
-  } else if (snapshot.content.startsWith(restoredContent) && snapshot.content.length > restoredContent.length) {
-    dispatch(syntheticEnvelope(snapshot, {
-      type: 'text_delta', delta: snapshot.content.slice(restoredContent.length), segment: null,
-    }), restored)
-  }
+  const reasoning = snapshot.reasoning.slice(reasoningPrefix?.length ?? 0)
+  const content = snapshot.content.slice(contentPrefix?.length ?? 0)
+  if (reasoning) dispatch(syntheticEnvelope(snapshot, { type: 'reasoning_delta', delta: reasoning, segment: null }), restored)
+  if (content) dispatch(syntheticEnvelope(snapshot, { type: 'text_delta', delta: content, segment: null }), restored)
   for (const tool of snapshot.tools) {
     dispatch(syntheticEnvelope(snapshot, { type: 'tool_updated', tool }), restored)
   }

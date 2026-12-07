@@ -998,10 +998,9 @@ mod tests {
             );
             if let Some(worktree) = child.worktree {
                 let saved_path = storage::conversation_file_path(app, child_id).unwrap();
-                let mut raw: Value =
-                    serde_json::from_str(&std::fs::read_to_string(&saved_path).unwrap()).unwrap();
-                raw["worktree"]["branch"] = json!(format!("changed-{}", worktree.branch));
-                std::fs::write(saved_path, raw.to_string()).unwrap();
+                let mut saved = storage::read_conversation_file(&saved_path, child_id).unwrap();
+                saved.worktree.as_mut().unwrap().branch = format!("changed-{}", worktree.branch);
+                storage::write_conversation_file_at_path(&saved_path, saved).unwrap();
                 assert_eq!(
                     call(
                         &launch_credential,
