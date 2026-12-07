@@ -118,6 +118,10 @@ pub(crate) async fn run_chat_probe(
         error,
     };
 
+    if !req.send_through_ipc {
+        crate::chat::draft_journal::ensure_run_can_start(app, &conversation.id).map_err(&fail)?;
+    }
+
     // 外部 CLI 的 model / reasoning / sandbox：新建与续聊都生效（见函数文档）。
     // 只在会话确实绑了外部运行时的情况下写，避免给内置会话留下无意义的残留配置。
     if conversation.agent_runtime.is_external() {

@@ -260,6 +260,22 @@ it('shows individual failures without duplicating them or exposing the raw task 
   expect(screen.queryByText(/<task-result>/)).not.toBeInTheDocument()
 })
 
+it('shows a recovered interruption alongside the existing started timeline', () => {
+  const stored: ToolCallRecord = { id: 'call', source: 'native', name: 'task', status: 'success',
+    structured_content: {
+      timelineAgentIds: ['interrupted', 'finished'],
+      agents: [{ agentId: 'interrupted', name: 'Interrupted' }, { agentId: 'finished', name: 'Finished' }],
+      subagentProgressByTask: {
+        interrupted: { status: 'aborted', interruptedByRestart: true, preview: 'Partial result' },
+        finished: { status: 'completed', preview: 'Final result' },
+      },
+    },
+  }
+  render(<ToolCallBlock toolCall={stored} />)
+  expect(screen.getByRole('button', { name: 'Interrupted 已中断' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Finished 已完成' })).not.toBeInTheDocument()
+})
+
 it('renders mixed inline results once while keeping rich asynchronous progress and current context separate', () => {
   render(<ToolCallBlock toolCall={{ id: 'mixed', source: 'native', name: 'task', status: 'success', structured_content: {
     agents: [{ agentId: 'inline', name: 'Inline', jobId: 'job-inline' }, { agentId: 'async', name: 'Background', jobId: 'job-async' }],

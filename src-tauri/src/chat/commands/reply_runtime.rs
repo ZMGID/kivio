@@ -218,15 +218,13 @@ impl ReplyArm {
     pub(super) fn register<R: tauri::Runtime>(
         &self,
         app: &tauri::AppHandle<R>,
-        conversation_id: &str,
-        revision: u64,
-    ) -> crate::chat::protocol::RegisteredRunGuard<R> {
-        crate::chat::protocol::register_run_with_recovery(
+        conversation: &super::Conversation,
+    ) -> Result<crate::chat::protocol::RegisteredRunGuard<R>, String> {
+        crate::chat::protocol::register_reply_run(
             app,
-            conversation_id,
+            conversation,
             &self.run_id,
             &self.message_id,
-            revision,
             Some(crate::chat::protocol::ChatRunRecoveryMetadata {
                 group_id: self.group_id.clone(),
                 group_size: self.group_size as u32,
@@ -235,8 +233,12 @@ impl ReplyArm {
                 provider_id: self.provider_id.clone(),
                 model: self.model.clone(),
             }),
-        );
-        crate::chat::protocol::RegisteredRunGuard::new(app, &self.run_id, revision)
+        )?;
+        Ok(crate::chat::protocol::RegisteredRunGuard::new(
+            app,
+            &self.run_id,
+            conversation.revision,
+        ))
     }
 
     pub(super) fn normalize_outcome(
@@ -313,8 +315,13 @@ mod tests {
             "model".into(),
         );
         let sibling = ReplyArm::new("group".into(), 2, 2, 1, "other".into(), "model".into());
-        let _guard = arm.register(app.handle(), "conv", 1);
-        let _sibling_guard = sibling.register(app.handle(), "conv", 1);
+        let conversation = serde_json::from_value(serde_json::json!({
+            "id":"conv_arm_fixture","title":"","provider_id":"fixture","model":"fixture",
+            "created_at":1,"updated_at":1,"messages":[],"revision":1
+        }))
+        .unwrap();
+        let _guard = arm.register(app.handle(), &conversation).unwrap();
+        let _sibling_guard = sibling.register(app.handle(), &conversation).unwrap();
         let failure = match resolve_reply_provider(&settings, &arm.provider_id, &arm.model) {
             Ok(_) => panic!("an unsigned provider must fail preflight"),
             Err(error) => error,
@@ -325,7 +332,7 @@ mod tests {
         );
         let pending = state
             .chat_protocol()
-            .running_snapshot("conv", &arm.run_id, &arm.message_id)
+            .running_snapshot(&conversation.id, &arm.run_id, &arm.message_id)
             .unwrap();
         assert_eq!(pending.recovery.unwrap().active_arm_count, Some(2));
         let message = arm
@@ -338,12 +345,16 @@ mod tests {
         crate::chat::protocol::finish_run(app.handle(), &arm.run_id, "error", &message.content, 2);
         assert!(state
             .chat_protocol()
-            .running_snapshot("conv", &arm.run_id, &arm.message_id)
+            .running_snapshot(&conversation.id, &arm.run_id, &arm.message_id)
             .is_none());
         assert!(state
             .chat_protocol()
-            .running_snapshot("conv", &sibling.run_id, &sibling.message_id)
+            .running_snapshot(&conversation.id, &sibling.run_id, &sibling.message_id)
             .is_some());
+        drop(_sibling_guard);
+        for arm in [arm, sibling] {
+            crate::chat::stream_journal::clear(app.handle(), &conversation.id, &arm.message_id);
+        }
     }
 
     #[tokio::test]

@@ -425,7 +425,11 @@ pub fn run() {
             {
                 let handle = app.handle().clone();
                 // Recovery only awaits filesystem/repository work, never the UI event loop.
-                tauri::async_runtime::block_on(chat::draft_journal::recover_orphan_drafts(&handle));
+                let failures = tauri::async_runtime::block_on(
+                    chat::draft_journal::recover_orphan_drafts(&handle),
+                )
+                .map_err(std::io::Error::other)?;
+                app.manage(failures);
                 tauri::async_runtime::spawn(async move {
                     if let Err(error) = chat::goal::pause_unfinished_after_restart(&handle).await {
                         eprintln!("Failed to pause unfinished Goals after restart: {error}");

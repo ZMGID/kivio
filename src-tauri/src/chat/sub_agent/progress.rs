@@ -171,84 +171,10 @@ pub(crate) fn apply(
             {
                 continue;
             }
-            for tool in &mut message.tool_calls {
-                if tool.id != progress.tool_call_id
-                    || tool.source != "native"
-                    || !matches!(tool.name.as_str(), "task" | "native__task")
-                {
-                    continue;
-                }
-                let structured = tool.structured_content.get_or_insert_with(|| json!({}));
-                let Some(structured) = structured.as_object_mut() else {
-                    continue;
-                };
-                let agents = structured.get("agents").and_then(Value::as_array);
-                let has_agent = agents.is_some_and(|agents| {
-                    agents.iter().any(|agent| {
-                        agent.get("agentId").and_then(Value::as_str)
-                            == Some(progress.task_id.as_str())
-                    })
-                });
-                if !has_agent
-                    && (progress.message_id.is_none()
-                        || agents.is_some_and(|agents| !agents.is_empty()))
-                {
-                    continue;
-                }
-                if progress.timeline.is_some() {
-                    let ids = structured
-                        .entry("timelineAgentIds")
-                        .or_insert_with(|| json!([]));
-                    if let Some(ids) = ids.as_array_mut() {
-                        if !ids
-                            .iter()
-                            .any(|id| id.as_str() == Some(progress.task_id.as_str()))
-                        {
-                            ids.push(json!(progress.task_id));
-                        }
-                    }
-                }
-                matched = true;
-                if !terminal {
-                    break;
-                }
-                let map = structured
-                    .entry("subagentProgressByTask")
-                    .or_insert_with(|| json!({}));
-                let Some(map) = map.as_object_mut() else {
-                    continue;
-                };
-                let existing = map.get(&progress.task_id);
-                if !existing
-                    .and_then(|value| value.get("status"))
-                    .and_then(Value::as_str)
-                    .is_some_and(is_terminal)
-                {
-                    map.insert(progress.task_id.clone(), json!({
-                        "taskId": progress.task_id, "name": progress.name, "model": progress.model,
-                        "generation": progress.generation, "runId": progress.run_id, "progress": progress.progress,
-                        "depth": progress.depth, "status": progress.status,
-                        "preview": progress.preview, "steps": progress.steps,
-                    }));
-                } else if let Some(value) = map
-                    .get_mut(&progress.task_id)
-                    .and_then(Value::as_object_mut)
-                {
-                    if value.get("status").and_then(Value::as_str) == Some(progress.status.as_str())
-                        && value
-                            .get("preview")
-                            .and_then(Value::as_str)
-                            .is_none_or(str::is_empty)
-                    {
-                        if let Some(preview) = &progress.preview {
-                            value.insert("preview".into(), json!(preview));
-                        }
-                    }
-                }
-                update_async_state(structured);
-
-                break;
-            }
+            matched |= message
+                .tool_calls
+                .iter_mut()
+                .any(|tool| merge_tool(tool, progress, false));
         }
         if timeline_applied && (matched || !terminal) {
             applied.push(path.clone());
@@ -256,6 +182,80 @@ pub(crate) fn apply(
     }
     applied
 }
+pub(crate) fn merge_tool(
+    tool: &mut crate::chat::ToolCallRecord,
+    progress: &TaskProgressRecord,
+    interrupted_by_restart: bool,
+) -> bool {
+    if tool.id != progress.tool_call_id
+        || tool.source != "native"
+        || !matches!(tool.name.as_str(), "task" | "native__task")
+    {
+        return false;
+    }
+    let structured = tool.structured_content.get_or_insert_with(|| json!({}));
+    let Some(structured) = structured.as_object_mut() else {
+        return false;
+    };
+    match structured.get("agents").and_then(Value::as_array) {
+        Some(agents) if !agents.is_empty() => {
+            if !agents.iter().any(|agent| {
+                agent.get("agentId").and_then(Value::as_str) == Some(&progress.task_id)
+            }) {
+                return false;
+            }
+        }
+        _ if progress.message_id.is_none() => return false,
+        _ => {}
+    }
+
+    if progress.timeline.is_some() {
+        let ids = structured
+            .entry("timelineAgentIds")
+            .or_insert_with(|| json!([]));
+        if let Some(ids) = ids.as_array_mut() {
+            if !ids.iter().any(|id| id.as_str() == Some(&progress.task_id)) {
+                ids.push(json!(progress.task_id));
+            }
+        }
+    }
+    if !is_terminal(&progress.status) {
+        return true;
+    }
+
+    let map = structured
+        .entry("subagentProgressByTask")
+        .or_insert_with(|| json!({}));
+    let Some(map) = map.as_object_mut() else {
+        return false;
+    };
+    let entry = map.entry(progress.task_id.clone()).or_insert(Value::Null);
+    let existing_status = entry.get("status").and_then(Value::as_str);
+    let provisional = entry.get("interruptedByRestart").and_then(Value::as_bool) == Some(true);
+    if !existing_status.is_some_and(is_terminal) || (provisional && !interrupted_by_restart) {
+        *entry = json!({
+            "taskId": progress.task_id, "name": progress.name, "model": progress.model,
+            "generation": progress.generation, "runId": progress.run_id, "progress": progress.progress,
+            "depth": progress.depth, "status": progress.status,
+            "preview": progress.preview, "steps": progress.steps,
+        });
+        if interrupted_by_restart {
+            entry["interruptedByRestart"] = Value::Bool(true);
+        }
+    } else if existing_status == Some(progress.status.as_str())
+        && entry
+            .get("preview")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        if let (Some(entry), Some(preview)) = (entry.as_object_mut(), progress.preview.as_ref()) {
+            entry.insert("preview".into(), json!(preview));
+        }
+    }
+    update_async_state(structured);
+    true
+}
+
 pub(crate) fn merge_message(
     previous: &crate::chat::ChatMessage,
     next: &mut crate::chat::ChatMessage,

@@ -642,17 +642,34 @@ async fn run_external_cli_reply_owned(
             effective_user_message_cow.as_ref(),
         )
     };
+    let prefix = history_before_request(&conversation.messages);
     let mut return_prompt = match (&returning, &history_transition) {
         (Some((_, seen)), Some(history)) => {
-            let delta = super::prompt::provider_handoff_delta(
+            let delta = super::prompt::resume_handoff(
                 conversation,
                 history.prefix(conversation)?,
                 *seen,
+                &composed.full_prompt,
             );
             Some(super::prompt::compose_provider_prompt(
                 composed.clone(),
                 &delta,
-                latest_user_message,
+                effective_user_message_cow.as_ref(),
+            ))
+        }
+        // A successful session/load can still end at the last completed model
+        // response. Carry only the interrupted exchange on the first continuation.
+        (None, None) if !is_slash && interrupted_tail(prefix) => {
+            let start = prefix
+                .iter()
+                .rposition(|message| message.role == "user")
+                .unwrap_or(0);
+            let delta =
+                super::prompt::resume_handoff(conversation, prefix, start, &composed.full_prompt);
+            Some(super::prompt::compose_provider_prompt(
+                composed.clone(),
+                &delta,
+                effective_user_message_cow.as_ref(),
             ))
         }
         _ => None,
@@ -986,13 +1003,13 @@ async fn run_external_cli_reply_owned(
     });
 
     let assistant_message_id = format!("msg_{}", Uuid::new_v4());
-    crate::chat::protocol::register_run(
+    crate::chat::protocol::register_reply_run(
         app,
-        &conversation.id,
-        &run_id,
+        conversation,
+        run_id,
         &assistant_message_id,
-        conversation.revision,
-    );
+        None,
+    )?;
     let _protocol_guard =
         crate::chat::protocol::RegisteredRunGuard::new(app, &run_id, conversation.revision);
     if lease.is_cancelled()
@@ -1055,6 +1072,10 @@ async fn run_external_cli_reply_owned(
     // 落盘仍走 mutate 补丁，避免并发 spawn 用过期整表把后写的条目盖掉。
     let mut todo_state = conversation.agent_todo_state.clone();
     let conversation_id = conversation.id.clone();
+    let run_entry = match entry {
+        AgentRunEntry::Send => "send",
+        AgentRunEntry::Regenerate => "regenerate",
+    };
     let started_at = Instant::now();
     let mut context_state = conversation.context_state.clone();
     let context_model = conversation
@@ -1098,7 +1119,8 @@ async fn run_external_cli_reply_owned(
             &mut segment_tracker,
             &mut cli_compactions,
             &mut todo_state,
-            actor_id.filter(|_| def.stream_format == StreamFormat::DshJsonRpc),
+            actor_id
+                .filter(|_| def.stream_format == StreamFormat::DshJsonRpc || agent_id == "grok"),
             event,
         );
     };
@@ -1172,23 +1194,11 @@ async fn run_external_cli_reply_owned(
                 if schedule_mcp {
                     launch_config.flags.push_str("|kivio-schedule");
                 }
-                let recover_acp_prompt = (!is_slash
-                    && matches!(
-                        def.stream_format,
-                        StreamFormat::AntigravityAcp | StreamFormat::AcpJsonRpc
-                    ))
+                let recover_history_prompt = (!is_slash)
                 .then_some(|recovery: &Conversation| {
-                    let request = format!("{latest_user_message}{attachment_note}");
-                    // Replacement `session/new` injects `daemon_instructions` via ACP `_meta` on
-                    // Antigravity and Grok; other ACP agents carry `<kivio_instructions>` in turn 1.
-                    let prompt_instructions = if matches!(agent_id.as_str(), "antigravity" | "grok")
-                    {
-                        ""
-                    } else {
-                        daemon_instructions.as_str()
-                    };
+                    let request = format!("{effective_user_message_cow}{attachment_note}");
                     let first_prompt = compose_external_prompt(
-                        prompt_instructions,
+                        if omit_daemon_from_prompt { "" } else { &daemon_instructions },
                         skill_body.as_deref(),
                         skill_dir.as_deref(),
                         skill_folder.as_deref(),
@@ -1253,7 +1263,7 @@ async fn run_external_cli_reply_owned(
                             .then(|| visible_user_prompts(conversation)),
                     },
                     history_transition.as_ref().map(|history| history.id.clone()),
-                    recover_acp_prompt,
+                    recover_history_prompt,
                     &mut history_attempt,
                     &mut |event, actor| {
                         if matches!(&event, UnifiedAgentEvent::Usage { usage } if usage.context_tokens.is_some())
@@ -1552,10 +1562,7 @@ async fn run_external_cli_reply_owned(
         segments,
         active_skill_id,
         title_from_first_user,
-        Some(match entry {
-            AgentRunEntry::Send => "send",
-            AgentRunEntry::Regenerate => "regenerate",
-        }),
+        Some(run_entry),
         Some(&stream_outcome),
         run_duration_ms,
         usage,
@@ -1857,7 +1864,13 @@ pub(crate) async fn prepare_history_transition(
             || (conversation.external_history.is_none()
                 && crate::external_agents::session::has_legacy_rewind(app, &conversation.id)))
     {
-        *conversation = persist_visible_history_replay(app, conversation, run_generation).await?;
+        *conversation = persist_visible_history_transition(
+            app,
+            conversation,
+            run_generation,
+            crate::chat::types::ExternalHistoryMethod::Replay,
+        )
+        .await?;
         crate::external_agents::session::clear_history_rewound(app, &conversation.id);
     }
     Ok((!is_slash)
@@ -1865,12 +1878,13 @@ pub(crate) async fn prepare_history_transition(
         .flatten())
 }
 
-async fn persist_visible_history_replay(
+async fn persist_visible_history_transition(
     app: &AppHandle,
     conversation: &Conversation,
     run_generation: u64,
+    method: crate::chat::types::ExternalHistoryMethod,
 ) -> Result<Conversation, String> {
-    use crate::chat::types::{ExternalHistoryMethod, ExternalHistoryTransition};
+    use crate::chat::types::ExternalHistoryTransition;
     crate::chat::repository::repository(app)
         .mutate_expected(
             app,
@@ -1885,8 +1899,7 @@ async fn persist_visible_history_replay(
                 {
                     return Err("External history transition changed".into());
                 }
-                let mut history =
-                    ExternalHistoryTransition::new(latest, ExternalHistoryMethod::Replay);
+                let mut history = ExternalHistoryTransition::new(latest, method);
                 history.through_message_id = history_before_request(&latest.messages)
                     .last()
                     .map(|message| message.id.clone());
@@ -1896,6 +1909,55 @@ async fn persist_visible_history_replay(
         )
         .await
         .map_err(crate::chat::repository::repository_error)
+}
+
+async fn replacement_history_prompt(
+    app: &AppHandle,
+    conversation: &Conversation,
+    generation: u64,
+    transition: &mut Option<String>,
+    compose: &impl Fn(&Conversation) -> Result<String, String>,
+) -> Result<String, String> {
+    let latest;
+    if let Some(id) = transition.as_deref() {
+        if conversation
+            .external_history
+            .as_ref()
+            .is_some_and(|history| history.id == id)
+        {
+            return compose(conversation);
+        }
+        latest = crate::chat::repository::repository(app)
+            .get(app, &conversation.id)
+            .await
+            .map_err(crate::chat::repository::repository_error)?;
+        if !latest
+            .external_history
+            .as_ref()
+            .is_some_and(|history| history.id == id)
+        {
+            return Err("External history transition changed".into());
+        }
+    } else {
+        latest = persist_visible_history_transition(
+            app,
+            conversation,
+            generation,
+            crate::chat::types::ExternalHistoryMethod::ProviderHandoff,
+        )
+        .await?;
+        *transition = latest
+            .external_history
+            .as_ref()
+            .map(|history| history.id.clone());
+    }
+    compose(&latest)
+}
+
+fn interrupted_tail(prefix: &[crate::chat::types::ChatMessage]) -> bool {
+    prefix.last().is_some_and(|message| {
+        message.role == "assistant" && message.stream_outcome.as_deref() == Some("interrupted")
+    })
 }
 
 /// The visible history before the request being sent (everything before the last user message).
@@ -1974,7 +2036,7 @@ async fn run_persistent_turn<E, C>(
     pi_regenerate: Option<&PiRegenerateRequest>,
     rewind: PersistentRewind,
     mut history_transition: Option<String>,
-    recover_acp_prompt: Option<impl FnOnce(&Conversation) -> Result<String, String>>,
+    recover_history_prompt: Option<impl Fn(&Conversation) -> Result<String, String>>,
     history_attempt: &mut Option<crate::external_agents::session::HistoryAttempt>,
     emit: &mut E,
     cancel: &C,
@@ -2010,7 +2072,7 @@ where
     // 让用户丢掉整段上下文。会话 id 不随进程死亡失效：grok 实测（1.0.3）新进程
     // `session/load` 同一个 id 成功，`initialize` 也声明了 `loadSession: true`。
     let mut resumable_native: Option<String> = load_live_handle(app, conversation_id)
-        .filter(|h| h.can_resume(agent_id, protocol_tag))
+        .filter(|h| h.matches_agent(agent_id, protocol_tag))
         .map(|h| h.native_id);
 
     if let (Some(transition), Some(native_id)) = (
@@ -2208,35 +2270,35 @@ where
                                 || (err.contains("session/load")
                                     && err.to_ascii_lowercase().contains("method not found")));
                         dropped_resume = true;
-                        if protocol == StreamFormat::AntigravityAcp || unsupported_acp_resume {
-                            let reason = if unsupported_acp_resume {
-                                format!("{} 不支持恢复旧会话", def.name)
-                            } else {
-                                "Antigravity 原生会话已不存在".to_string()
-                            };
-                            // A slash must never replace the only binding to the old context.
-                            let recover = recover_acp_prompt
-                                .ok_or(crate::external_agents::errors::ACP_SLASH_NEEDS_HISTORY)?;
-                            if !unsupported_acp_resume || rewind.expected_resume_id.is_none() {
-                                recovered_prompt = Some(if history_transition.is_some() {
-                                    recover(conversation)?
-                                } else {
-                                    let recovery = persist_visible_history_replay(
-                                        app,
-                                        conversation,
-                                        run_generation,
-                                    )
-                                    .await?;
-                                    let prompt = recover(&recovery)?;
-                                    history_transition = recovery.external_history.map(|h| h.id);
-                                    prompt
-                                });
-                                recovered_notice =
-                                    Some(format!("{reason}，正在用最近的可见文字历史继续。"));
-                            } else {
-                                intended_resume = false;
-                            }
+                        let reason = if unsupported_acp_resume {
+                            format!("{} 不支持恢复旧会话", def.name)
                         } else {
+                            format!("{} 原生会话已不存在", def.name)
+                        };
+                        // A slash must never replace the only binding to the old context.
+                        let recover = recover_history_prompt
+                            .as_ref()
+                            .ok_or(crate::external_agents::errors::ACP_SLASH_NEEDS_HISTORY)?;
+                        if !unsupported_acp_resume || rewind.expected_resume_id.is_none() {
+                            recovered_prompt = Some(
+                                replacement_history_prompt(
+                                    app,
+                                    conversation,
+                                    run_generation,
+                                    &mut history_transition,
+                                    recover,
+                                )
+                                .await?,
+                            );
+                            recovered_notice =
+                                Some(format!("{reason}，正在用已保存的对话和工具记录继续。"));
+                        } else {
+                            intended_resume = false;
+                        }
+                        if !matches!(
+                            protocol,
+                            StreamFormat::AntigravityAcp | StreamFormat::AcpJsonRpc
+                        ) {
                             turn_args = drop_resume_for_fresh_session(
                                 app,
                                 conversation_id,
@@ -2329,6 +2391,34 @@ where
                 } else {
                     connected
                 };
+                // Pi can create a blank session with the requested id when its JSONL is gone.
+                // A successful connection is not proof that native history was restored.
+                let missing_binding_after_crash = resumable_native.is_none()
+                    && !argv_resumes
+                    && history_transition.is_none()
+                    && interrupted_tail(history_before_request(&conversation.messages));
+                if (intended_resume || missing_binding_after_crash)
+                    && !connected.resumed
+                    && !dropped_resume
+                    && recovered_prompt.is_none()
+                {
+                    if let Some(recover) = recover_history_prompt.as_ref() {
+                        recovered_prompt = Some(
+                            replacement_history_prompt(
+                                app,
+                                conversation,
+                                run_generation,
+                                &mut history_transition,
+                                recover,
+                            )
+                            .await?,
+                        );
+                        recovered_notice = Some(format!(
+                            "{} 原生会话已重建，正在用已保存的对话和工具记录继续。",
+                            def.name
+                        ));
+                    }
+                }
                 let PersistentConnection {
                     supports_load,
                     control,
@@ -2531,6 +2621,9 @@ where
             // resume 的目标会话在 CLI 那边没了 → 换个新会话 id、不带 resume 重连一次。
             // 这里**不重置** `retried_after_failure`：降级本身有独立闸门（`dropped_resume`）。
             PersistentFailureAction::ReconnectWithoutResume => {
+                if recover_history_prompt.is_none() {
+                    return Err(super::errors::ACP_SLASH_NEEDS_HISTORY.into());
+                }
                 dropped_resume = true;
                 // 这条路的**全部意义**就是别再续那个死会话了（argv 与协议参数两条都要摘）。
                 resumable_native = None;
@@ -2592,14 +2685,31 @@ where
         lease.track(&next_control);
         control = next_control;
         if !resumed {
-            prompt = first_prompt.to_string();
-        }
-        // A fresh reconnect after an in-run session failure drops whatever context that session
-        // had accumulated this run — surface it rather than silently continuing on a blank slate.
-        // 但**真的续上了**原生会话时不能发这条（claude 的 argv 仍带 `--resume` 就属于这种）：
-        // 一条假的「上下文已重置」本身就是 bug。
-        if !resumed {
-            emit(context_reset_notice_event(), None);
+            if let Some(recover) = recover_history_prompt
+                .as_ref()
+                .filter(|_| !history_before_request(&conversation.messages).is_empty())
+            {
+                prompt = replacement_history_prompt(
+                    app,
+                    conversation,
+                    run_generation,
+                    &mut history_transition,
+                    recover,
+                )
+                .await?;
+                emit(
+                    UnifiedAgentEvent::StatusNote {
+                        text: format!(
+                            "{} 原生会话已重建，正在用已保存的对话和工具记录继续。",
+                            def.name
+                        ),
+                    },
+                    None,
+                );
+            } else {
+                prompt = first_prompt.to_string();
+                emit(context_reset_notice_event(), None);
+            }
         }
     }
 }
@@ -3934,6 +4044,7 @@ fn background_task_sink(
     identity: crate::external_agents::session::live::SessionIdentity,
 ) -> crate::external_agents::session::claude_stream::BackgroundTaskSink {
     use crate::external_agents::session::claude_stream::IdleSideEffect;
+    let cards = subagent_card_queue(app, conversation_id, &identity);
     let app = app.clone();
     let conversation_id = conversation_id.to_string();
     std::sync::Arc::new(move |effect| {
@@ -3962,9 +4073,7 @@ fn background_task_sink(
                     // 后台子代理常在派出它的那轮结束后才跑完：把结果写回那张卡。
                     if let Some(tool_use_id) = tool_use_id {
                         update_subagent_card_between_turns(
-                            &app,
-                            &conversation_id,
-                            &identity,
+                            &cards,
                             SubagentCardKey::LaunchedBy(tool_use_id),
                             status,
                             summary,
@@ -4000,6 +4109,7 @@ fn dsh_idle_sink(
     identity: crate::external_agents::session::live::SessionIdentity,
 ) -> crate::external_agents::session::dsh_jsonrpc::DshIdleSink {
     use crate::external_agents::session::dsh_jsonrpc::DshIdleEffect;
+    let cards = subagent_card_queue(app, conversation_id, &identity);
     let app = app.clone();
     let conversation_id = conversation_id.to_string();
     std::sync::Arc::new(move |effect| {
@@ -4007,7 +4117,7 @@ fn dsh_idle_sink(
             .external_live_sessions()
             .with_current(&conversation_id, &identity, || match effect {
                 DshIdleEffect::Event(event) => {
-                    apply_idle_external_event(&app, &conversation_id, event, &identity)
+                    apply_idle_external_event(&app, &conversation_id, event, &identity, &cards)
                 }
                 DshIdleEffect::Wake { text, model, usage } => {
                     let app = app.clone();
@@ -4232,10 +4342,8 @@ fn apply_idle_external_event(
     conversation_id: &str,
     event: UnifiedAgentEvent,
     identity: &crate::external_agents::session::live::SessionIdentity,
+    cards: &SubagentCardQueue,
 ) {
-    let Some(actor_id) = identity.instance_id() else {
-        return;
-    };
     match event {
         UnifiedAgentEvent::BackgroundTask {
             task_id,
@@ -4257,9 +4365,7 @@ fn apply_idle_external_event(
                     summary.as_deref(),
                 );
             update_subagent_card_between_turns(
-                app,
-                conversation_id,
-                identity,
+                cards,
                 SubagentCardKey::Task(task_id),
                 status,
                 summary,
@@ -4272,24 +4378,14 @@ fn apply_idle_external_event(
             steps,
         } => {
             let summary = (status != "running" && !preview.is_empty()).then(|| preview.clone());
-            emit_live_subagent_progress(
-                app,
-                conversation_id,
-                actor_id,
-                &SubagentCardKey::Task(task_id.clone()),
-                &status,
-                preview.clone(),
-                steps.clone(),
-            );
-            tauri::async_runtime::spawn(persist_subagent_card(
-                app.clone(),
-                conversation_id.to_string(),
+            let _ = cards.send((
                 SubagentCardKey::Task(task_id),
-                status,
-                preview,
-                steps,
-                summary,
-                identity.clone(),
+                SubagentCardUpdate {
+                    status,
+                    preview,
+                    steps,
+                    summary,
+                },
             ));
         }
         UnifiedAgentEvent::SessionTitle { title } => {
@@ -4330,42 +4426,43 @@ impl SubagentCardKey {
     }
 }
 
-/// 轮间（没有进行中的 run）到达的子代理状态：实时推给打开的窗口，并写回所在消息的卡。
-/// 只有「运行中」且没有进度文字的更新不动卡。
-fn update_subagent_card_between_turns(
+type SubagentCardQueue = tokio::sync::mpsc::UnboundedSender<(SubagentCardKey, SubagentCardUpdate)>;
+
+/// The session actor delivers frames in wire order. A single writer preserves that order
+/// across parent-message waits, disk commits and notifications.
+fn subagent_card_queue(
     app: &AppHandle,
     conversation_id: &str,
     identity: &crate::external_agents::session::live::SessionIdentity,
+) -> SubagentCardQueue {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = app.clone();
+    let conversation_id = conversation_id.to_owned();
+    let identity = identity.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some((key, update)) = rx.recv().await {
+            persist_subagent_card(&app, &conversation_id, &identity, &key, &update).await;
+        }
+    });
+    tx
+}
+
+fn update_subagent_card_between_turns(
+    cards: &SubagentCardQueue,
     key: SubagentCardKey,
     status: String,
     summary: Option<String>,
 ) {
-    let Some(actor_id) = identity.instance_id() else {
-        return;
-    };
     if status == "running" && summary.is_none() {
         return;
     }
-    let preview = summary.clone().unwrap_or_default();
-    emit_live_subagent_progress(
-        app,
-        conversation_id,
-        actor_id,
-        &key,
-        &status,
-        preview.clone(),
-        Vec::new(),
-    );
-    tauri::async_runtime::spawn(persist_subagent_card(
-        app.clone(),
-        conversation_id.to_string(),
-        key,
+    let update = SubagentCardUpdate {
         status,
-        preview,
-        Vec::new(),
+        preview: summary.clone().unwrap_or_default(),
+        steps: Vec::new(),
         summary,
-        identity.clone(),
-    ));
+    };
+    let _ = cards.send((key, update));
 }
 
 fn emit_live_subagent_progress(
@@ -4414,30 +4511,20 @@ struct SubagentCardUpdate {
 const SUBAGENT_CARD_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 async fn persist_subagent_card(
-    app: AppHandle,
-    conversation_id: String,
-    key: SubagentCardKey,
-    status: String,
-    preview: String,
-    steps: Vec<String>,
-    summary: Option<String>,
-    identity: crate::external_agents::session::live::SessionIdentity,
+    app: &AppHandle,
+    conversation_id: &str,
+    identity: &crate::external_agents::session::live::SessionIdentity,
+    key: &SubagentCardKey,
+    update: &SubagentCardUpdate,
 ) {
     let Some(actor_id) = identity.instance_id() else {
         return;
     };
-    let update = SubagentCardUpdate {
-        status,
-        preview,
-        steps,
-        summary,
-    };
     let state = app.state::<AppState>();
     let runtime = state.chat_runtime();
     // 先记住当前轮次，避免首次查卡后、订阅等待前恰好完成落盘。
-    let generations = runtime.active_generation_ids(&conversation_id);
-    let written =
-        write_subagent_card(&app, &conversation_id, &identity, actor_id, &key, &update).await;
+    let generations = runtime.active_generation_ids(conversation_id);
+    let written = write_subagent_card(app, conversation_id, identity, actor_id, key, update).await;
     if !matches!(written, Ok(false)) {
         if let Err(err) = written {
             eprintln!("[external-agent] persist subagent card failed: {err}");
@@ -4452,7 +4539,7 @@ async fn persist_subagent_card(
     if tokio::time::timeout(SUBAGENT_CARD_TURN_WAIT, async {
         for generation in generations {
             runtime
-                .wait_for_generation_inactive(&conversation_id, generation)
+                .wait_for_generation_inactive(conversation_id, generation)
                 .await;
         }
     })
@@ -4461,19 +4548,10 @@ async fn persist_subagent_card(
     {
         eprintln!("[external-agent] timed out waiting to persist subagent card");
     }
-    match write_subagent_card(&app, &conversation_id, &identity, actor_id, &key, &update).await {
-        // 那一轮收尾时窗口重读的是旧卡，再推一次。
-        Ok(true) => emit_live_subagent_progress(
-            &app,
-            &conversation_id,
-            actor_id,
-            &key,
-            &update.status,
-            update.preview.clone(),
-            update.steps.clone(),
-        ),
-        Ok(false) => {}
-        Err(err) => eprintln!("[external-agent] persist subagent card failed: {err}"),
+    if let Err(err) =
+        write_subagent_card(app, conversation_id, identity, actor_id, key, update).await
+    {
+        eprintln!("[external-agent] persist subagent card failed: {err}");
     }
 }
 
@@ -4486,36 +4564,44 @@ async fn write_subagent_card(
     key: &SubagentCardKey,
     update: &SubagentCardUpdate,
 ) -> Result<bool, String> {
-    const CARD_NOT_FOUND: &str = "subagent card not found";
-    let actor_id = actor_id.to_string();
+    let actor = actor_id.to_string();
     let now = Local::now().timestamp();
-    let mut missing = false;
-    let result = crate::chat::repository::repository(app)
-        .mutate(app, conversation_id, |conversation| {
-            app.state::<AppState>()
-                .external_live_sessions()
-                .with_current(&conversation.id.clone(), identity, || {
+    let mut found = false;
+    let sessions = app.state::<AppState>();
+    let sessions = sessions.external_live_sessions();
+    let saved = crate::chat::repository::repository(app)
+        .mutate_if(app, conversation_id, None, |conversation| {
+            sessions
+                .with_current(conversation_id, identity, || {
                     let Some(record) = conversation
                         .messages
                         .iter_mut()
                         .rev()
-                        .find_map(|message| key.find(&mut message.tool_calls, Some(&actor_id)))
+                        .find_map(|message| key.find(&mut message.tool_calls, Some(&actor)))
                     else {
-                        // 不写盘：会话没变化。
-                        missing = true;
-                        return Err(CARD_NOT_FOUND.to_string());
+                        return false;
                     };
-                    apply_subagent_card_update(record, key, update, now);
-                    Ok(())
+                    found = true;
+                    apply_subagent_card_update(record, key, update, now)
                 })
-                .unwrap_or_else(|| Err("external CLI session retired".to_string()))
+                .ok_or_else(|| "external CLI session retired".to_owned())
         })
-        .await;
-    match result {
-        Ok(_) => Ok(true),
-        Err(_) if missing => Ok(false),
-        Err(err) => Err(format!("{err:?}")),
+        .await
+        .map_err(|err| err.to_string())?;
+    if saved.is_some() {
+        sessions.with_current(conversation_id, identity, || {
+            emit_live_subagent_progress(
+                app,
+                conversation_id,
+                actor_id,
+                key,
+                &update.status,
+                update.preview.clone(),
+                update.steps.clone(),
+            );
+        });
     }
+    Ok(found)
 }
 
 fn apply_subagent_card_update(
@@ -4523,7 +4609,7 @@ fn apply_subagent_card_update(
     key: &SubagentCardKey,
     update: &SubagentCardUpdate,
     now: i64,
-) {
+) -> bool {
     // 异步写回可能乱序，迟到的运行中进度不能覆盖已经保存的终态。
     if update.status == "running"
         && !matches!(
@@ -4531,7 +4617,7 @@ fn apply_subagent_card_update(
             ToolCallStatus::Pending | ToolCallStatus::Running
         )
     {
-        return;
+        return false;
     }
     if !update.steps.is_empty() || !update.preview.is_empty() {
         merge_subagent_progress(
@@ -4555,6 +4641,7 @@ fn apply_subagent_card_update(
         }
         record.completed_at = Some(now);
     }
+    true
 }
 
 /// 把唤醒轮（后台任务完成后 CLI 自起的一轮）的正文落成一条真正的助手消息，
@@ -4675,9 +4762,6 @@ async fn connect_persistent_session(
     capture
         .scope_spawn(async {
             let identity = crate::external_agents::session::live::SessionIdentity::default();
-            let background_task_sink =
-                Some(background_task_sink(app, conversation_id, identity.clone()));
-            let dsh_idle_sink = Some(dsh_idle_sink(app, conversation_id, identity.clone()));
             let dsh_idle_approvals =
                 dsh_idle_approvals_for(protocol, app, conversation_id, identity.clone());
             // WSL loopback may not reach the Windows-hosted MCP server.
@@ -4768,7 +4852,7 @@ async fn connect_persistent_session(
                         supports_load: true,
                         control: spawn_claude_stream_session_actor_with_sink(
                             session,
-                            background_task_sink,
+                            Some(background_task_sink(app, conversation_id, identity.clone())),
                         ),
                         native_id: id,
                         resumed,
@@ -4865,6 +4949,7 @@ async fn connect_persistent_session(
                     )
                     .await?;
                     if agent_id == "grok" {
+                        let cards = subagent_card_queue(app, conversation_id, &identity);
                         let app = app.clone();
                         let conversation_id = conversation_id.to_owned();
                         let identity = identity.clone();
@@ -4877,6 +4962,7 @@ async fn connect_persistent_session(
                                         &conversation_id,
                                         event,
                                         &identity,
+                                        &cards,
                                     );
                                 });
                         }));
@@ -4897,6 +4983,7 @@ async fn connect_persistent_session(
                     .identified(&identity))
                 }
                 StreamFormat::DshJsonRpc => {
+                    let dsh_idle_sink = Some(dsh_idle_sink(app, conversation_id, identity.clone()));
                     if let Some(sid) = resume_native
                         .as_deref()
                         .map(str::trim)
@@ -5165,7 +5252,7 @@ fn apply_unified_event(
     segment_tracker: &mut StreamSegmentTracker,
     cli_compactions: &mut Vec<CompactionBoundaryRecord>,
     todo_state: &mut AgentTodoState,
-    dsh_actor_id: Option<Uuid>,
+    subagent_actor_id: Option<Uuid>,
     event: UnifiedAgentEvent,
 ) {
     let now = Local::now().timestamp();
@@ -5320,7 +5407,7 @@ fn apply_unified_event(
             emit_chat_stream_delta(app, run_id, "", None, Some(&segment));
             let arguments = input.to_string();
             if crate::external_agents::session::dsh_jsonrpc::is_subagent_tool_name(&name) {
-                if let (Some(actor_id), Some(input)) = (dsh_actor_id, input.as_object_mut()) {
+                if let (Some(actor_id), Some(input)) = (subagent_actor_id, input.as_object_mut()) {
                     input.insert(
                         "externalSessionId".to_string(),
                         serde_json::Value::String(actor_id.to_string()),
@@ -5640,7 +5727,7 @@ fn apply_unified_event(
                     run_id,
                     crate::chat::protocol::ChatRunEvent::SubagentUpdated {
                         parent_tool_call_id: record.id.clone(),
-                        external_session_id: dsh_actor_id.map(|id| id.to_string()),
+                        external_session_id: subagent_actor_id.map(|id| id.to_string()),
                         task_id,
                         name: record.name.clone(),
                         model: None,
@@ -6106,7 +6193,10 @@ fn apply_external_tool_result(
     record.completed_at = Some(now);
 }
 
-fn merge_cli_messages(tool_calls: &mut Vec<ToolCallRecord>, messages: Vec<ToolCallRecord>) {
+pub(crate) fn merge_cli_messages(
+    tool_calls: &mut Vec<ToolCallRecord>,
+    messages: Vec<ToolCallRecord>,
+) {
     for mut message in messages {
         if let Some(call) = tool_calls.iter_mut().find(|call| {
             call.structured_content.as_ref().is_some_and(|value| {

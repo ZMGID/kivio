@@ -71,6 +71,20 @@ for line in sys.stdin:
             sys.exit(0)
         send(dict(id=rid, result={}))
     elif method == 'session/prompt':
+        if mode == 'detached-progress':
+            child = '00000000-0000-4000-8000-000000000011'
+            def update(method, kind, **fields):
+                send(dict(method=method, params=dict(sessionId=native, update=dict(sessionUpdate=kind, **fields))))
+            update('session/update', 'tool_call', toolCallId='launch', title='Spawn Subagent',
+                   rawInput=dict(description='Audit', subagentType='research', variant='task'))
+            update('session/update', 'tool_call_update', toolCallId='launch', status='completed',
+                   rawOutput=dict(text=f'subagent_id: {child}\nUse get_command_or_subagent_output to inspect.'))
+            update('session/update', 'agent_message_chunk', content=dict(type='text', text='Dispatched'))
+            send(dict(id=rid, result=dict(stopReason='end_turn')))
+            for step in ['first', 'second']:
+                update('_x.ai/session/update', 'subagent_progress', child_session_id=child, tools_used=[step])
+            update('_x.ai/session/update', 'subagent_finished', child_session_id=child, status='completed', output='Final')
+            continue
         if mode == 'opencode-slash' and request['params']['prompt'][0]['text'] != '/unlisted-alias':
             send(dict(id=rid, result=dict(stopReason='end_turn')))
             continue
@@ -2484,16 +2498,7 @@ fn subagent_completion_waits_for_the_parent_message_to_be_saved() {
 
             let runtime = state.chat_runtime();
             let generation = runtime.begin_reply_generation(id).unwrap();
-            let saving = persist_subagent_card(
-                app.clone(),
-                id.into(),
-                key,
-                update.status.clone(),
-                update.preview.clone(),
-                vec![],
-                update.summary.clone(),
-                identity.clone(),
-            );
+            let saving = persist_subagent_card(app, id, &identity, &key, &update);
             let (_, next) = tokio::join!(biased; saving, async {
                 repo.mutate(app, id, |conversation| {
                 let mut parent = message("parent", "assistant", "Dispatched");
@@ -2519,6 +2524,17 @@ fn subagent_completion_waits_for_the_parent_message_to_be_saved() {
             assert!(runtime.is_generation_active(id, next));
             runtime.end_generation(id, next);
 
+            let stale = SubagentCardUpdate {
+                status: "running".into(),
+                preview: "late".into(),
+                steps: vec![],
+                summary: None,
+            };
+            assert!(
+                write_subagent_card(app, id, &identity, actor_id, &key, &stale)
+                    .await
+                    .unwrap()
+            );
             state.external_live_sessions().remove(id);
             assert!(write_subagent_card(
                 app,
@@ -2531,6 +2547,79 @@ fn subagent_completion_waits_for_the_parent_message_to_be_saved() {
             .await
             .is_err());
             assert_eq!(repo.get(app, id).await.unwrap().revision, stored.revision);
+        });
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn grok_detached_progress_is_committed_before_each_notification() {
+    use crate::chat::protocol::{set_protocol_debug_sink, ChatProtocolEvent, ChatRunEvent};
+
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("detached-progress", |app, _| {
+        run_peer(async {
+            let id = "conv_detached_progress";
+            let mut chat = conversation(id);
+            chat.messages
+                .push(message("request", "user", "launch child"));
+            let mut chat = repository(app).create(app, chat).await.unwrap();
+            let path = crate::chat::storage::conversation_file_path(app, id).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            set_protocol_debug_sink(Some(std::sync::Arc::new(move |event| {
+                let ChatProtocolEvent::Run(run) = event else {
+                    return;
+                };
+                let ChatRunEvent::SubagentUpdated { status, steps, .. } = &run.event else {
+                    return;
+                };
+                if run.run_id.is_empty() && run.conversation_id == id {
+                    let saved = crate::chat::storage::read_conversation_file(&path, id).unwrap();
+                    let progress = saved
+                        .messages
+                        .iter()
+                        .flat_map(|m| &m.tool_calls)
+                        .find(|card| card.id == "launch")
+                        .and_then(|card| card.structured_content.as_ref())
+                        .and_then(|content| content.get("subagentProgress"))
+                        .cloned();
+                    tx.send((status.clone(), steps.clone(), progress)).unwrap();
+                }
+            })));
+            run_external_cli_reply(
+                app,
+                &app.state(),
+                &mut chat,
+                None,
+                "launch child",
+                &[],
+                &[],
+                None,
+                AgentRunEntry::Send,
+            )
+            .await
+            .unwrap()
+            .require_completed()
+            .unwrap();
+            for (status, step) in [
+                ("running", "first"),
+                ("running", "second"),
+                ("completed", "second"),
+            ] {
+                let (live_status, live_steps, saved) = rx.recv().await.unwrap();
+                assert_eq!(live_status, status);
+                assert_eq!(live_steps, [step]);
+                let saved = saved.expect("published before the parent card contained progress");
+                assert_eq!(saved["status"], status);
+                assert_eq!(saved["steps"], json!([step]));
+            }
+            set_protocol_debug_sink(None);
+            app.state::<AppState>()
+                .external_live_sessions()
+                .close_all()
+                .await;
         });
     });
 }

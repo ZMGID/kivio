@@ -2963,32 +2963,35 @@ impl AcpSession {
             // One Kivio conversation ↔ one native session id: load failure must
             // surface (caller only starts fresh when the CLI says the id is gone).
             let resume_session = resume_session.filter(|id| !id.is_empty());
-            let supports_antigravity_resume = antigravity
-                && init_result
-                    .pointer("/agentCapabilities/sessionCapabilities/resume")
-                    .is_some_and(Value::is_object);
+            let supports_resume = init_result
+                .pointer("/agentCapabilities/sessionCapabilities/resume")
+                .is_some_and(Value::is_object);
             let supports_load = init_result
                 .pointer("/agentCapabilities/loadSession")
                 .and_then(Value::as_bool)
-                == Some(true)
-                || supports_antigravity_resume;
+                == Some(true);
             let mut model_catalog =
                 AcpModelCatalog::from_initialize(agent_id, &init_result, resume_session.is_some());
             let mut next_id: u64 = 2;
             let (result, session_id, pending_fallback_instructions) = match resume_session {
                 Some(sid) => {
-                    if !antigravity && !supports_load {
+                    if !antigravity && !supports_load && !supports_resume {
                         return Err(UNSUPPORTED_ACP_RESUME.to_string());
                     }
                     let mut attempts = Vec::new();
-                    if supports_antigravity_resume {
+                    if supports_resume && (antigravity || !supports_load) {
                         attempts.push(("session/resume", cli_protocol_cwd(resolved_bin, cwd)));
                     }
-                    attempts.extend(
-                        crate::external_agents::wsl::cwd_spellings_for_cli(resolved_bin, cwd)
-                            .into_iter()
-                            .map(|path| ("session/load", path)),
-                    );
+                    if supports_load || antigravity {
+                        attempts.extend(
+                            crate::external_agents::wsl::cwd_spellings_for_cli(resolved_bin, cwd)
+                                .into_iter()
+                                .map(|path| ("session/load", path)),
+                        );
+                    }
+                    if supports_resume && supports_load && !antigravity {
+                        attempts.push(("session/resume", cli_protocol_cwd(resolved_bin, cwd)));
+                    }
                     let mut checked_listing = false;
                     let mut last_err = None;
                     let mut loaded = None;
@@ -2996,8 +2999,9 @@ impl AcpSession {
                         // agy 1.5.10 accepts an unknown ID in session/load and fails
                         // only after sending the prompt. Verify the ID before that fallback.
                         if antigravity && method == "session/load" && !checked_listing {
-                            confirm_antigravity_session(&mut reader, &mut stdin, sid, &mut next_id)
-                                .await?;
+                            if !acp_session_is_listed(&mut reader, &mut stdin, sid, &mut next_id).await? {
+                                return Err(crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET.into());
+                            }
                             checked_listing = true;
                         }
                         let params = build_session_load_params(
@@ -3034,18 +3038,28 @@ impl AcpSession {
                                 break;
                             }
                             Err(err)
-                                if method == "session/load"
-                                    && (err.to_ascii_lowercase().contains("method not found")
-                                        || err.contains("-32601")) =>
+                                if err.to_ascii_lowercase().contains("method not found")
+                                    || err.contains("-32601") =>
                             {
-                                return Err(UNSUPPORTED_ACP_RESUME.to_string());
+                                last_err = Some(UNSUPPORTED_ACP_RESUME.to_string());
                             }
                             Err(err) if is_missing_acp_session_error(&err)
                                 || (method == "session/resume" && err == format!("Failed to read session {sid}; retry, or load it with session/load")) =>
                             {
                                 last_err = Some(format!("{method}: {err}"));
                             }
-                            Err(err) => return Err(format!("{method}: {err}")),
+                            Err(err) => {
+                                // OpenCode reports the same service error for a missing session
+                                // and a backend failure. Only a complete listing proves absence.
+                                if agent_id == "opencode"
+                                    && err == "Internal error: OpenCode service failure"
+                                    && init_result.pointer("/agentCapabilities/sessionCapabilities/list").is_some_and(Value::is_object)
+                                    && matches!(acp_session_is_listed(&mut reader, &mut stdin, sid, &mut next_id).await, Ok(false))
+                                {
+                                    return Err(format!("{method}: session {sid} not found"));
+                                }
+                                return Err(format!("{method}: {err}"));
+                            }
                         }
                     }
                     let result = loaded.ok_or_else(|| {
@@ -3186,7 +3200,7 @@ impl AcpSession {
                     .pointer("/agentInfo/name")
                     .and_then(Value::as_str)
                     == Some("Kimi Code CLI"),
-                supports_load,
+                supports_load || supports_resume,
                 next_id,
                 model_config_id,
                 reasoning_config_id,
@@ -4286,12 +4300,12 @@ async fn acp_wait_for_advertised_compact(
     }
 }
 
-async fn confirm_antigravity_session(
+async fn acp_session_is_listed(
     reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
     stdin: &mut (impl AsyncWrite + Unpin),
     session_id: &str,
     next_id: &mut u64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut seen_cursors = HashSet::new();
     let mut params = json!({});
     let started = std::time::Instant::now();
@@ -4312,13 +4326,11 @@ async fn confirm_antigravity_session(
                 .filter(|s| !s.is_empty())
                 .ok_or("Invalid sessionId in ACP session/list")?;
             if listed == session_id {
-                return Ok(());
+                return Ok(true);
             }
         }
         if page["nextCursor"].is_null() {
-            return Err(
-                crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET.into(),
-            );
+            return Ok(false);
         }
         let cursor = page["nextCursor"]
             .as_str()
@@ -5136,11 +5148,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn antigravity_confirms_absence_only_after_a_complete_listing() {
-        let missing = crate::external_agents::providers::antigravity::MISSING_RESUME_TARGET;
+    async fn acp_confirms_absence_only_after_a_complete_listing() {
         for (last_page, expected) in [
-            (json!({"sessions":[{"sessionId":"target"}]}), Ok(())),
-            (json!({"sessions":[]}), Err(missing)),
+            (json!({"sessions":[{"sessionId":"target"}]}), Ok(true)),
+            (json!({"sessions":[]}), Ok(false)),
             (
                 json!({"sessions":[{}]}),
                 Err("Invalid sessionId in ACP session/list"),
@@ -5157,7 +5168,7 @@ mod tests {
             let mut calls = BufReader::new(agent_read).lines();
             let mut next_id = 3;
             let verify =
-                confirm_antigravity_session(&mut responses, &mut write, "target", &mut next_id);
+                acp_session_is_listed(&mut responses, &mut write, "target", &mut next_id);
             let peer = async {
                 for (params, page) in [
                     (
@@ -5177,7 +5188,7 @@ mod tests {
             };
             let (result, ()) = tokio::join!(verify, peer);
             assert_eq!(
-                result.as_ref().map(|_| ()).map_err(String::as_str),
+                result.as_ref().copied().map_err(String::as_str),
                 expected
             );
             assert_eq!(next_id, 5);

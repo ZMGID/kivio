@@ -173,7 +173,7 @@ fn tool_call_meta_from_api_messages(api_messages: &[Value], id: &str) -> (String
 /// `push_assistant_message`（落盘路径）与多模型臂（返回消息交协调者落盘）共用此函数，
 /// 保证两条路径生成的消息形态一致。`group_meta = Some(..)` 时写入 group_id/provider_id/model。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_assistant_message(
+pub(crate) fn build_assistant_message(
     message_id: String,
     content: String,
     reasoning: Option<String>,
@@ -393,6 +393,7 @@ pub(crate) async fn push_assistant_message(
     let message_plan = message.agent_plan.clone();
     let plan_update = message_plan.clone();
     let conversation_id = conversation.id.clone();
+    let message_id = message.id.clone();
     let source_branch_id = conversation
         .builtin_history
         .as_ref()
@@ -454,8 +455,11 @@ pub(crate) async fn push_assistant_message(
         Err(error) => return Err(crate::chat::repository::repository_error(error)),
     };
 
-    // 终态已落主文件,run 期间的草稿日志随即失效(见 chat::draft_journal)。
-    crate::chat::draft_journal::clear_draft(app, &conversation_id);
+    // Once the final message commits, startup can discard any surviving copy of its journal.
+    crate::chat::protocol::close_committed_run_journal(app, &conversation_id, &message_id);
+    if !is_external {
+        crate::chat::draft_journal::clear_draft(app, &conversation_id, &message_id).await;
+    }
 
     if let Some(warning) = warning {
         persisted.context_state.warning = Some(warning);
@@ -620,22 +624,15 @@ pub(super) async fn persist_partial_assistant_snapshot(
     };
     // 草稿不再整会话重写:追加进 append-only 日志(见 chat::draft_journal 模块注释),
     // 主会话文件与索引在 run 期间完全不动;终态写入后 push_assistant_message 清日志。
-    let app_handle = app.clone();
-    let conversation_id = conversation_id.to_string();
     let history = history.clone();
     let source_branch_id = source_branch_id.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::chat::draft_journal::append_session_draft(
-            &app_handle,
-            &conversation_id,
-            draft,
-            history,
-            source_anchor,
-            source_branch_id,
-        )
-    })
-    .await
-    .map_err(|e| format!("draft journal task failed: {e}"))?
+    crate::chat::repository::repository(app)
+        .with_existing_conversation_storage(app, conversation_id, move |app, id| {
+            crate::chat::draft_journal::append_session_draft(
+                app, id, draft, history, source_anchor, source_branch_id,
+            )
+        })
+        .await
 }
 
 pub(super) fn normalize_assistant_segments(

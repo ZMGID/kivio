@@ -784,6 +784,7 @@ pub fn resolve(app: &AppHandle, conversation: &str, id: &str) -> Result<ChatTool
     let drafts = super::draft_journal::latest_drafts_for(app, conversation);
     let artifact = find_in_messages(drafts.iter().chain(saved.messages.iter()), id)
         .cloned()
+        .or_else(|| super::stream_journal::find_artifact(app, conversation, id))
         .ok_or_else(|| format!("Unknown artifact: {id}"))?;
     // A fork may carry the same immutable artifact in its copied messages.
     // Possession of an arbitrary ID alone does not authorize another chat.

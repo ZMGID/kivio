@@ -338,6 +338,7 @@ pub(crate) fn delete_conversation(app: &AppHandle, id: &str) -> Result<Vec<Strin
     if let Ok(draft) = draft_journal_path(app, id) {
         let _ = fs::remove_file(draft);
     }
+    crate::chat::stream_journal::clear_conversation(app, id);
     if let Ok(fence) = crate::chat::draft_journal::stop_fence_path(app, id) {
         let _ = fs::remove_file(fence);
     }

@@ -121,8 +121,12 @@ export function SubagentTimelineEvents({ toolCall, conversationId }: { toolCall:
   const root = conversationId || toolCall.conversationId
   const close = () => setInspection(null)
   const timelineAgentIds = new Set(Array.isArray(structured.timelineAgentIds) ? structured.timelineAgentIds : [])
-  const events = rows.filter(row => !timelineAgentIds.has(row.id)).flatMap(row => {
-    const state = text(row.result.status) || text(row.progress.status)
+  const events = rows.flatMap(row => {
+    const resultStatus = text(row.result.status)
+    const recoveredInterruption = row.progress.interruptedByRestart === true
+      && (!resultStatus || ['pending', 'queued', 'running'].includes(resultStatus))
+    if (timelineAgentIds.has(row.id) && !recoveredInterruption) return []
+    const state = recoveredInterruption ? 'aborted' : resultStatus || text(row.progress.status)
     const action = state === 'running' ? t('开始工作', 'started working')
       : state === 'completed' ? t('已完成', 'completed')
         : state === 'failed' || state === 'error' ? t('失败', 'failed')

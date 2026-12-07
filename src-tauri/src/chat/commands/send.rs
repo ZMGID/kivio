@@ -944,6 +944,7 @@ async fn send_reserved(
 ) -> Result<serde_json::Value, String> {
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("send_reserved entered");
+    crate::chat::draft_journal::ensure_run_can_start(&app, &conversation_id)?;
     let user_message_id = match user_message_id {
         Some(id)
             if id

@@ -458,6 +458,7 @@ pub(crate) async fn chat_regenerate_message(
 ) -> Result<serde_json::Value, String> {
     // Busy 拒绝：该会话仍有任意一条 run 在跑时不允许再触发重新生成。
     // 原子哨兵预留关闭 TOCTOU 窗口；per-run 槽位 / generation 在 `complete_assistant_reply` 内注册。
+    crate::chat::draft_journal::ensure_run_can_start(&app, &conversation_id)?;
     let Some(send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
     else {
         return Ok(serde_json::json!({
@@ -2326,6 +2327,7 @@ pub(crate) async fn chat_reply_with_model(
     model: String,
     group_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    crate::chat::draft_journal::ensure_run_can_start(&app, &conversation_id)?;
     let Some(send_reservation) = ChatSendReservation::try_acquire(state.inner(), &conversation_id)
     else {
         return Ok(serde_json::json!({
@@ -2431,7 +2433,7 @@ pub(crate) async fn chat_reply_with_model(
         provider_id.trim().to_string(),
         model.trim().to_string(),
     );
-    let _arm_guard = arm.register(&app, &conversation_id, conversation.revision);
+    let _arm_guard = arm.register(&app, &arm_conversation)?;
     let run_entry = agent_run_entry_label(crate::chat::agent::AgentRunEntry::Send);
     let _bot_activity = arm_conversation
         .bot_id

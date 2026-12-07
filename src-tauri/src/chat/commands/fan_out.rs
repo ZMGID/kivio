@@ -55,10 +55,10 @@ pub(super) async fn run_reply_fan_out(
                 provider_id.clone(),
                 model.clone(),
             );
-            let guard = arm.register(app, &conversation.id, conversation.revision);
-            (arm, guard)
+            let guard = arm.register(app, conversation)?;
+            Ok((arm, guard))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     let arm_futures = registered.iter().map(|(arm, _)| {
         let mut arm_conversation = conversation.clone();
         async move {
@@ -187,6 +187,20 @@ pub(super) async fn run_reply_fan_out(
                 return Err(error);
             }
         };
+        for (arm, _) in &registered {
+            if !persisted
+                .messages
+                .iter()
+                .any(|message| message.id == arm.message_id)
+            {
+                continue;
+            }
+            crate::chat::protocol::close_committed_run_journal(
+                app,
+                &conversation.id,
+                &arm.message_id,
+            );
+        }
         if let Some(warning) = warning {
             persisted.context_state.warning = Some(warning);
         }

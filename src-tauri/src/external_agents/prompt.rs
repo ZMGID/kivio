@@ -322,16 +322,80 @@ pub(crate) fn provider_handoff_block(
     conversation: &crate::chat::Conversation,
     prefix: &[ChatMessage],
 ) -> String {
-    provider_handoff_delta(conversation, prefix, 0)
+    select_handoff(conversation, prefix, 0, PROVIDER_HANDOFF_BYTES)
 }
 
 /// A verified native session already contains the first `seen` UI rows. A
 /// compaction summary may repeat those rows, so transfer only unseen visible
 /// turns when extending that session.
-pub(crate) fn provider_handoff_delta(
+pub(crate) fn resume_handoff(
     conversation: &crate::chat::Conversation,
     prefix: &[ChatMessage],
     seen: usize,
+    request: &str,
+) -> String {
+    let native_used = conversation
+        .context_state
+        .reported_context_tokens
+        .map(|used| used as usize)
+        .unwrap_or_else(|| {
+            prefix
+                .iter()
+                .take(seen)
+                .map(|m| m.content.len().div_ceil(4))
+                .sum()
+        });
+    select_handoff(
+        conversation,
+        prefix,
+        seen,
+        handoff_budget(conversation, request, native_used),
+    )
+}
+
+// A replacement native session has no prior occupancy. Reserve room for this request,
+// its native attachments and subsequent model work before selecting historical records.
+fn handoff_budget(
+    conversation: &crate::chat::Conversation,
+    request: &str,
+    native_used: usize,
+) -> usize {
+    let state = &conversation.context_state;
+    let window = state
+        .context_window_tokens
+        .unwrap_or(128_000)
+        .min(state.auto_compact_threshold_tokens.unwrap_or(usize::MAX));
+    let work = window.div_ceil(4).max(16_000).min(window.div_ceil(2));
+    let attachments = conversation
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .into_iter()
+        .flat_map(|message| &message.attachments)
+        .fold(0usize, |sum, attachment| {
+            sum.saturating_add(if attachment.attachment_type == "image" {
+                8_192
+            } else {
+                4_096
+            })
+        });
+    let current = serde_json::to_string(request)
+        .expect("serializable text")
+        .len();
+    window
+        .saturating_sub(native_used)
+        .saturating_sub(work)
+        .saturating_sub(current)
+        .saturating_sub(attachments)
+        .min(PROVIDER_HANDOFF_BYTES)
+}
+
+fn select_handoff(
+    conversation: &crate::chat::Conversation,
+    prefix: &[ChatMessage],
+    seen: usize,
+    budget: usize,
 ) -> String {
     use crate::chat::commands::context::{
         active_summary, context_replay_start_index, group_answer_excluded_from_context,
@@ -400,7 +464,13 @@ pub(crate) fn provider_handoff_delta(
                 && !group_answer_excluded_from_context(conversation, message)
         })
         .collect();
-    let mut remaining = PROVIDER_HANDOFF_BYTES - HEADER.len() - OMITTED.len() - compacted.len();
+    let Some(space) = budget.checked_sub(HEADER.len() + OMITTED.len()) else {
+        return String::new();
+    };
+    if compacted.len() > space {
+        compacted.clear();
+    }
+    let mut remaining = space - compacted.len();
     let mut selected = BTreeMap::new();
     let mut previews = Vec::new();
     let mut omitted = false;
@@ -479,9 +549,10 @@ pub fn compose_history_handoff(
     };
     let prefix = history.prefix(conversation)?;
     if history.method == crate::chat::types::ExternalHistoryMethod::ProviderHandoff {
+        let budget = handoff_budget(conversation, &composed.full_prompt, 0);
         return Ok(compose_provider_prompt(
             composed,
-            &provider_handoff_block(conversation, prefix),
+            &select_handoff(conversation, prefix, 0, budget),
             latest_user_message,
         ));
     }
@@ -726,10 +797,10 @@ mod tests {
         }
         // The target already knows rows through the compressed fact. Sending the
         // summary again would import the target's own previous context.
-        let delta = provider_handoff_delta(&conversation, &conversation.messages, 2);
+        let delta = resume_handoff(&conversation, &conversation.messages, 2, "continue");
         assert!(delta.contains("retained tail") && delta.contains("chosen reply"));
         assert!(!delta.contains("summary fact") && !delta.contains("compressed fact"));
-        assert!(provider_handoff_delta(&conversation, &conversation.messages, 5).is_empty());
+        assert!(resume_handoff(&conversation, &conversation.messages, 5, "continue").is_empty());
         // A handoff ending before the snapshot may only use its own prefix.
         let prior = provider_handoff_block(&conversation, &conversation.messages[..2]);
         assert!(prior.contains("compressed fact"));
@@ -768,10 +839,44 @@ mod tests {
         assert!(history.find("recent request").unwrap() < history.find("recent answer").unwrap());
         assert!(history.contains("🦊"));
         assert!(!history.contains("QUJD"));
-        let delta = provider_handoff_delta(&conversation, &conversation.messages, 1);
+        let delta = resume_handoff(&conversation, &conversation.messages, 1, "continue");
         assert!(delta.len() <= PROVIDER_HANDOFF_BYTES);
         assert!(!delta.contains("original task"));
         assert!(delta.contains("recent request") && delta.contains("recent answer"));
+    }
+
+    #[test]
+    fn replacement_session_reserves_room_for_the_new_request_and_attachments() {
+        let mut chat = handoff_conversation(vec![
+            message("user", "prior marker"),
+            message("assistant", "prior answer"),
+        ]);
+        chat.context_state.context_window_tokens = Some(12_000);
+        chat.external_history = Some(crate::chat::types::ExternalHistoryTransition::new(
+            &chat,
+            crate::chat::types::ExternalHistoryMethod::ProviderHandoff,
+        ));
+        chat.messages.push(message("user", "continue"));
+        let send = |chat: &crate::chat::Conversation, request: &str| {
+            compose_history_handoff(chat, compose_external_prompt_passthrough(request), request)
+                .unwrap()
+                .full_prompt
+        };
+        assert!(send(&chat, "continue").contains("prior marker"));
+        let large = "界".repeat(2_100);
+        assert_eq!(send(&chat, &large), large);
+        chat.messages
+            .last_mut()
+            .unwrap()
+            .attachments
+            .push(crate::chat::types::Attachment {
+                id: "image".into(),
+                attachment_type: "image".into(),
+                name: "photo".into(),
+                path: "photo.png".into(),
+                content: None,
+            });
+        assert_eq!(send(&chat, "continue"), "continue");
     }
 
     #[test]

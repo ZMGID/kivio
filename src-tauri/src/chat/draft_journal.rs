@@ -5,10 +5,11 @@
 //! **追加**成一行 JSONL(`conversations/{id}.draft.jsonl`),主会话文件与索引在 run 期间
 //! 完全不动:
 //!
-//! - **追加**:每行包含 SDK 完整树、来源分支和 UI 草稿，兼容旧 `ChatMessage` 行。
+//! - **追加**:内置轮次记录 SDK 树、来源分支和 UI 草稿，外部轮次记录来源用户消息和 UI 草稿。
+//!   兼容旧 `ChatMessage` 行。
 //!   不 fsync——追加进页缓存后进程崩溃也不丢,只有掉电才丢,和成熟 CLI 的取舍一致。
 //! - **清除**(`clear_draft`):终态写入主文件(`push_assistant_message` 的 mutate 成功)后
-//!   日志立即失效,尽力删;删不掉也无害,恢复端对「主文件已有同 id 消息」会跳过。
+//!   只移除当前消息的草稿；恢复时跳过主文件已有的同 id 消息。
 //! - **恢复**(`recover_orphan_drafts`):启动时扫残留日志,按**每个 message_id 的最后一行**
 //!   合并回会话文件(一次日志可能叠着多条 run 的草稿——panic 后同会话又跑了新 run)。
 //!   在 setup 返回前完成恢复，UI run 不会与日志读取/删除并发。
@@ -23,10 +24,10 @@ use std::path::{Path, PathBuf};
 
 use kivio_agent_sdk::agent::{EntryId, SessionHistory, SessionSnapshot};
 use serde::{Deserialize, Serialize};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use super::storage;
-use super::types::ChatMessage;
+use super::types::{ChatMessage, ToolCallStatus};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -35,6 +36,10 @@ enum CanonicalDraft {
         snapshot: SessionSnapshot,
         source_anchor: Option<EntryId>,
         source_branch_id: String,
+        draft: ChatMessage,
+    },
+    External {
+        user_message_id: String,
         draft: ChatMessage,
     },
 }
@@ -49,7 +54,10 @@ enum DraftEntry {
 impl DraftEntry {
     fn draft(&self) -> &ChatMessage {
         match self {
-            Self::Canonical(CanonicalDraft::Session { draft, .. }) | Self::Legacy(draft) => draft,
+            Self::Canonical(
+                CanonicalDraft::Session { draft, .. } | CanonicalDraft::External { draft, .. },
+            )
+            | Self::Legacy(draft) => draft,
         }
     }
 }
@@ -91,9 +99,15 @@ pub(crate) fn append_session_draft(
         source_branch_id,
         draft,
     };
-    let mut line = serde_json::to_string(&entry).map_err(|error| error.to_string())?;
+    append_entry(&storage::draft_journal_path(app, conversation_id)?, &entry)
+}
+
+fn append_entry(path: &Path, entry: &impl Serialize) -> Result<(), String> {
+    // Start a new line even if an earlier append was interrupted mid-write.
+    let mut line = String::from("\n");
+    line.push_str(&serde_json::to_string(entry).map_err(|error| error.to_string())?);
     line.push('\n');
-    append_line(&storage::draft_journal_path(app, conversation_id)?, &line)
+    append_line(path, &line)
 }
 
 /// 超过上限时，只保留每个消息的最后一份完整快照。
@@ -111,16 +125,11 @@ fn append_line(path: &Path, line: &str) -> Result<(), String> {
         .map(|meta| meta.len() > DRAFT_JOURNAL_MAX_BYTES)
         .unwrap_or(false);
     if oversized {
-        let mut content = fs::read_to_string(path)
-            .map_err(|error| format!("read capped draft journal: {error}"))?;
-        content.push('\n');
-        content.push_str(line);
-        let mut compacted = String::new();
-        for entry in latest_entries_per_message(&content) {
-            compacted.push_str(&serde_json::to_string(&entry).map_err(|error| error.to_string())?);
-            compacted.push('\n');
-        }
-        storage::atomic_write(path, &compacted, "draft journal")
+        let mut content =
+            fs::read(path).map_err(|error| format!("read capped draft journal: {error}"))?;
+        content.push(b'\n');
+        content.extend_from_slice(line.as_bytes());
+        replace_entries(path, latest_entries_per_message(&content)?)
     } else {
         let mut file = fs::OpenOptions::new()
             .create(true)
@@ -132,12 +141,44 @@ fn append_line(path: &Path, line: &str) -> Result<(), String> {
     }
 }
 
-/// 终态已落主文件,草稿日志随即失效。删除失败不致命(下次启动恢复会识别出
-/// 「主文件已有同 id 消息」并清理)。
-pub(crate) fn clear_draft(app: &AppHandle, conversation_id: &str) {
-    if let Ok(path) = storage::draft_journal_path(app, conversation_id) {
-        let _ = fs::remove_file(path);
+/// A later completed turn can share a journal with an earlier interrupted one.
+pub(crate) async fn clear_draft(app: &AppHandle, conversation_id: &str, message_id: &str) {
+    let message_id = message_id.to_owned();
+    let result = super::repository::repository(app)
+        .with_existing_conversation_storage(app, conversation_id, move |app, id| {
+            remove_committed_draft(&storage::draft_journal_path(app, id)?, &message_id)
+        })
+        .await;
+    if let Err(error) = result {
+        eprintln!("clean committed draft for {conversation_id}: {error}");
     }
+}
+
+fn remove_committed_draft(path: &Path, message_id: &str) -> Result<(), String> {
+    let content = match fs::read(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut entries = latest_entries_per_message(&content)?;
+    let count = entries.len();
+    entries.retain(|entry| entry.draft().id != message_id);
+    if entries.len() == count {
+        return Ok(());
+    }
+    if entries.is_empty() {
+        return fs::remove_file(path).map_err(|error| error.to_string());
+    }
+    replace_entries(path, entries)
+}
+
+fn replace_entries(path: &Path, entries: Vec<DraftEntry>) -> Result<(), String> {
+    let mut compacted = String::new();
+    for entry in entries {
+        compacted.push_str(&serde_json::to_string(&entry).map_err(|error| error.to_string())?);
+        compacted.push('\n');
+    }
+    storage::atomic_write(path, &compacted, "draft journal")
 }
 
 pub(crate) fn stop_fence_path(app: &AppHandle, conversation_id: &str) -> Result<PathBuf, String> {
@@ -156,43 +197,123 @@ pub(super) fn stop_fences_user_turn(
     }
 }
 
-/// 启动恢复:把崩溃残留的草稿日志合并回会话文件,然后删除日志。
-pub(crate) async fn recover_orphan_drafts(app: &AppHandle) {
-    let Ok(dir) = storage::conversations_dir(app) else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(conversation_id) = name.strip_suffix(".draft.jsonl") else {
-            continue;
-        };
-        recover_one(app, conversation_id, &path).await;
-    }
-}
+/// A damaged journal blocks new turns only in its own conversation until restart.
+#[derive(Default)]
+pub(crate) struct RecoveryFailures(HashMap<String, String>);
 
-async fn recover_one(app: &AppHandle, conversation_id: &str, path: &Path) {
-    let Ok(content) = fs::read_to_string(path) else {
-        return;
-    };
-    let drafts = latest_entries_per_message(&content);
-    let result = crate::chat::repository::repository(app)
-        .mutate(app, conversation_id, |conversation| {
-            merge_drafts(conversation, drafts)
-        })
-        .await;
-    if let Err(error) = result {
-        if let Err(error) = crate::chat::repository::recover_committed(app, error).await {
-            eprintln!("recover drafts for {conversation_id} failed: {error}");
-            return;
+pub(crate) fn ensure_run_can_start(app: &AppHandle, conversation_id: &str) -> Result<(), String> {
+    if let Some(failures) = app.try_state::<RecoveryFailures>() {
+        if let Some(error) = failures.0.get(conversation_id) {
+            return Err(format!(
+                "上次中断的回复尚未恢复，日志已保留。请在修复存储问题后重启以重试恢复。{error}"
+            ));
         }
     }
-    let _ = fs::remove_file(path);
+    Ok(())
+}
+
+/// Reconcile before starting workers and admitting UI/CLI sends.
+pub(crate) async fn recover_orphan_drafts(app: &AppHandle) -> Result<RecoveryFailures, String> {
+    let dir = storage::conversations_dir(app)?;
+    let entries = fs::read_dir(&dir).map_err(|error| format!("scan draft journals: {error}"))?;
+    let mut journals: HashMap<String, (Option<PathBuf>, Vec<PathBuf>)> = HashMap::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("scan draft journals: {error}"))?
+            .path();
+        let Some(conversation_id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".draft.jsonl"))
+            .filter(|id| storage::validate_conversation_id(id).is_ok())
+        else {
+            continue;
+        };
+        let conversation_id = conversation_id.to_owned();
+        journals.entry(conversation_id).or_default().0 = Some(path);
+    }
+    for (conversation_id, path) in super::stream_journal::pending_paths(app)? {
+        journals.entry(conversation_id).or_default().1.push(path);
+    }
+
+    let mut failures = RecoveryFailures::default();
+    for (conversation_id, (draft, streams)) in journals {
+        if let Err(error) = recover_one(app, &conversation_id, draft.as_deref(), &streams).await {
+            eprintln!("recover drafts for {conversation_id}: {error}");
+            failures.0.insert(conversation_id, error);
+        }
+    }
+    Ok(failures)
+}
+
+async fn recover_one(
+    app: &AppHandle,
+    conversation_id: &str,
+    draft: Option<&Path>,
+    streams: &[PathBuf],
+) -> Result<(), String> {
+    let conversation_file = storage::conversation_file_path(app, conversation_id)?;
+    if conversation_file
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
+        let result = crate::chat::repository::repository(app)
+            .mutate_if(app, conversation_id, None, |conversation| {
+                merge_pending(conversation, draft, streams)
+            })
+            .await;
+        if let Err(error) = result {
+            crate::chat::repository::recover_committed(app, error).await?;
+        }
+    }
+    // A committed final message or an explicitly deleted conversation supersedes its journal.
+    // Cleanup can be retried at the next launch without publishing a new revision.
+    if let Some(path) = draft {
+        if let Err(error) = fs::remove_file(path) {
+            eprintln!("remove recovered draft {}: {error}", path.display());
+        }
+    }
+    for path in streams {
+        if let Err(error) = super::stream_journal::remove_path(path) {
+            eprintln!("remove recovered stream {}: {error}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn merge_pending(
+    conversation: &mut super::Conversation,
+    draft: Option<&Path>,
+    streams: &[PathBuf],
+) -> Result<bool, String> {
+    let bytes = draft
+        .map(fs::read)
+        .transpose()
+        .map_err(|error| format!("read draft: {error}"))?;
+    let mut drafts = latest_entries_per_message(bytes.as_deref().unwrap_or_default())?;
+    let committed = |id: &str| conversation.messages.iter().any(|message| message.id == id);
+    drafts.retain(|entry| !committed(&entry.draft().id));
+
+    let mut recovered = Vec::new();
+    for path in streams {
+        let id = super::stream_journal::message_id_from_path(&conversation.id, path)
+            .ok_or_else(|| format!("Invalid run journal name: {}", path.display()))?;
+        if !committed(id) {
+            recovered.push(
+                super::stream_journal::read(&conversation.id, path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?,
+            );
+        }
+    }
+    if drafts.is_empty() && recovered.is_empty() {
+        return Ok(false);
+    }
+    recovered.sort_by_key(|stream| stream.order());
+    merge_drafts(conversation, drafts)?;
+    for stream in recovered {
+        stream.merge(conversation)?;
+    }
+    Ok(true)
 }
 
 fn merge_drafts(
@@ -206,9 +327,9 @@ fn merge_drafts(
             .any(|message| message.id == entry.draft().id)
     };
     let has_canonical = conversation.builtin_history.is_some()
-        || drafts
-            .iter()
-            .any(|entry| missing(entry) && matches!(entry, DraftEntry::Canonical(_)));
+        || drafts.iter().any(|entry| {
+            missing(entry) && matches!(entry, DraftEntry::Canonical(CanonicalDraft::Session { .. }))
+        });
     if has_canonical
         && drafts
             .iter()
@@ -242,6 +363,44 @@ fn merge_drafts(
                 )?;
                 conversation.messages.push(draft);
             }
+            DraftEntry::Canonical(CanonicalDraft::External {
+                user_message_id,
+                mut draft,
+            }) => {
+                if draft.content.is_empty()
+                    && draft.reasoning.is_none()
+                    && draft.segments.is_empty()
+                    && draft.tool_calls.is_empty()
+                    && draft.artifacts.is_empty()
+                {
+                    continue;
+                }
+                let Some(user_index) = conversation
+                    .messages
+                    .iter()
+                    .position(|message| message.id == user_message_id && message.role == "user")
+                else {
+                    // The originating turn was removed.
+                    continue;
+                };
+                for tool in &mut draft.tool_calls {
+                    if matches!(
+                        tool.status,
+                        ToolCallStatus::Running | ToolCallStatus::Pending
+                    ) {
+                        tool.status = ToolCallStatus::Cancelled;
+                    }
+                }
+                let after = user_index + 1;
+                let insert_at = conversation.messages[after..]
+                    .iter()
+                    .position(|message| message.role == "user")
+                    .map_or(conversation.messages.len(), |offset| after + offset);
+                if let Some(history) = conversation.builtin_history.as_mut() {
+                    history.bindings.entry(draft.id.clone()).or_insert(None);
+                }
+                conversation.messages.insert(insert_at, draft);
+            }
             DraftEntry::Legacy(draft) => conversation.messages.push(draft),
         }
     }
@@ -254,31 +413,39 @@ pub(crate) fn latest_drafts_for(app: &AppHandle, conversation_id: &str) -> Vec<C
     let Ok(path) = storage::draft_journal_path(app, conversation_id) else {
         return Vec::new();
     };
-    let Ok(content) = fs::read_to_string(path) else {
+    let Ok(content) = fs::read(path) else {
         return Vec::new();
     };
-    latest_drafts_per_message(&content)
+    latest_drafts_per_message(content)
 }
 
 /// 解析日志:每个 message_id 取最后一行(自包含快照,后写覆盖先写),
 /// 保持首次出现的顺序;坏行(崩溃时写了半行)跳过。
-pub(crate) fn latest_drafts_per_message(content: &str) -> Vec<ChatMessage> {
-    latest_entries_per_message(content)
+pub(crate) fn latest_drafts_per_message(content: impl AsRef<[u8]>) -> Vec<ChatMessage> {
+    latest_entries_per_message(content.as_ref())
+        .unwrap_or_default()
         .into_iter()
         .map(|entry| entry.draft().clone())
         .collect()
 }
 
-fn latest_entries_per_message(content: &str) -> Vec<DraftEntry> {
+fn latest_entries_per_message(content: &[u8]) -> Result<Vec<DraftEntry>, String> {
     let mut order: Vec<String> = Vec::new();
     let mut latest: HashMap<String, DraftEntry> = HashMap::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+    let mut malformed = false;
+    for line in content.split(|byte| *byte == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<DraftEntry>(line) else {
-            continue;
+        let entry = match serde_json::from_slice::<DraftEntry>(line) {
+            Ok(entry) => entry,
+            Err(error) if error.is_data() => {
+                return Err(format!("Unsupported draft record: {error}"))
+            }
+            Err(_) => {
+                malformed = true; // An interrupted append can leave a torn JSON or UTF-8 line.
+                continue;
+            }
         };
         let message = entry.draft();
         if !latest.contains_key(&message.id) {
@@ -286,10 +453,13 @@ fn latest_entries_per_message(content: &str) -> Vec<DraftEntry> {
         }
         latest.insert(message.id.clone(), entry);
     }
-    order
+    if latest.is_empty() && malformed && content.ends_with(b"\n") {
+        return Err("Draft journal contains no readable complete record".into());
+    }
+    Ok(order
         .into_iter()
         .filter_map(|id| latest.remove(&id))
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -374,9 +544,100 @@ mod tests {
     }
 
     #[test]
+    fn committing_another_turn_retains_the_interrupted_checkpoint_for_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = directory.path().join("conv_test.draft.jsonl");
+        let partial = CanonicalDraft::External {
+            user_message_id: "user".into(),
+            draft: draft("msg_interrupted", "pending checkpoint"),
+        };
+        append_entry(&journal, &partial).unwrap();
+        append_entry(&journal, &draft("msg_completed", "old content")).unwrap();
+        remove_committed_draft(&journal, "msg_completed").unwrap();
+        let mut reopened: super::super::Conversation = serde_json::from_value(serde_json::json!({
+            "id": "conv_test", "title":"test", "provider_id":"provider", "model":"model",
+            "created_at":1, "updated_at":1, "messages":[
+                {"id":"user","role":"user","content":"prompt","timestamp":1},
+                {"id":"msg_completed","role":"assistant","content":"final","timestamp":2}
+            ]
+        }))
+        .unwrap();
+        assert!(merge_pending(&mut reopened, Some(&journal), &[]).unwrap());
+        assert_eq!(reopened.messages.len(), 3);
+        assert_eq!(reopened.messages[1].content, "final");
+        assert_eq!(reopened.messages[2].content, "pending checkpoint");
+        remove_committed_draft(&journal, "msg_interrupted").unwrap();
+        assert!(!journal.exists());
+    }
+
+    #[test]
     fn latest_drafts_empty_content_yields_nothing() {
         assert!(latest_drafts_per_message("").is_empty());
         assert!(latest_drafts_per_message("\n\n").is_empty());
+    }
+
+    #[test]
+    fn external_draft_restores_partial_turn_once_even_after_a_torn_utf8_append() {
+        let mut conversation: super::super::Conversation =
+            serde_json::from_value(serde_json::json!({
+                "id":"conv_test", "title":"test", "provider_id":"provider", "model":"model",
+                "created_at":1, "updated_at":1,
+                "agent_runtime":{"kind":"external","externalAgentId":"codex"},
+                "messages":[
+                    {"id":"first", "role":"user", "content":"start", "timestamp":1},
+                    {"id":"next", "role":"user", "content":"continue", "timestamp":3}
+                ]
+            }))
+            .unwrap();
+        let mut partial = draft("msg_partial", "已检查");
+        partial.reasoning = Some("正在整理".into());
+        partial.tool_calls = serde_json::from_value(serde_json::json!([
+            {"id":"read", "name":"Read", "status":"success", "result_preview":"saved result"},
+            {"id":"check", "name":"Check", "status":"running"}
+        ]))
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let journal = directory.path().join("conv.draft.jsonl");
+        append_entry(
+            &journal,
+            &CanonicalDraft::External {
+                user_message_id: "first".into(),
+                draft: partial,
+            },
+        )
+        .unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap()
+            .write_all(b"{\"incomplete\":\"\xe5")
+            .unwrap();
+
+        let stream = directory.path().join("conv_test.msg_partial.stream.jsonl");
+        fs::write(&stream, b"unrecognized stream header\n").unwrap();
+        assert!(merge_pending(
+            &mut conversation,
+            Some(&journal),
+            std::slice::from_ref(&stream)
+        )
+        .is_err());
+        assert_eq!(conversation.messages.len(), 2);
+        assert!(merge_pending(&mut conversation, Some(&journal), &[]).unwrap());
+        // A surviving unreadable journal for the already committed reply is obsolete.
+        assert!(!merge_pending(&mut conversation, Some(&journal), &[stream]).unwrap());
+        assert_eq!(conversation.messages.len(), 3);
+        let saved = &conversation.messages[1];
+        assert_eq!(saved.content, "已检查");
+        assert_eq!(saved.reasoning.as_deref(), Some("正在整理"));
+        assert_eq!(saved.stream_outcome.as_deref(), Some("interrupted"));
+        assert_eq!(saved.tool_calls[0].status, ToolCallStatus::Success);
+        assert_eq!(
+            saved.tool_calls[0].result_preview.as_deref(),
+            Some("saved result")
+        );
+        assert_eq!(saved.tool_calls[1].status, ToolCallStatus::Cancelled);
+        assert_eq!(conversation.messages[2].content, "continue");
+        assert!(conversation.builtin_history.is_none());
     }
 
     #[test]
@@ -440,7 +701,11 @@ mod tests {
         append_line(&journal, &(serde_json::to_string(&entry).unwrap() + "\n")).unwrap();
         let content = fs::read_to_string(&journal).unwrap();
         assert_eq!(latest_drafts_per_message(&content)[0].tool_calls.len(), 2);
-        merge_drafts(&mut conversation, latest_entries_per_message(&content)).unwrap();
+        merge_drafts(
+            &mut conversation,
+            latest_entries_per_message(content.as_bytes()).unwrap(),
+        )
+        .unwrap();
         let file = dir.path().join("conv.json");
         fs::write(&file, serde_json::to_vec(&conversation).unwrap()).unwrap();
         let reopened: super::super::Conversation =
@@ -462,7 +727,11 @@ mod tests {
             reopened.messages.last().unwrap().tool_calls[1].status,
             super::super::ToolCallStatus::Cancelled
         );
-        merge_drafts(&mut conversation, latest_entries_per_message(&content)).unwrap();
+        merge_drafts(
+            &mut conversation,
+            latest_entries_per_message(content.as_bytes()).unwrap(),
+        )
+        .unwrap();
         assert_eq!(conversation.messages.len(), 2);
     }
 
@@ -492,7 +761,11 @@ mod tests {
             serde_json::to_string(&canonical).unwrap()
         );
         let before = serde_json::to_value(&conversation).unwrap();
-        assert!(merge_drafts(&mut conversation, latest_entries_per_message(&content)).is_err());
+        assert!(merge_drafts(
+            &mut conversation,
+            latest_entries_per_message(content.as_bytes()).unwrap(),
+        )
+        .is_err());
         assert_eq!(serde_json::to_value(&conversation).unwrap(), before);
         assert_eq!(
             latest_drafts_per_message(&content)[0].api_messages,

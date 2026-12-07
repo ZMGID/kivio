@@ -168,13 +168,21 @@ pub fn resolve_agent_resume_context(
         };
     }
 
+    // Claude's first turn can record its native binding before the reply commits.
+    // Build --resume from that binding even if no completed-turn metadata exists yet.
+    let live_id = (agent_id == "claude")
+        .then(|| load_live_handle(app, conversation_id))
+        .flatten()
+        .filter(|handle| handle.can_resume(agent_id, "claude_stream_json"))
+        .map(|handle| handle.native_id);
+    let is_resuming = live_id.is_some();
     AgentResumeContext {
-        resume_session_id: None,
-        new_session_id: Some(Uuid::new_v4().to_string()),
-        is_resuming: false,
+        resume_session_id: live_id,
+        new_session_id: (!is_resuming).then(|| Uuid::new_v4().to_string()),
+        is_resuming,
         stored_stable_prompt_hash: None,
         skip_instructions: false,
-        recorded_prompt_stale: false,
+        recorded_prompt_stale: is_resuming,
         delivered_model,
     }
 }
@@ -322,8 +330,12 @@ pub fn persist_delivered_session(
     if is_slash {
         return Ok(());
     }
-    if !resume_ctx.is_resuming {
-        if let Some(session_id) = actual_session_id.or(resume_ctx.new_session_id.as_deref()) {
+    let stored = load_session(app, conversation_id).filter(|stored| stored.agent_id == agent_id);
+    if !resume_ctx.is_resuming || stored.is_none() {
+        if let Some(session_id) = actual_session_id
+            .or(resume_ctx.new_session_id.as_deref())
+            .or(resume_ctx.resume_session_id.as_deref())
+        {
             save_session(
                 app,
                 &ExternalAgentSession {
@@ -331,12 +343,13 @@ pub fn persist_delivered_session(
                     agent_id: agent_id.to_string(),
                     session_id: session_id.to_string(),
                     stable_prompt_hash: Some(stable_prompt_hash(instructions)),
-                    recorded_prompt_hash: Some(stable_prompt_hash(instructions)),
+                    recorded_prompt_hash: (!resume_ctx.is_resuming)
+                        .then(|| stable_prompt_hash(instructions)),
                     model: resume_ctx.delivered_model.clone(),
                 },
             )?;
         }
-    } else if let Some(mut stored) = load_session(app, conversation_id) {
+    } else if let Some(mut stored) = stored {
         // 记录随系统提示、模型或 live actor 实际使用的原生会话 id 变化而更新。
         let next_hash = stable_prompt_hash(instructions);
         let hash_changed = stored.stable_prompt_hash.as_deref() != Some(next_hash.as_str());
@@ -571,15 +584,15 @@ impl LiveSessionHandle {
     /// notice forever. Antigravity is exempt: it negotiates resume through
     /// `sessionCapabilities.resume` instead of `loadSession`.
     pub fn can_resume(&self, agent_id: &str, protocol: &str) -> bool {
+        self.matches_agent(agent_id, protocol) && (protocol != "acp_json_rpc" || self.supports_load)
+    }
+
+    pub(super) fn matches_agent(&self, agent_id: &str, protocol: &str) -> bool {
         let protocol_matches = self.protocol == protocol
             || (agent_id == "antigravity"
                 && self.protocol == "antigravity_stream_json"
                 && protocol == "antigravity_acp");
-        let resumable_protocol = protocol != "acp_json_rpc" || self.supports_load;
-        self.agent_id == agent_id
-            && !self.native_id.trim().is_empty()
-            && protocol_matches
-            && resumable_protocol
+        self.agent_id == agent_id && !self.native_id.trim().is_empty() && protocol_matches
     }
 }
 

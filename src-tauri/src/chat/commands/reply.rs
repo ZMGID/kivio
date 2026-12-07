@@ -55,6 +55,7 @@ pub(super) async fn complete_assistant_reply(
     entry: crate::chat::agent::AgentRunEntry,
     resumed_jobs: Option<&[String]>,
 ) -> Result<Option<String>, String> {
+    crate::chat::draft_journal::ensure_run_can_start(app, &conversation.id)?;
     let _bot_activity = conversation
         .bot_id
         .as_deref()
@@ -500,13 +501,13 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             .await?;
         }
         if arm.is_none() {
-            crate::chat::protocol::register_run(
+            crate::chat::protocol::register_reply_run(
                 app,
-                &conversation.id,
+                conversation,
                 &run_id,
                 &assistant_message_id,
-                conversation.revision,
-            );
+                None,
+            )?;
         }
         let mut protocol_guard =
             crate::chat::protocol::RegisteredRunGuard::new(app, &run_id, conversation.revision);

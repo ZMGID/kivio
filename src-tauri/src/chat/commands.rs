@@ -61,7 +61,7 @@ pub(crate) use probe_runtime::run_chat_probe;
 pub(crate) mod mutations;
 
 pub(crate) use interaction::{emit_chat_stream_delta, emit_chat_tool_record};
-pub(crate) use messages::push_assistant_message;
+pub(crate) use messages::{build_assistant_message, push_assistant_message};
 pub(crate) use tooling::{
     allowed_mcp_server_ids, apply_chat_mode_tool_filter, apply_knowledge_base_tool_filter,
     move_mcp_tools_to_end,

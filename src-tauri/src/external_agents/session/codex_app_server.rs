@@ -495,6 +495,7 @@ impl CodexUsageTotals {
 #[derive(Default)]
 struct CodexTurnState {
     message_phases: HashMap<String, crate::chat::ChatMessageSegmentPhase>,
+    command_output: HashMap<String, String>,
     billing_base: Option<CodexUsageTotals>,
     compaction_item: Option<String>,
     recount: Option<u64>,
@@ -539,8 +540,18 @@ fn map_codex_notification(
             }
         }
         "item/commandExecution/outputDelta" => {
-            // Output streamed before the item completes; the completed item carries the
-            // aggregated output we surface as the tool result, so deltas are not re-emitted.
+            if let (Some(id), Some(delta)) = (json_str(params, "itemId"), json_str(params, "delta"))
+            {
+                let output = turn_state.command_output.entry(id.to_string()).or_default();
+                output.push_str(delta);
+                if let Some((start, _)) = output.char_indices().rev().nth(800) {
+                    output.drain(..start);
+                }
+                sink(UnifiedAgentEvent::ToolPartialOutput {
+                    tool_use_id: id.to_string(),
+                    output: output.clone(),
+                });
+            }
         }
         "item/started" => {
             if let Some(item) = params.get("item").and_then(|v| v.as_object()) {
@@ -560,6 +571,8 @@ fn map_codex_notification(
         }
         "item/completed" => {
             if let Some(item) = params.get("item").and_then(|v| v.as_object()) {
+                let output =
+                    map_str(item, "id").and_then(|id| turn_state.command_output.remove(id));
                 if map_str(item, "type") == Some("contextCompaction") {
                     let id = item_id(item);
                     if id
@@ -581,8 +594,19 @@ fn map_codex_notification(
                         duration_ms: None,
                     });
                 } else {
+                    let completed_item = output
+                        .filter(|output| !output.is_empty())
+                        .filter(|_| {
+                            item.get("aggregatedOutput")
+                                .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+                        })
+                        .map(|output| {
+                            let mut item = item.clone();
+                            item.insert("aggregatedOutput".into(), Value::String(output));
+                            item
+                        });
                     emit_thread_item(
-                        item,
+                        completed_item.as_ref().unwrap_or(item),
                         emitted_tools,
                         &mut turn_state.message_phases,
                         sink,
@@ -6692,6 +6716,40 @@ mod tests {
             UnifiedAgentEvent::ToolResult { tool_use_id, content, is_error, .. }
                 if tool_use_id == "cmd-1" && content.contains("ok") && !*is_error
         )));
+    }
+
+    #[test]
+    fn command_output_remains_visible_when_completion_omits_aggregated_output() {
+        let mut events = Vec::new();
+        let mut tools = HashSet::new();
+        let mut state = CodexTurnState::default();
+        let frames = [
+            (
+                "item/started",
+                json!({"item":{"type":"commandExecution","id":"cmd","command":"ls","status":"inProgress"}}),
+            ),
+            (
+                "item/commandExecution/outputDelta",
+                json!({"itemId":"cmd","delta":"streaming stdout"}),
+            ),
+            (
+                "item/completed",
+                json!({"item":{"type":"commandExecution","id":"cmd","command":"ls","status":"completed","exitCode":0}}),
+            ),
+        ];
+        for (method, frame) in frames {
+            map_codex_notification(method, &frame, &mut tools, &mut state, &mut |event| {
+                events.push(event)
+            });
+        }
+        assert!(matches!(
+            events.as_slice(),
+            [
+                UnifiedAgentEvent::ToolUse { .. },
+                UnifiedAgentEvent::ToolPartialOutput { output, .. },
+                UnifiedAgentEvent::ToolResult { content, is_error: false, .. },
+            ] if output == "streaming stdout" && content == output
+        ));
     }
 
     #[test]
