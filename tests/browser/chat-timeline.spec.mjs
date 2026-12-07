@@ -17,10 +17,10 @@ test('shows Grok subagents during a live chat reply', async ({ page }) => {
   const group = page.getByRole('button', { name: /2 subagents|2 个子代理/ })
   await expect(group).toBeVisible()
   await group.click()
-  const running = page.getByRole('button', { name: /Review project structure (running|运行中)/i })
+  const running = page.getByRole('button', { name: /Review project structure running/i })
   await expect(running).toBeVisible()
   await expect(running.getByText('12 秒', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: /Review tests (running|运行中)/i })).toBeVisible()
+  await expect(page.getByRole('button', { name: /Review tests running/i })).toBeVisible()
   await running.click()
   const dialog = page.getByRole('dialog')
   await expect(dialog.getByText(input.prompt, { exact: true })).toBeVisible()
@@ -29,7 +29,7 @@ test('shows Grok subagents during a live chat reply', async ({ page }) => {
     startedAt: Date.now() / 1000 - 12, completedAt: Date.now() / 1000 - 2,
     argumentsPreview: JSON.stringify(input), structuredContent: input,
   }), input)
-  const completed = page.getByRole('button', { name: /Review project structure (completed|已完成)/i })
+  const completed = page.getByRole('button', { name: /Review project structure completed/i })
   await expect(completed).toBeVisible()
   await expect(completed.getByText('10 秒', { exact: true })).toBeVisible()
   await expect(dialog.getByText('Found three entry points.', { exact: true })).toBeVisible()
@@ -102,7 +102,7 @@ test('renders all external CLI subagent cards, brand icons, dialogs, and stopped
           structured_content: { provider: 'codex', description: 'Continue check', prompt: 'Verify sendInput continuation', model: 'gpt-5.6-luna', backgroundTaskId: 'thr_1', subagentProgress: { status: 'running', preview: 'Checking Turn 2 state…', steps: ['Edit codex_app_server.rs'] } },
         },
       ],
-      verifyDialog: { button: /Codebase Scout (completed|已完成)/i, heading: 'Codebase Scout', model: 'gpt-5.6-luna', text: 'Codex child verified 6 session adapters.', step: 'Bash rg UnifiedAgentEvent src-tauri' },
+      verifyDialog: { button: /Codebase Scout completed/i, heading: 'Codebase Scout', model: 'gpt-5.6-luna', text: 'Codex child verified 6 session adapters.', step: 'Bash rg UnifiedAgentEvent src-tauri' },
     },
     {
       provider: 'dsh',
@@ -121,7 +121,7 @@ test('renders all external CLI subagent cards, brand icons, dialogs, and stopped
           result_preview: 'DSH named subagent agent-1 completed cleanly.',
         },
       ],
-      verifyDialog: { button: /Security Auditor (completed|已完成)/i, heading: 'Security Auditor', model: 'standard · anthropic/claude-sonnet-4-6', text: 'DSH named subagent agent-1 completed cleanly.', step: 'read_file kivio-dsh-bridge.mjs' },
+      verifyDialog: { button: /Security Auditor completed/i, heading: 'Security Auditor', model: 'standard · anthropic/claude-sonnet-4-6', text: 'DSH named subagent agent-1 completed cleanly.', step: 'read_file kivio-dsh-bridge.mjs' },
     },
     {
       provider: 'claude',
@@ -151,7 +151,7 @@ test('renders all external CLI subagent cards, brand icons, dialogs, and stopped
           result_preview: 'Imported Claude history also strips trailers.',
         },
       ],
-      verifyDialog: { button: /Protocol Reviewer \(resumed\) (completed|已完成)/i, heading: 'Protocol Reviewer (resumed)', text: 'Imported Claude history also strips trailers.' },
+      verifyDialog: { button: /Protocol Reviewer \(resumed\) completed/i, heading: 'Protocol Reviewer (resumed)', text: 'Imported Claude history also strips trailers.' },
     },
     {
       provider: 'opencode',
@@ -188,8 +188,8 @@ test('renders all external CLI subagent cards, brand icons, dialogs, and stopped
           }),
         },
       ],
-      verifyDialog: { button: /Explore Architecture (completed|已完成)/i, heading: 'Explore Architecture', model: 'anthropic/claude-sonnet-4-6', text: 'OpenCode 1.18 child session mapped.' },
-      expectCancelled: /Stopped Worker (cancelled|已中断)/i,
+      verifyDialog: { button: /Explore Architecture completed/i, heading: 'Explore Architecture', model: 'anthropic/claude-sonnet-4-6', text: 'OpenCode 1.18 child session mapped.' },
+      expectCancelled: /Stopped Worker cancelled/i,
     },
     {
       provider: 'kimi',
@@ -217,7 +217,7 @@ test('renders all external CLI subagent cards, brand icons, dialogs, and stopped
           result_preview: 'Swarm finished 2 modules.',
         },
       ],
-      verifyDialog: { button: /Parser Check (completed|已完成)/i, heading: 'Parser Check', text: 'Kimi summary unwrapped cleanly.' },
+      verifyDialog: { button: /Parser Check completed/i, heading: 'Parser Check', text: 'Kimi summary unwrapped cleanly.' },
     },
     {
       provider: 'pi',
@@ -240,7 +240,7 @@ test('renders all external CLI subagent cards, brand icons, dialogs, and stopped
           result_preview: 'Pi details.results rendered.',
         },
       ],
-      verifyDialog: { button: /scout (completed|已完成)/i, heading: 'scout', model: 'anthropic/claude-haiku-4-5', text: 'Pi details.results rendered.' },
+      verifyDialog: { button: /scout completed/i, heading: 'scout', model: 'anthropic/claude-haiku-4-5', text: 'Pi details.results rendered.' },
     },
     {
       provider: 'hermes',
@@ -263,7 +263,7 @@ test('renders all external CLI subagent cards, brand icons, dialogs, and stopped
           result_preview: 'Hermes delegation completed.',
         },
       ],
-      verifyDialog: { button: /Research API (completed|已完成)/i, heading: 'Research API', text: 'Hermes delegation completed.' },
+      verifyDialog: { button: /Research API completed/i, heading: 'Research API', text: 'Hermes delegation completed.' },
     },
   ]
 
@@ -298,7 +298,7 @@ test('renders all external CLI subagent cards, brand icons, dialogs, and stopped
 
   for (const entry of cases) {
     await page.goto(`/#chat/conv-sub-${entry.provider}`)
-    const work = page.getByRole('button', { name: /^已工作/ })
+    const work = page.getByRole('button', { name: /^Worked/ })
     await expect(work).toBeVisible()
     if (await work.getAttribute('aria-expanded') === 'false') await work.click()
 
@@ -396,7 +396,7 @@ test('shows Antigravity scheduled wakes as waiting and keeps the prompt readable
   const argumentsPreview = JSON.stringify({ title: name, rawInput: input, args: input })
   await page.evaluate(tool => chatTimeline.beginTool(tool), { name, argumentsPreview })
 
-  const waiting = page.getByRole('button', { name: '等待定时唤醒', exact: true })
+  const waiting = page.getByRole('button', { name: 'Waiting for scheduled wake', exact: true })
   await expect(waiting).toBeInViewport()
   await expect(page.getByText('90 秒后', { exact: false })).toBeInViewport()
   await expect(page.getByText('DurationSeconds', { exact: false })).toHaveCount(0)
@@ -406,7 +406,7 @@ test('shows Antigravity scheduled wakes as waiting and keeps the prompt readable
 
   await page.evaluate(() => chatTimeline.updateTool({ status: 'success' }))
   await expect(waiting).toHaveCount(0)
-  await expect(page.getByRole('button', { name: '正在工作' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Working' })).toBeVisible()
 })
 
 test('reopens a stopped Antigravity timer without showing it as running', async ({ page }) => {
@@ -424,14 +424,14 @@ test('reopens a stopped Antigravity timer without showing it as running', async 
         ] },
     ],
   }))
-  const work = page.getByRole('button', { name: /已工作 22 秒/ })
+  const work = page.getByRole('button', { name: /Worked for 22s/ })
   await expect(work).toBeVisible()
   if (await work.getAttribute('aria-expanded') === 'false') await work.click()
   const activity = page.locator('[data-tool-call-cluster] > button')
   if (await activity.getAttribute('aria-expanded') === 'false') await activity.click()
   const timer = page.getByRole('button', { name: /定时唤醒 60 秒后/ })
   await expect(timer.locator('svg.lucide-circle-x')).toBeVisible()
-  await expect(page.getByRole('button', { name: '等待定时唤醒', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Waiting for scheduled wake', exact: true })).toHaveCount(0)
 })
 
 test('renders saved web searches at the same height as command rows', async ({ page }) => {
@@ -451,7 +451,7 @@ test('renders saved web searches at the same height as command rows', async ({ p
       },
     ] })
   })
-  await page.getByRole('button', { name: '已工作', exact: true, expanded: false }).click()
+  await page.getByRole('button', { name: 'Worked', exact: true, expanded: false }).click()
   const activity = page.locator('[data-tool-call-cluster] > button')
   if (await activity.getAttribute('aria-expanded') === 'false') await activity.click()
   const group = page.locator('[data-work-scroll]')
@@ -502,7 +502,7 @@ test('shows Antigravity file actions and command targets in saved activity', asy
     ] })
   }, { conversationPath, projectPath })
   const work = page.locator('[data-message-id="agy-work"]')
-  await work.getByRole('button', { name: /^已工作/, expanded: false }).click()
+  await work.getByRole('button', { name: /^Worked/, expanded: false }).click()
   const cluster = work.locator('[data-tool-call-cluster]')
   const summary = cluster.locator(':scope > button')
   if (await summary.getAttribute('aria-expanded') === 'false') await summary.click()
@@ -528,7 +528,7 @@ test('shows Antigravity file actions and command targets in saved activity', asy
   await activity.getByRole('button', { name: 'Edit', exact: true }).click()
   await expect(activity.getByText(/"Target":\s*"old value"/)).toBeVisible()
   await summary.click()
-  await expect(summary).toContainText('编辑 2 个文件和执行 1 条命令')
+  await expect(summary).toContainText('Edit 2 files · Run 1 command')
 
   await page.evaluate(path => {
     chatTimeline.switchTo('alpha')
@@ -607,7 +607,7 @@ test('places a live delegation under Working and replaces its tool row', async (
     argumentsPreview: JSON.stringify({ agent: 'codex', title: '查询最新AI新闻', task: '查询最新AI新闻' }),
   }
   await page.evaluate(tool => chatTimeline.beginTool(tool), dispatch)
-  const working = page.getByRole('button', { name: '正在工作', exact: true })
+  const working = page.getByRole('button', { name: 'Working', exact: true })
   const rawCall = page.getByText('Delegate task', { exact: true })
   await expect(rawCall).toBeVisible()
   await page.evaluate(() => {
@@ -670,7 +670,7 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
   const origin = page.locator('[data-message-id="dispatch"] [data-subagent-group]')
   const group = origin.getByRole('button', { name: /2 subagents|2 个子代理/ })
   await expect(group).toHaveAttribute('aria-expanded', 'false')
-  await expect(group).toContainText(/awaiting input|等待确认/i)
+  await expect(group).toContainText(/awaiting input/i)
   await expect(origin).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
   await expect(origin).toHaveCSS('border-width', '0px')
   await group.hover()
@@ -705,7 +705,7 @@ test('groups parallel Kivio subagents before any CLI tool receipt arrives', asyn
   await expect(notice).toContainText('Review with Pi')
   await expect(notice.getByText('Pi verified the sources.')).toBeVisible()
   await expect(notice.locator('time')).toHaveAttribute('datetime', new Date(3000).toISOString())
-  const status = await notice.getByText(/^(Completed|已完成)$/i).boundingBox()
+  const status = await notice.getByText(/^Completed$/i).boundingBox()
   const titleEnd = await notice.getByText('Review with Pi', { exact: true }).evaluate(element => {
     const range = document.createRange()
     range.selectNodeContents(element)
@@ -1064,7 +1064,7 @@ test('reveals a reasoning hit and falls back to the end when a search hit was de
   await expect(page.locator('[data-message-id=beta-answer-13]')).toBeInViewport()
   await expect.poll(async () => (await readingPosition(page)).gap).toBeLessThanOrEqual(2)
   await page.evaluate(() => chatTimeline.switchTo('alpha'))
-  await expect(page.locator('[data-message-id=alpha-answer-0]').getByRole('button', { name: /^已工作/ }))
+  await expect(page.locator('[data-message-id=alpha-answer-0]').getByRole('button', { name: /^Worked/ }))
     .toHaveAttribute('aria-expanded', 'false')
 })
 
@@ -1134,8 +1134,8 @@ for (const transition of ['completion', 'stop and resume']) {
       await page.evaluate(() => { chatTimeline.finish(); chatTimeline.persist() })
       await expect(page.locator('[data-message-id=active-assistant]')).toHaveAttribute('data-chat-message-list-item', 'message')
       await expectRestored()
-      const worked = live.getByRole('button', { name: /^已工作/ })
-      await expect(worked).toContainText('已工作 2.5 秒')
+      const worked = live.getByRole('button', { name: /^Worked/ })
+      await expect(worked).toContainText('Worked for 2.5s')
       await expect(worked).toHaveAttribute('aria-expanded', 'true')
       await page.getByRole('button', { name: '回到底部' }).click()
       await expect(worked).toHaveAttribute('aria-expanded', 'false')
@@ -1185,8 +1185,8 @@ test('keeps an answer in flight across chat switches and permits retry after fai
 })
 
 for (const history of [
-  { label: 'Single', conversation: 'alpha', other: 'beta', message: 'alpha-answer-13', workTitle: '已工作 ≈1 秒' },
-  { label: 'Grouped', conversation: 'beta', other: 'alpha', message: 'group-answer-a', workTitle: '已工作' },
+  { label: 'Single', conversation: 'alpha', other: 'beta', message: 'alpha-answer-13', workTitle: 'Worked for ≈1s' },
+  { label: 'Grouped', conversation: 'beta', other: 'alpha', message: 'group-answer-a', workTitle: 'Worked' },
 ]) {
   test(`keeps manually opened Work and tool details in ${history.label.toLowerCase()} history`, async ({ page }) => {
     await page.goto(`${fixture}?history-work`)
@@ -1197,7 +1197,7 @@ for (const history of [
       await expect(row).toHaveClass(/kv-search-focus-flash/)
       await expect(page.locator(viewport)).not.toHaveClass(/is-navigator-locking/)
     }
-    const worked = row.getByRole('button', { name: /^已工作/ })
+    const worked = row.getByRole('button', { name: /^Worked/ })
     await expect(worked.getByText(history.workTitle, { exact: true })).toBeVisible()
     await expect(worked).toHaveAttribute('aria-expanded', 'false')
     await worked.click()
@@ -1239,7 +1239,7 @@ test('a resumed timeline shows the model change above its question and one inter
   await expect(switches).toHaveCount(2)
   await expect(switches.first()).toHaveAttribute('title', 'Opus 5.5 High → Sonnet 5.5 Medium')
   await expect(switches.last()).toHaveAttribute('title', 'Medium → XHigh')
-  const interrupted = page.getByRole('separator', { name: '运行已中断' })
+  const interrupted = page.getByRole('separator', { name: 'Run interrupted' })
   await expect(interrupted).toHaveCount(1)
   const box = locator => locator.boundingBox()
   expect((await box(switches.first())).y).toBeLessThan((await box(page.getByText('Review the change'))).y)
@@ -1361,10 +1361,10 @@ test('shows project conversation marks through background completion, failure an
   await other.click()
   await expect(page).toHaveURL(/status-other$/)
   await page.evaluate(() => window.finishStatusReply(false))
-  await expect(row).toHaveAccessibleDescription('回复已生成，未读')
+  await expect(row).toHaveAccessibleDescription('New reply, unread')
   await expect.poll(markColor).toBe(await themeColor('--color-blue-500'))
   await page.reload()
-  await expect(row).toHaveAccessibleDescription('回复已生成，未读')
+  await expect(row).toHaveAccessibleDescription('New reply, unread')
   await row.click()
   await expect(page).toHaveURL(/status-current$/)
   await expect(page.getByText(/这是浏览器预览模式的本地回复/)).toBeVisible()
@@ -1373,7 +1373,7 @@ test('shows project conversation marks through background completion, failure an
   await controlReplies()
   await startReply()
   await page.evaluate(() => window.finishStatusReply(true))
-  await expect(row).toHaveAccessibleDescription('回复生成失败')
+  await expect(row).toHaveAccessibleDescription('Reply failed')
   await expect.poll(markColor).toBe(await themeColor('--danger'))
   await startReply()
   await page.evaluate(() => window.finishStatusReply(false))

@@ -182,7 +182,7 @@ describe('WorkspaceActionsMenu', () => {
     const panel = openPanel()
     expect(within(panel).getByText('Active')).toBeVisible()
     expect(within(panel).getByText('Finished')).not.toBeVisible()
-    fireEvent.click(within(panel).getByText(/已结束/))
+    fireEvent.click(within(panel).getByText(/^Finished ·/))
     expect(within(panel).getByText('Finished')).toBeVisible()
     expect(within(panel).queryByText('已休眠')).not.toBeInTheDocument()
     expect(within(panel).getByRole('button', { name: '停止子代理 Active' })).toBeVisible()
@@ -201,17 +201,17 @@ describe('WorkspaceActionsMenu', () => {
     fireEvent.click(screen.getByRole('button', { name: /^工作区/ }))
     const panel = within(screen.getByRole('dialog', { name: '工作区' }))
     expect(panel.getByRole('button', { name: /Review model releases/ })).toBeVisible()
-    expect(panel.getByText('1 个运行中')).toBeVisible()
+    expect(panel.getByText('1 running')).toBeVisible()
     expect(panel.queryByText('Other conversation agent')).not.toBeInTheDocument()
 
     view.rerender(<WorkspaceActionsMenu {...props} conversationMessages={[
       { id: 'answer', role: 'assistant', content: '', timestamp: 1,
         tool_calls: [{ ...live, status: 'success', result_preview: 'Release notes verified' }] },
     ]} />)
-    expect(panel.queryByText('1 个运行中')).not.toBeInTheDocument()
+    expect(panel.queryByText('1 running')).not.toBeInTheDocument()
     act(() => resetStream())
     expect(panel.getByText('Review model releases')).not.toBeVisible()
-    fireEvent.click(panel.getByText(/已结束/))
+    fireEvent.click(panel.getByText(/^Finished ·/))
     expect(panel.getByText('Review model releases')).toBeVisible()
     fireEvent.click(panel.getByRole('button', { name: /Review model releases/ }))
     const details = screen.getByRole('dialog', { name: 'Review model releases' })
@@ -428,7 +428,7 @@ describe('WorkspaceActionsMenu', () => {
   it('shows running tasks with a count badge', () => {
     mocks.tasks = [runningTask]
     const panel = openPanel()
-    expect(within(panel).getByLabelText('1 个后台任务运行中')).toHaveTextContent('1')
+    expect(within(panel).getByLabelText('1 background tasks running')).toHaveTextContent('1')
   })
 
   it('shows task names and progress directly, folds finished tasks, and opens the task panel', () => {
@@ -440,7 +440,7 @@ describe('WorkspaceActionsMenu', () => {
     expect(within(panel).getByText('Building the frontend')).toBeVisible()
     expect(within(panel).getByText('1m12s')).toBeVisible()
     expect(within(panel).getByText('Old build')).not.toBeVisible()
-    fireEvent.click(within(panel).getByText(/已结束/))
+    fireEvent.click(within(panel).getByText(/^Finished ·/))
     expect(within(panel).getByText('Old build')).toBeVisible()
     expect(within(panel).queryByText('16m39s')).not.toBeInTheDocument()
     fireEvent.click(within(panel).getByRole('button', { name: /npm run build.*Building the frontend/ }))

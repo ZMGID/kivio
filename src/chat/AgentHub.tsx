@@ -18,17 +18,17 @@ import './AgentHub.css'
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 
-const lifecycleLabels = new Map<string, [string, string]>([
-  ['turn_start', ['开始执行', 'Run started']],
-  ['turn_end', ['运行结束', 'Run ended']],
-  ['completed', ['已完成', 'Completed']],
-  ['failed', ['失败', 'Failed']],
-  ['aborted', ['已停止', 'Stopped']],
-  ['compaction', ['压缩上下文', 'Context compacted']],
+const lifecycleLabels = new Map<string, string>([
+  ['turn_start', 'Run started'],
+  ['turn_end', 'Run ended'],
+  ['completed', 'Completed'],
+  ['failed', 'Failed'],
+  ['aborted', 'Stopped'],
+  ['compaction', 'Context compacted'],
 ])
 
-function lifecycleLabel(status: string, zh: boolean) {
-  return lifecycleLabels.get(status)?.[zh ? 0 : 1]
+function lifecycleLabel(status: string) {
+  return lifecycleLabels.get(status)
 }
 
 export function DelegationTaskListRow({ child, conversationId, onOpenConversation }: {
@@ -42,7 +42,7 @@ export function DelegationTaskListRow({ child, conversationId, onOpenConversatio
   const openConversation = remote ? undefined : onOpenConversation
   const title = child.title || (zh ? '委派任务' : 'Delegated task')
   const detail = child.error || child.activity
-  const label = delegationStatusLabel(child.status, zh, child.waitingForInput, remote)
+  const label = delegationStatusLabel(child.status, child.waitingForInput, remote)
   const status = child.waitingForInput ? 'waiting_for_input' : child.status
   const stop = async () => {
     setStopping(true)
@@ -56,7 +56,7 @@ export function DelegationTaskListRow({ child, conversationId, onOpenConversatio
       <span className="truncate font-medium">{title}</span>
       {detail && <span className="truncate text-[11px] text-[var(--text-muted)]">{detail}</span>}
     </span>
-    <AgentStatus state={status} label={label} zh={zh} />
+    <AgentStatus state={status} label={label} />
     {openConversation && <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />}
   </>
   return <div className="group/agent flex items-center">
@@ -92,7 +92,7 @@ export function SubagentTaskList({ conversationId, roster, delegated = [], onOpe
   const agentRow = (agent: SubagentView) => <button key={agent.id} type="button" className="kv-agent-list-row" onClick={() => requestDockSubagent({ conversationId, agentId: agent.id })}>
     <AgentAvatar agentId={agent.id} />
     <span className="min-w-0 flex-1 truncate font-medium">{agent.displayName || agent.id}</span>
-    <AgentStatus state={displayStatus(agent)} zh={zh} />
+    <AgentStatus state={displayStatus(agent)} />
     <ChevronRight size={14} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
   </button>
   return <section className="kv-agent-task-list" aria-label={zh ? '子代理任务' : 'Subagent tasks'}>
@@ -102,14 +102,14 @@ export function SubagentTaskList({ conversationId, roster, delegated = [], onOpe
       {agents.length > 0 && <IconButton variant="ghost" aria-haspopup="dialog" label={zh ? '查看子代理活动' : 'View subagent activity'} onClick={() => setShowActivity(true)}><Activity size={15} /></IconButton>}
     </header>
     {active.length + activeDelegations.length > 0 && <section className="kv-agent-group">
-      <h4>{zh ? '进行中' : 'Active'}</h4>
+      <h4>Active</h4>
       {active.map(agentRow)}
       {activeDelegations.map(delegatedRow)}
     </section>}
     {finishedCount > 0 && <details className="kv-agent-group group/finished">
       <summary className="kv-agent-list-row list-none">
         <ChevronRight size={14} className="shrink-0 transition-transform group-open/finished:rotate-90" aria-hidden="true" />
-        {zh ? '已结束' : 'Finished'} · {finishedCount}
+        Finished · {finishedCount}
       </summary>
       {finished.map(agentRow)}
       {finishedDelegations.map(delegatedRow)}
@@ -177,7 +177,7 @@ export function SubagentSidebar({ target, onBack, conversationTitle }: { target:
       {onBack && <IconButton variant="ghost" label={zh ? '返回' : 'Back'} onClick={onBack}><ArrowLeft size={16} /></IconButton>}
       <h2 id={titleId} ref={title} tabIndex={-1} className="min-w-0 flex-1 truncate text-sm font-semibold">{selected?.displayName || agentId}</h2>
       {selected?.model && <span className="max-w-[45%] truncate text-xs text-[var(--text-muted)]" title={selected.model}>{selected.model}</span>}
-      {selected && <AgentStatus state={displayStatus(selected)} zh={zh} />}
+      {selected && <AgentStatus state={displayStatus(selected)} />}
     </header>
     {selected
       ? <AgentTranscript key={selected.generation} conversationId={conversationId} agent={selected} entryId={entryId}
@@ -243,7 +243,7 @@ function SubagentActivityList({ conversationId, roster, onSelect }: {
       {visible?.map(row => <button type="button" key={`${row.agentId}:${row.entryId}`} className="kv-agent-list-row" onClick={() => onSelect(row)}>
         <span className="min-w-0 flex-1">
           <span className="block truncate font-medium">{names.get(row.agentId) || row.agentId} · {labels[row.kind]}</span>
-          <span className="block truncate text-xs text-[var(--text-muted)]">{row.kind === 'lifecycle' ? lifecycleLabel(row.summary, zh) || row.summary : row.summary}</span>
+          <span className="block truncate text-xs text-[var(--text-muted)]">{row.kind === 'lifecycle' ? lifecycleLabel(row.summary) || row.summary : row.summary}</span>
         </span>
         {row.timestamp != null && <time className="shrink-0 text-xs text-[var(--text-muted)]">{new Date(row.timestamp).toLocaleTimeString()}</time>}
         <ChevronRight size={14} aria-hidden="true" />
@@ -276,7 +276,7 @@ function AgentTranscript({ conversationId, agent, entryId, origin }: {
   const follow = useRef(true)
   const anchor = useRef<HTMLElement>(null)
   const selected = entries.find(entry => entry.id === entryId)
-  const selectedLabel = selected && transcriptLifecycleLabel(selected, zh)
+  const selectedLabel = selected && transcriptLifecycleLabel(selected)
   const conversation = entries.filter(entry => isConversationMessage(entry) || transcriptTool(entry)
     || (entry === selected && (entry.role === 'irc' || selectedLabel)))
   const groups: [SubagentTranscriptEntry, ...SubagentTranscriptEntry[]][] = []
@@ -355,7 +355,7 @@ function AgentTranscript({ conversationId, agent, entryId, origin }: {
     })}
     {!error && (!loaded || (conversation.length === 0 && !assignment?.trim())) && <p role="status" className="text-sm text-[var(--text-muted)]">
       {!loaded ? zh ? '正在加载…' : 'Loading…'
-        : agent.status === 'running' ? zh ? '等待子代理回复…' : 'Waiting for a reply…'
+        : agent.status === 'running' ? 'Waiting for a reply…'
           : zh ? '暂无对话记录' : 'No conversation history'}
     </p>}
     {error && <div role="alert" className="space-y-2 py-3 text-xs"><p className="break-words">{error}</p>
@@ -370,12 +370,12 @@ function transcriptTool(entry: SubagentTranscriptEntry): string {
   return /^[\w:.-]+$/.test(name) ? name.replace(/^native__/, '') : ''
 }
 
-function transcriptLifecycleLabel(entry: SubagentTranscriptEntry, zh: boolean) {
-  if (entry.kind === 'compaction') return lifecycleLabel('compaction', zh)
+function transcriptLifecycleLabel(entry: SubagentTranscriptEntry) {
+  if (entry.kind === 'compaction') return lifecycleLabel('compaction')
   if (entry.kind !== 'notice') return
   const event = parsedRecord(entry.content)
-  if (event.type === 'turn_start') return lifecycleLabel('turn_start', zh)
+  if (event.type === 'turn_start') return lifecycleLabel('turn_start')
   if (event.type === 'turn_end') {
-    return lifecycleLabel(text(record(event.progress).status), zh) ?? lifecycleLabel('turn_end', zh)
+    return lifecycleLabel(text(record(event.progress).status)) ?? lifecycleLabel('turn_end')
   }
 }

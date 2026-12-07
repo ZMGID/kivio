@@ -566,7 +566,7 @@ describe('AskUserBlock', () => {
       questions: [RETRY_QUESTION],
       answers: { '0': { selected_option_ids: ['1'], custom_text: null } },
     })} />)
-    expect(screen.getByText('已回答')).toBeInTheDocument()
+    expect(screen.getByText('Answered')).toBeInTheDocument()
     expect(screen.getByText('立即重试')).toBeInTheDocument()
     expect(screen.queryByRole('option')).not.toBeInTheDocument()
   })

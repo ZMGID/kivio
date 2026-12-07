@@ -1,5 +1,5 @@
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useLang, useT, type Lang } from '../components/i18n'
+import { useT } from '../components/i18n'
 import { ChevronRight } from 'lucide-react'
 import { ChatDisclosureBody } from './ChatDisclosureBody'
 import { ReasoningPreviewContext } from './reasoningPreview'
@@ -19,20 +19,17 @@ type ReasoningBlockProps = {
   durationMs?: number | null
 }
 
-function formatThinkingDuration(durationMs: number | null | undefined, lang: Lang): string {
+function formatThinkingDuration(durationMs: number | null | undefined): string {
   if (durationMs == null || !Number.isFinite(durationMs) || durationMs <= 0) return ''
   const totalSeconds = Math.max(1, Math.round(durationMs / 1000))
-  const zh = lang === 'zh'
-  if (totalSeconds < 60) return zh ? `${totalSeconds} 秒` : `${totalSeconds}s`
+  if (totalSeconds < 60) return `${totalSeconds}s`
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
-  if (zh) return seconds > 0 ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分`
   return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`
 }
 
 export function ReasoningBlock({ reasoning: arrivedReasoning, defaultOpen = false, revealRequest, streaming = false, previewActive = streaming, onExpand, durationMs = null }: ReasoningBlockProps) {
   const t = useT()
-  const lang = useLang()
   // 思考写入时与正文同样按节奏显示新增文字。
   const reasoning = useRevealedText(arrivedReasoning, streaming)
   const collapsible = reasoning.trim().length > 0
@@ -126,7 +123,7 @@ export function ReasoningBlock({ reasoning: arrivedReasoning, defaultOpen = fals
 
   const titleClass =
     'mb-1 flex h-6 w-full min-w-0 items-center gap-2 text-left text-[12px] font-medium text-neutral-700 transition-colors'
-  const thinkingDuration = formatThinkingDuration(durationMs ?? liveDurationMs, lang)
+  const thinkingDuration = formatThinkingDuration(durationMs ?? liveDurationMs)
   const titleText = streaming ? t.chatMsgThinking : t.chatMsgThought
   const label = <span className="inline-flex shrink-0 items-baseline gap-1.5 whitespace-nowrap">
     <span className={streaming ? 'reasoning-shimmer-text' : undefined}>{titleText}</span>

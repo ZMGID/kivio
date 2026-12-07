@@ -864,7 +864,7 @@ export const SidebarBotsSection = memo(function SidebarBotsSection({
                               ) : isBotGenerating ? (
                                 <span
                                   className="inline-flex h-4 w-4 shrink-0 items-center justify-center"
-                                  aria-label={zh ? '运行中' : 'Running'}
+                                  aria-label="Running"
                                   title={zh ? '数字员工正在处理' : 'Bot is working'}
                                 >
                                   <span className="kv-bot-spin h-3 w-3 rounded-full border-[1.75px] border-emerald-500/30 border-t-emerald-500" />

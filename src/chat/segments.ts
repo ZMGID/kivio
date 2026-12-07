@@ -1431,55 +1431,59 @@ function meaningfulCategories(categories: ToolGroupCategory[]): ToolGroupCategor
  * n = 该类别下的工具数；部分类别不带数量。
  * Codex 风格：动词 + 数量 + 宾语，由调用方加「已/正在」前缀。
  */
+function counted(count: number, singular: string, plural = singular + 's'): string {
+  return `${count} ${count === 1 ? singular : plural}`
+}
+
 function categoryFragment(category: ToolGroupCategory, count: number, fileCountKnown = true): string {
   switch (category) {
     case 'read':
-      return fileCountKnown ? `读取 ${count} 个文件` : `读取 ${count} 次`
+      return fileCountKnown ? `Read ${counted(count, 'file')}` : counted(count, 'read')
     case 'fileWrite':
-      return fileCountKnown ? `编辑 ${count} 个文件` : `编辑 ${count} 次`
+      return fileCountKnown ? `Edit ${counted(count, 'file')}` : counted(count, 'edit')
     case 'runCommand':
-      return `执行 ${count} 条命令`
+      return `Run ${counted(count, 'command')}`
     case 'webFetch':
-      return `读取 ${count} 个网页`
+      return `Read ${counted(count, 'web page')}`
     case 'listDir':
-      return `浏览 ${count} 个目录`
+      return `Browse ${counted(count, 'directory', 'directories')}`
     case 'fileOps':
-      return `处理 ${count} 个文件`
+      return `Process ${counted(count, 'file')}`
     case 'codeSearch':
-      return '搜索代码'
+      return 'Search code'
     case 'webSearch':
-      return '搜索网络'
+      return 'Search the web'
     case 'xSearch':
-      return '搜索 X'
+      return 'Search X'
     case 'knowledge':
-      return '检索知识库'
+      return 'Search the knowledge base'
     case 'globFiles':
-      return '查找文件'
+      return 'Find files'
     case 'todo':
-      return '更新任务清单'
+      return 'Update the task list'
     case 'schedule':
-      return '定时与等待'
+      return 'Schedule and wait'
     case 'automation':
-      return '运行自动化'
+      return 'Run automation'
     case 'advisor':
-      return '咨询顾问'
+      return 'Consult an advisor'
     case 'config':
-      return '配置 Kivio'
+      return 'Configure Kivio'
     case 'memory':
-      return '检索记忆'
+      return 'Search memory'
     case 'subAgent':
-      return '调度 Subagent'
+      return 'Delegate to subagents'
     case 'skill':
-      return '运行技能'
+      return 'Run skills'
     case 'image':
-      return '处理图像'
+      return 'Process images'
     case 'notion':
-      return '检索 Notion'
+      return 'Search Notion'
     case 'mcp':
-      return '调用 MCP 工具'
+      return 'Call MCP tools'
     case 'other':
     default:
-      return '工具调用'
+      return 'Tool calls'
   }
 }
 
@@ -1534,9 +1538,10 @@ export function summarizeToolGroup(
   // 选出本组的「动作片段」数组（不带时态前缀）。
   const fragments = buildGroupFragments(categories, meaningful, matchedTools, toolSegments.length, stepCount)
 
-  let text = running ? `正在${fragments.join('和')}…` : fragments.join('和')
+  let text = fragments.join(' · ')
+  if (running) text = `Running · ${text}…`
   // 失败不进摘要：外部 CLI 的探查命令经常非零退出，「N 项失败」只是噪音。
-  if (stopped > 0) text += `，${stopped} 项已停止`
+  if (stopped > 0) text += ` · ${stopped} stopped`
 
   return {
     text,
@@ -1564,8 +1569,8 @@ function buildGroupFragments(
   toolSegmentCount: number,
   stepCount: number,
 ): string[] {
-  if (toolSegmentCount === 0) return ['思考']
-  if (meaningful.length === 0) return [`调用 ${stepCount} 次工具`]
+  if (toolSegmentCount === 0) return ['Reasoning']
+  if (meaningful.length === 0) return [counted(stepCount, 'tool call')]
   const selected = [
     ...(['fileWrite', 'runCommand'] as ToolGroupCategory[]).filter((category) => meaningful.includes(category)),
     ...meaningful.filter((category) => category !== 'fileWrite' && category !== 'runCommand'),
@@ -1595,13 +1600,13 @@ function buildGroupFragments(
       )
       if (serverNames.size === 1) {
         const [only] = serverNames
-        return `使用 ${only} 集成`
+        return `Use the ${only} integration`
       }
       return categoryFragment(category, categoryTools.length)
     }
     return categoryFragment(category, categoryTools.length)
   })
   const remaining = toolSegmentCount - categories.filter((category) => selected.includes(category)).length
-  if (remaining > 0) fragments.push(`其他 ${remaining} 项操作`)
+  if (remaining > 0) fragments.push(counted(remaining, 'other action'))
   return fragments
 }

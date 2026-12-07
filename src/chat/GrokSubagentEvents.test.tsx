@@ -13,9 +13,9 @@ it('shows the elapsed time from live and stored tool timestamps in Unix seconds'
       arguments: { provider: 'grok', description: '检查耗时' }, startedAt: now - 12,
     }
     const { rerender } = render(<ToolCallBlock toolCall={call} />)
-    expect(screen.getByText('12 秒')).toBeVisible()
+    expect(screen.getByText('12s')).toBeVisible()
     rerender(<ToolCallBlock toolCall={{ ...call, startedAt: undefined, started_at: now - 12, completed_at: now - 2, status: 'success' }} />)
-    expect(screen.getByText('10 秒')).toBeVisible()
+    expect(screen.getByText('10s')).toBeVisible()
   } finally {
     clock.mockRestore()
   }
@@ -32,14 +32,14 @@ it('shows a Grok subagent on the shared timeline and opens its result', () => {
   }
   expect(lifecycleSubagentProvider(call)).toBe('grok')
   const { rerender } = render(<ToolCallBlock toolCall={call} />)
-  const row = screen.getByRole('button', { name: '检查架构 运行中' })
+  const row = screen.getByRole('button', { name: '检查架构 Running' })
   expect(within(row).getByTitle('grok').querySelector('.agent-icon')).toHaveStyle({ maskImage: 'url("/agent-icons/grok.svg")' })
   fireEvent.click(row)
   const dialog = within(screen.getByRole('dialog'))
   expect(dialog.getByText('梳理项目入口')).toBeVisible()
   expect(dialog.getByText('读取目录')).toBeVisible()
   rerender(<ToolCallBlock toolCall={{ ...call, status: 'success', result_preview: '找到三个入口' }} />)
-  expect(screen.getByRole('button', { name: '检查架构 已完成' })).toBe(row)
+  expect(screen.getByRole('button', { name: '检查架构 Completed' })).toBe(row)
   expect(dialog.getByText('找到三个入口')).toBeVisible()
 })
 
@@ -52,7 +52,7 @@ it('recognizes saved Grok spawn receipts without presenting output polling as a 
   }
   expect(lifecycleSubagentProvider(call)).toBe('grok')
   render(<ToolCallBlock toolCall={call} />)
-  expect(screen.getByRole('button', { name: '检查历史 状态未知' })).toBeVisible()
+  expect(screen.getByRole('button', { name: '检查历史 Unknown status' })).toBeVisible()
   expect(lifecycleSubagentProvider({ ...call, name: 'get_command_or_subagent_output', arguments: {
     sessionUpdate: 'tool_call', _meta: { 'x.ai/tool': { name: 'get_command_or_subagent_output', kind: 'background_task_action', namespace: 'grok_build' } },
   } })).toBeNull()

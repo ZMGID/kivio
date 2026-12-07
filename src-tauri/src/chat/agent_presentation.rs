@@ -415,25 +415,21 @@ fn tool_draft_structured_content(name: &str, phase: &str, argument_chars: usize)
 }
 
 fn tool_draft_preview(name: &str, phase: &str, argument_chars: usize) -> String {
-    if name == "present_artifacts" {
-        return if phase == "arguments_ready" {
-            "工具参数已生成，等待调用…".to_string()
-        } else {
-            "正在展示文件…".to_string()
-        };
-    }
     if phase == "arguments_ready" {
-        return "工具参数已生成，等待调用…".to_string();
+        return "Arguments ready, waiting to run…".to_string();
+    }
+    if name == "present_artifacts" {
+        return "Presenting files…".to_string();
     }
     let prefix = match name {
-        "write" => "正在生成文件内容",
-        "edit" => "正在生成编辑参数",
-        _ => "正在生成工具参数",
+        "write" => "Generating file content",
+        "edit" => "Generating edit arguments",
+        _ => "Generating tool arguments",
     };
     if argument_chars == 0 {
         format!("{prefix}…")
     } else {
-        format!("{prefix}…已收到 {} 字符", format_count(argument_chars))
+        format!("{prefix}… {} characters received", format_count(argument_chars))
     }
 }
 
@@ -494,10 +490,10 @@ mod tests {
             assert_eq!(pending.span_id.as_deref(), Some("tool_round_2_call"));
             let preview = pending.result_preview.unwrap();
             if name == "write" {
-                assert!(preview.contains("正在生成文件内容"));
+                assert!(preview.contains("Generating file content"));
             } else {
-                assert!(preview.contains("正在展示文件"));
-                assert!(!preview.contains("已收到"));
+                assert!(preview.contains("Presenting files"));
+                assert!(!preview.contains("characters received"));
             }
             call.status = AgentToolStatus::Error;
             let failed = project_tool(&call, Some("run"));
@@ -512,7 +508,7 @@ mod tests {
             call.status = AgentToolStatus::Pending;
             call.draft.as_mut().unwrap().complete = true;
             let ready = project_tool(&call, Some("run"));
-            assert!(ready.result_preview.unwrap().contains("工具参数已生成"));
+            assert!(ready.result_preview.unwrap().contains("Arguments ready"));
             assert_eq!(ready.arguments, call.arguments);
             let block = ContentBlock {
                 id: 1002,
@@ -561,7 +557,7 @@ mod tests {
             .result_preview
             .as_deref()
             .unwrap()
-            .contains("正在生成工具参数"));
+            .contains("Generating tool arguments"));
 
         call.arguments =
             r#"{"path":"tool://delegate_task","content":"{\"agent\":\"codex\",\"task\":\"Check CI\"}"}"#

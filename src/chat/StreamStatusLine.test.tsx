@@ -137,24 +137,23 @@ describe('StreamStatusLine', () => {
     patchSnapshot({ streaming: true, startedAt: Date.now(), toolCalls: [wait, { ...wait, id: 'second' }] })
     render(<StreamStatusLine active lang="zh" />)
     expect(screen.getByText('0s')).toBeVisible()
-    expect(screen.getByRole('status')).toHaveTextContent('等待任务结果')
+    expect(screen.getByRole('status')).toHaveTextContent('Waiting for task results')
     expect(screen.getByRole('status')).toHaveClass('sr-only')
     patchSnapshot({ toolCalls: [{ ...wait, status: 'completed' }] })
     act(() => { vi.advanceTimersByTime(250) })
-    expect(screen.queryByText(/等待任务结果/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for task results/)).not.toBeInTheDocument()
   })
 
   it('shows a native Antigravity timer as waiting and counts only active tools', () => {
     const timer = { ...tool('Running schedule', 'running'), source: 'external_cli' }
     patchSnapshot({ startedAt: Date.now(), toolCalls: [timer] })
     render(<StreamStatusLine active lang="zh" />)
-    // 中文界面必须用中文词条（之前 zh 误 spread 了英文 labels）。
-    expect(screen.getByText('0s · 等待定时唤醒')).toBeVisible()
+    expect(screen.getByText('0s · Waiting for scheduled wake')).toBeVisible()
     expect(screen.getByTestId('blob')).toHaveAttribute('data-mood', 'wait')
 
     patchSnapshot({ toolCalls: [{ ...timer, status: 'success' }, tool('run_command', 'running')] })
     act(() => { vi.advanceTimersByTime(250) })
-    expect(screen.queryByText(/等待定时唤醒/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for scheduled wake/)).not.toBeInTheDocument()
     expect(screen.getByText(/1 running/)).toBeVisible()
   })
 
@@ -178,18 +177,18 @@ describe('StreamStatusLine', () => {
     }
     const { rerender } = render(<Status active={false} />)
     await act(async () => {})
-    expect(screen.getByRole('status')).toHaveTextContent('等待任务结果 · Esc 停止等待')
+    expect(screen.getByRole('status')).toHaveTextContent('Waiting for task results · Esc 停止等待')
     expect(screen.getByRole('status')).toHaveClass('sr-only')
     expect(screen.getByTestId('blob').dataset.mood).toBe('wait')
     waiting.mockResolvedValue(false)
     await act(async () => activity('other'))
-    expect(screen.getByText(/等待任务结果/)).toBeInTheDocument()
+    expect(screen.getByText(/Waiting for task results/)).toBeInTheDocument()
     await act(async () => activity('first'))
-    expect(screen.queryByText(/等待任务结果/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for task results/)).not.toBeInTheDocument()
     waiting.mockResolvedValue(true)
     await act(async () => activity('first'))
     rerender(<Status active />)
-    expect(screen.queryByText(/等待任务结果/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Waiting for task results/)).not.toBeInTheDocument()
   })
 
   it('ends idle waiting for the current conversation', async () => {

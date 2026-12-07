@@ -43,29 +43,29 @@ afterEach(() => { vi.useRealTimers() })
 
 describe('subagent tasks', () => {
   it('keeps running agents visible and folds finished agents without showing dormancy labels', () => {
-    roster = { agents: [agent('Active', { status: 'running' }), agent('Finished', { status: 'parked' })], runningCount: 1 }
+    roster = { agents: [agent('Scout', { status: 'running' }), agent('Reviewer', { status: 'parked' })], runningCount: 1 }
     const view = render(<SubagentTaskList conversationId="root" roster={roster} />)
-    expect(screen.getByText('Active')).toBeVisible()
-    expect(screen.getByText('Finished')).not.toBeVisible()
+    expect(screen.getByText('Scout')).toBeVisible()
+    expect(screen.getByText('Reviewer')).not.toBeVisible()
     expect(screen.queryByText('已休眠')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByText(/已结束/))
-    expect(screen.getByText('Finished')).toBeVisible()
-    roster = { agents: [agent('Active', { status: 'idle' }), agent('Finished', { status: 'parked' })], runningCount: 0 }
+    fireEvent.click(screen.getByText(/Finished/))
+    expect(screen.getByText('Reviewer')).toBeVisible()
+    roster = { agents: [agent('Scout', { status: 'idle' }), agent('Reviewer', { status: 'parked' })], runningCount: 0 }
     view.rerender(<SubagentTaskList conversationId="root" roster={roster} />)
-    expect(screen.queryByText('运行中')).not.toBeInTheDocument()
+    expect(screen.queryByText('Running')).not.toBeInTheDocument()
   })
 
   it('automatically moves a finished agent into the folded group and shows it again when resumed', () => {
-    roster = { agents: [agent('Active', { status: 'running' })], runningCount: 1 }
+    roster = { agents: [agent('Scout', { status: 'running' })], runningCount: 1 }
     const view = render(<SubagentTaskList conversationId="root" roster={roster} />)
-    expect(screen.getByText('Active')).toBeVisible()
-    roster = { agents: [agent('Active', { status: 'idle' })], runningCount: 0 }
+    expect(screen.getByText('Scout')).toBeVisible()
+    roster = { agents: [agent('Scout', { status: 'idle' })], runningCount: 0 }
     view.rerender(<SubagentTaskList conversationId="root" roster={roster} />)
-    expect(screen.getByText('Active')).not.toBeVisible()
+    expect(screen.getByText('Scout')).not.toBeVisible()
     expect(screen.queryByText(/已休眠|可继续/)).not.toBeInTheDocument()
-    roster = { agents: [agent('Active', { status: 'running' })], runningCount: 1 }
+    roster = { agents: [agent('Scout', { status: 'running' })], runningCount: 1 }
     view.rerender(<SubagentTaskList conversationId="root" roster={roster} />)
-    expect(screen.getByText('Active')).toBeVisible()
+    expect(screen.getByText('Scout')).toBeVisible()
   })
 
   it('folds consecutive tool calls into Work while keeping replies visible', async () => {
@@ -139,7 +139,7 @@ describe('subagent tasks', () => {
     expect(sidebar.queryByRole('button', { name: /诊断|发送|恢复/ })).not.toBeInTheDocument()
   })
 
-  it.each([['irc', /Selected peer message/], ['run-start', /开始执行/]])(
+  it.each([['irc', /Selected peer message/], ['run-start', /Run started/]])(
     'focuses the activity %s on demand without adding other hidden records',
     async (entryId, label) => {
       render(<SubagentSidebar target={{ conversationId: 'root', agentId: 'worker', entryId }} />)

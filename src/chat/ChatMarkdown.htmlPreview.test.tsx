@@ -28,7 +28,7 @@ describe('HTML 预览挂载时机', () => {
     const { container, rerender, getByRole } = render(streaming(block('<p>a</p>')))
     expect(container.querySelector('iframe')).toBeNull()
     expect(container.querySelector('pre')).toBeNull()
-    expect(getByRole('status')).toHaveTextContent('正在生成页面')
+    expect(getByRole('status')).toHaveTextContent('Generating page')
 
     rerender(streaming(block('<p>ab</p>')))
     act(() => void vi.advanceTimersByTime(400))

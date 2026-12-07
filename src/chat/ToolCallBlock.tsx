@@ -1937,7 +1937,7 @@ export function ToolCallCluster({
           {open ? t.chatToolActivitiesCount.replace('{n}', String(activityCount ?? segments.length)) :
             showReasoning ? (messageStreaming && latestReasoning?.streaming ? t.chatMsgThinking : t.chatMsgThought) :
               messageStreaming && currentTool ? (imageRead
-                ? fill(activeTool ? t.chatViewingImages : t.chatViewedImages, 'n', imageReadCount(currentTool))
+                ? imageReadStatus(Boolean(activeTool), imageReadCount(currentTool))
                 : getToolName(t, currentTool)) : summary.text}
         </span>
         {reasoningPreview && (
@@ -2272,8 +2272,11 @@ function ImageReadThumb({ item, conversationId }: { item: ImageReadItem; convers
   )
 }
 
+function imageReadStatus(running: boolean, count: number) {
+  return `${running ? 'Viewing' : 'Viewed'} ${count} ${count === 1 ? 'image' : 'images'}`
+}
+
 export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = false }: { toolCalls: ToolCallRecord[]; conversationId?: string | null; defaultOpen?: boolean }) {
-  const t = useT()
   const [open, setOpen] = useWorkDisclosure('images', toolCalls[0] && toolRecordId(toolCalls[0]), defaultOpen)
   const items = useMemo(() => collectImageReadItems(toolCalls), [toolCalls])
   // Count the same deduplicated images as the thumbnails, not read operations.
@@ -2284,7 +2287,7 @@ export function ImageReadCluster({ toolCalls, conversationId, defaultOpen = fals
     const status = normalizeToolCallStatus(toolCall.status)
     return status === 'running' || status === 'pending'
   })
-  const label = (running ? t.chatViewingImages : t.chatViewedImages).replace('{n}', String(Math.max(1, count)))
+  const label = imageReadStatus(running, Math.max(1, count))
 
   return (
     <div className="not-prose mb-1 text-[12px] leading-5 text-neutral-500">

@@ -34,7 +34,7 @@ describe('tool activity in the message timeline', () => {
       tool_calls: [{ ...command, status: 'completed', result_preview: 'Tests passed' }, read],
       segments: [...pending.segments!, { id: 'final', kind: 'text', phase: 'synthesis', order: 2, text: 'Done' }],
     }} />)
-    const work = screen.getByRole('button', { name: /^已工作/ })
+    const work = screen.getByRole('button', { name: /^Worked/ })
     expect(work).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByText('Tests passed')).not.toBeInTheDocument()
     fireEvent.click(work)
@@ -52,10 +52,10 @@ describe('tool activity in the message timeline', () => {
       tool_calls: [pending.tool_calls![0], { ...command, status: 'cancelled' }],
       segments: [...pending.segments!, { id: 'final', kind: 'text', phase: 'synthesis', order: 2, text: 'Unable to finish' }],
     }} />)
-    const work = screen.getByRole('button', { name: /^已工作/ })
+    const work = screen.getByRole('button', { name: /^Worked/ })
     expect(work).toHaveAttribute('aria-expanded', 'false')
     expect(within(work).queryByText(/失败/)).toBeNull()
-    expect(within(work).getByText('1 项已停止或跳过')).toBeVisible()
+    expect(within(work).getByText('1 stopped or skipped')).toBeVisible()
     expect(screen.getByText('Unable to finish')).toBeVisible()
   })
 
@@ -68,14 +68,14 @@ describe('tool activity in the message timeline', () => {
     const segments = message([...reads, last]).segments!
     segments.splice(128, 0, { id: 'boundary', kind: 'text', phase: 'tool_loop', order: 127.5, text: 'Moving on' })
     const { container } = render(<MessageBubble message={message([...reads, last], segments)} />)
-    fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
     const first = activityButton(container)
     const second = activityButton(container, 1)
-    expect(first).toHaveTextContent('读取 8 个文件，1 项已停止')
+    expect(first).toHaveTextContent('Read 8 files · 1 stopped')
     expect(first).not.toHaveTextContent('失败')
-    expect(second).toHaveTextContent('执行 1 条命令')
+    expect(second).toHaveTextContent('Run 1 command')
     expect(second).not.toHaveTextContent('失败')
-    expect(second).not.toHaveTextContent('已停止')
+    expect(second).not.toHaveTextContent('stopped')
   })
 
   it('keeps unanswered questions and permissions visible when Work is closed', () => {
@@ -84,8 +84,8 @@ describe('tool activity in the message timeline', () => {
     } }
     const permission: ToolCallRecord = { id: 'permit', name: 'deploy', status: 'pending', requires_confirmation: true }
     render(<MessageBubble message={message([read, question, permission, command])} messageStreaming />)
-    fireEvent.click(screen.getByRole('button', { name: /^正在工作/ }))
-    expect(screen.getByText('等待你回答（在下方面板里选）')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /^Working/ }))
+    expect(screen.getByText('Waiting for your answer (choose in the panel below)')).toBeVisible()
     expect(screen.getByText('deploy')).toBeVisible()
     expect(screen.getByText('deploy').closest('[data-tool-call-cluster]')).toBeNull()
   })
@@ -101,7 +101,7 @@ describe('tool activity in the message timeline', () => {
     const { container } = render(<MessageBubble message={message([read, task, wait, external, externalMessage, mcpTask, command])} messageStreaming />)
     expect(screen.queryByRole('button', { name: 'Research 已派工' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /等待子代理/ })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'CLI research 运行中' }).closest('[data-tool-call-cluster]')).toBeNull()
+    expect(screen.getByRole('button', { name: 'CLI research Running' }).closest('[data-tool-call-cluster]')).toBeNull()
     expect(screen.getByText('SendMessage').closest('[data-tool-call-cluster]')).toBeNull()
     expect(container.querySelectorAll('[data-tool-call-cluster]')).toHaveLength(2)
   })

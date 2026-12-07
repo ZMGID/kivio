@@ -17,11 +17,11 @@ import './AgentHub.css'
 type AgentRow = { id: string; name: string; role: string; model: string; jobId: string; progress: Record<string, unknown>; result: Record<string, unknown>; index: number }
 const arrayRecords = (value: unknown) => Array.isArray(value) ? value.map(record) : []
 
-const lifecycleLabels: Record<SubagentTimelineStatus, [string, string]> = {
-  started: ['开始工作', 'started working'],
-  completed: ['已完成', 'completed'],
-  failed: ['失败', 'failed'],
-  interrupted: ['已中断', 'was interrupted'],
+const lifecycleLabels: Record<SubagentTimelineStatus, string> = {
+  started: 'started working',
+  completed: 'completed',
+  failed: 'failed',
+  interrupted: 'was interrupted',
 }
 
 export function SubagentLifecycleEvent({ event, parallel, conversationId, live = false }: {
@@ -30,8 +30,7 @@ export function SubagentLifecycleEvent({ event, parallel, conversationId, live =
   conversationId?: string | null
   live?: boolean
 }) {
-  const zh = useLang() === 'zh'
-  const action = lifecycleLabels[event.status][zh ? 0 : 1]
+  const action = lifecycleLabels[event.status]
   const label = `${event.name || event.agentId} ${action}`
   const className = `not-prose kv-agent-event${live ? ' chat-motion-bubble-in' : ''}`
   const open = conversationId
@@ -47,7 +46,7 @@ export function SubagentLifecycleEvent({ event, parallel, conversationId, live =
         {agents.map((agent, index) => {
           const name = agent.name || agent.agentId
           return <Fragment key={agent.agentId}>
-            {index > 0 && (index === agents.length - 1 ? (zh ? '和' : ' and ') : (zh ? '、' : ', '))}
+            {index > 0 && (index === agents.length - 1 ? ' and ' : ', ')}
             {open ? <button type="button" className="kv-agent-event-link max-w-full align-baseline"
               aria-label={`${name} ${action}`}
               onClick={() => open(agent.agentId)}>{name}</button> : name}
@@ -127,10 +126,10 @@ export function SubagentTimelineEvents({ toolCall, conversationId }: { toolCall:
       && (!resultStatus || ['pending', 'queued', 'running'].includes(resultStatus))
     if (timelineAgentIds.has(row.id) && !recoveredInterruption) return []
     const state = recoveredInterruption ? 'aborted' : resultStatus || text(row.progress.status)
-    const action = state === 'running' ? t('开始工作', 'started working')
-      : state === 'completed' ? t('已完成', 'completed')
-        : state === 'failed' || state === 'error' ? t('失败', 'failed')
-          : state === 'aborted' || state === 'cancelled' ? t('已中断', 'was interrupted') : ''
+    const action = state === 'running' ? lifecycleLabels.started
+      : state === 'completed' ? lifecycleLabels.completed
+        : state === 'failed' || state === 'error' ? lifecycleLabels.failed
+          : state === 'aborted' || state === 'cancelled' ? lifecycleLabels.interrupted : ''
     return action ? [{ id: row.id, key: row.id || row.index, name: row.name || t('子代理', 'Subagent'), action }] : []
   })
   // A batch rejected before any subagent started is the model's to retry, not a timeline event;
@@ -168,7 +167,7 @@ export function SubagentTimelineEvents({ toolCall, conversationId }: { toolCall:
           const output = text(row.result.output) || text(row.result.result)
           const name = row.name || t('子代理', 'Subagent')
           return <article className="kv-agent-answer" key={row.id || row.index}>
-            <h4>{name}<AgentStatus state={text(row.result.status) || text(row.progress.status)} zh={zh} /></h4>
+            <h4>{name}<AgentStatus state={text(row.result.status) || text(row.progress.status)} /></h4>
             {(row.model || text(row.progress.model) || row.role) && <p className="break-words text-xs text-[var(--text-muted)]">{[row.role, row.model || text(row.progress.model)].filter(Boolean).join(' · ')}</p>}
             <AgentProgress value={row.progress} expanded={!output} zh={zh} />
             {row.jobId && <p className="break-all text-xs text-[var(--text-muted)]">{t('任务', 'Job')}: {row.jobId}</p>}

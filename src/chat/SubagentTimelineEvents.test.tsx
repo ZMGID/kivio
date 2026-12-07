@@ -17,19 +17,19 @@ it('shows a resumed Claude subagent through its new result without converting or
     arguments: { to: 'child', message: 'Review the second change' },
   }
   const { rerender } = render(<ToolCallBlock toolCall={call} />)
-  expect(screen.queryByRole('button', { name: /运行中/ })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: /Running/ })).not.toBeInTheDocument()
   const resumed: ToolCallRecord = { ...call,
     structured_content: { resumedSubagent: { taskId: 'child', name: 'Reviewer' } },
   }
   rerender(<ToolCallBlock toolCall={resumed} />)
-  fireEvent.click(screen.getByRole('button', { name: 'Reviewer 运行中' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Reviewer Running' }))
   expect(receiptDialog().getByText('Review the second change')).toBeVisible()
   const completed = mergeSubagentProgress(resumed, {
     parentConversationId: 'conv', parentRunId: 'run', parentToolCallId: 'send',
     taskId: 'child', name: 'Reviewer', depth: 1, status: 'completed', preview: 'The "resumedAgentId" field is correct',
   })
   rerender(<ToolCallBlock toolCall={completed} />)
-  expect(screen.getByRole('button', { name: 'Reviewer 已完成' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Reviewer Completed' })).toBeVisible()
   expect(receiptDialog().getByText('The "resumedAgentId" field is correct')).toBeVisible()
 })
 
@@ -39,10 +39,10 @@ it('explains missing historical results without claiming the child is running or
     arguments: { description: 'Old worker', prompt: 'Inspect source' },
     result_preview: 'Async agent launched successfully. agentId: old-child',
   }} />)
-  fireEvent.click(screen.getByRole('button', { name: 'Old worker 状态未知' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Old worker Unknown status' }))
   expect(receiptDialog().getByText('此记录只有派发回执，子代理的最终状态未知。')).toBeVisible()
-  expect(receiptDialog().queryByText(/运行中|已完成|Async agent launched/)).not.toBeInTheDocument()
-  expect(screen.queryByRole('button', { name: 'Old worker 已完成' })).not.toBeInTheDocument()
+  expect(receiptDialog().queryByText(/Running|Completed|Async agent launched/)).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Old worker completed' })).not.toBeInTheDocument()
 })
 
 it('keeps dispatch placeholders out of the timeline before and after admission', () => {
@@ -80,9 +80,9 @@ it('keeps both agents live after asynchronous task admission and displays their 
   expect(second.status).toBe('success')
   expect(second.result_preview).toBe('Two agents scheduled')
   const { rerender } = render(<ToolCallBlock toolCall={second} />)
-  expect(screen.getByRole('button', { name: 'Alpha 开始工作' })).toBeVisible()
-  expect(screen.getByRole('button', { name: 'Beta 开始工作' })).toBeVisible()
-  fireEvent.click(screen.getByRole('button', { name: 'Alpha 开始工作' }))
+  expect(screen.getByRole('button', { name: 'Alpha started working' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Beta started working' })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Alpha started working' }))
   expect(screen.getByText('read A')).toBeVisible()
   expect(screen.getByText('Checking A')).toBeVisible()
   expect(screen.getByText('read B')).toBeVisible()
@@ -92,8 +92,8 @@ it('keeps both agents live after asynchronous task admission and displays their 
 
   const completed = mergeSubagentProgress(second, { ...event, taskId: 'alpha', name: 'Alpha', status: 'completed', preview: 'Alpha result' })
   rerender(<ToolCallBlock toolCall={completed} />)
-  expect(screen.getByRole('button', { name: 'Beta 开始工作' })).toBeVisible()
-  expect(receiptDialog().getByText('已完成')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Beta started working' })).toBeVisible()
+  expect(receiptDialog().getByText('Completed')).toBeVisible()
   expect(screen.getByText('Alpha result')).toBeVisible()
   expect(screen.getByText('Checking B')).toBeVisible()
 })
@@ -105,8 +105,8 @@ it('keeps progress visible if it arrives before the task receipt', () => {
     taskId: 'worker', name: 'Worker', depth: 1, status: 'running', preview: 'Inspecting',
   })
   const { rerender } = render(<ToolCallBlock toolCall={progress} />)
-  expect(screen.getByRole('button', { name: 'Worker 开始工作' })).toBeVisible()
-  fireEvent.click(screen.getByRole('button', { name: 'Worker 开始工作' }))
+  expect(screen.getByRole('button', { name: 'Worker started working' })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Worker started working' }))
   expect(receiptDialog().getByText('Worker')).toBeVisible()
   expect(screen.getByText('Inspecting')).toBeVisible()
   const admitted = mergeToolRecord(progress, { ...pending, status: 'success', result_preview: 'Spawned',
@@ -135,11 +135,11 @@ it('distinguishes failed and aborted children from successful scheduling', () =>
         b: { status: 'aborted', preview: 'Cancelled work' },
       } },
   }} />)
-  expect(screen.getByRole('button', { name: 'First 失败' })).toBeVisible()
-  expect(screen.getByRole('button', { name: 'Second 已中断' })).toBeVisible()
-  fireEvent.click(screen.getByRole('button', { name: 'First 失败' }))
-  expect(receiptDialog().getByText('失败')).toBeVisible()
-  expect(receiptDialog().getByText('已中断')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'First failed' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Second was interrupted' })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'First failed' }))
+  expect(receiptDialog().getByText('Failed')).toBeVisible()
+  expect(receiptDialog().getByText('Cancelled')).toBeVisible()
   expect(receiptDialog().getByText('Child error')).toBeVisible()
   expect(receiptDialog().getByText('Cancelled work')).toBeVisible()
 })
@@ -152,26 +152,26 @@ it('restores mixed inline and background results after reload without regressing
       agents: [
         { agentId: 'inline', name: 'Inline' },
         { agentId: 'background', name: 'Background', jobId: 'job-background' },
-        { agentId: 'cancelled', name: 'Cancelled', jobId: 'job-cancelled' },
+        { agentId: 'cancelled', name: 'Stopped worker', jobId: 'job-cancelled' },
       ],
       subagentProgressByTask: {
         inline: { taskId: 'inline', name: 'Inline', status: 'completed', preview: 'Inline final output' },
         background: { taskId: 'background', name: 'Background', status: 'failed', preview: 'Background failure' },
-        cancelled: { taskId: 'cancelled', name: 'Cancelled', status: 'aborted', preview: 'Cancelled by caller' },
+        cancelled: { taskId: 'cancelled', name: 'Stopped worker', status: 'aborted', preview: 'Cancelled by caller' },
       },
     },
   }
   const reloaded = JSON.parse(JSON.stringify(persisted)) as ToolCallRecord
   const { rerender } = render(<ToolCallBlock toolCall={reloaded} />)
-  expect(screen.getByRole('button', { name: 'Inline 已完成' })).toBeVisible()
-  const disclosure = screen.getByRole('button', { name: 'Inline 已完成' })
+  expect(screen.getByRole('button', { name: 'Inline completed' })).toBeVisible()
+  const disclosure = screen.getByRole('button', { name: 'Inline completed' })
   expect(disclosure).toHaveAttribute('aria-haspopup', 'dialog')
   fireEvent.click(disclosure)
   expect(screen.getByRole('dialog')).toBeVisible()
   expect(disclosure).not.toHaveAttribute('aria-expanded')
-  expect(receiptDialog().getByText('已完成')).toBeVisible()
-  expect(receiptDialog().getByText('失败')).toBeVisible()
-  expect(receiptDialog().getByText('已中断')).toBeVisible()
+  expect(receiptDialog().getByText('Completed')).toBeVisible()
+  expect(receiptDialog().getByText('Failed')).toBeVisible()
+  expect(receiptDialog().getByText('Cancelled')).toBeVisible()
   expect(screen.getByText('Inline final output')).toBeVisible()
   expect(receiptDialog().getByText('Background failure')).toBeVisible()
   expect(receiptDialog().getByText('Cancelled by caller')).toBeVisible()
@@ -183,7 +183,7 @@ it('restores mixed inline and background results after reload without regressing
     taskId: 'inline', name: 'Inline', depth: 1, status: 'running', preview: 'Stale output',
   })
   rerender(<ToolCallBlock toolCall={stale} />)
-  expect(screen.getByRole('button', { name: 'Inline 已完成' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Inline completed' })).toBeVisible()
   expect(screen.getByText('Inline final output')).toBeVisible()
   expect(screen.queryByText('Stale output')).toBeNull()
   expect(receiptDialog().getByText('Background failure')).toBeVisible()
@@ -205,9 +205,9 @@ it('merges receipt snapshots per child while retaining newer live progress and t
     },
   })
   const { rerender } = render(<ToolCallBlock toolCall={receipt} />)
-  expect(screen.getByRole('button', { name: 'B 开始工作' })).toBeVisible()
-  fireEvent.click(screen.getByRole('button', { name: 'A 已完成' }))
-  expect(receiptDialog().getByText('已完成')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'B started working' })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'A completed' }))
+  expect(receiptDialog().getByText('Completed')).toBeVisible()
   expect(screen.getByText('A final')).toBeVisible()
   expect(screen.getByText('B working')).toBeVisible()
   expect(screen.queryByText('A stale')).toBeNull()
@@ -224,8 +224,8 @@ it('merges receipt snapshots per child while retaining newer live progress and t
     },
   })
   rerender(<ToolCallBlock toolCall={finalReceipt} />)
-  expect(screen.getByRole('button', { name: 'A 已完成' })).toBeVisible()
-  expect(screen.getByRole('button', { name: 'B 已完成' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'A completed' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'B completed' })).toBeVisible()
   expect(screen.getByText('A final')).toBeVisible()
   expect(screen.queryByText('A stale terminal snapshot')).toBeNull()
   expect(screen.getByText('B final')).toBeVisible()
@@ -249,8 +249,8 @@ it('shows individual failures without duplicating them or exposing the raw task 
     structured_content: structured,
   }
   const { rerender } = render(<ToolCallBlock toolCall={tool} />)
-  expect(screen.getByRole('button', { name: 'Inline 失败' })).toBeVisible()
-  expect(screen.getByRole('button', { name: 'Background 开始工作' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Inline failed' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Background started working' })).toBeVisible()
   expect(screen.queryByText(/<task-result>/)).not.toBeInTheDocument()
 
   rerender(<ToolCallBlock toolCall={{ ...tool, structured_content: {
@@ -272,8 +272,8 @@ it('shows a recovered interruption alongside the existing started timeline', () 
     },
   }
   render(<ToolCallBlock toolCall={stored} />)
-  expect(screen.getByRole('button', { name: 'Interrupted 已中断' })).toBeVisible()
-  expect(screen.queryByRole('button', { name: 'Finished 已完成' })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Interrupted was interrupted' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Finished completed' })).not.toBeInTheDocument()
 })
 
 it('renders mixed inline results once while keeping rich asynchronous progress and current context separate', () => {
@@ -282,8 +282,8 @@ it('renders mixed inline results once while keeping rich asynchronous progress a
     results: [{ id: 'job-inline', agentId: 'inline', status: 'completed', result: 'Complete inline result' }],
     subagentProgressByTask: { inline: { status: 'completed', preview: 'Duplicate preview' }, async: { status: 'running', model: 'provider/model', requests: 3, toolCount: 7, tokens: 10000, contextTokens: 2000, contextWindow: 32000, durationMs: 1500, stage: 'Inspecting source', currentToolIntent: 'Read registry' } },
   } }} />)
-  expect(screen.getByRole('button', { name: 'Background 开始工作' })).toBeVisible()
-  fireEvent.click(screen.getByRole('button', { name: 'Inline 已完成' }))
+  expect(screen.getByRole('button', { name: 'Background started working' })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Inline completed' }))
   expect(screen.getAllByText('Complete inline result')).toHaveLength(1)
   expect(screen.queryByText('Duplicate preview')).not.toBeInTheDocument()
   expect(screen.getByText(/10,000 累计 token · 上下文 2,000 \/ 32,000/)).toBeVisible()
@@ -295,10 +295,10 @@ it('keeps every agent visible and in dispatch order as statuses change', () => {
   const final = Object.fromEntries(agents.map((agent, index) => [agent.agentId, { status: index === 5 ? 'failed' : 'completed', preview: `Output ${index}`, durationMs: index * 100 }]))
   const view = render(<ToolCallBlock toolCall={{ id: 'task', source: 'native', name: 'task', status: 'success', structured_content: { agents, subagentProgressByTask: final } }} />)
   expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual([
-    'Agent 0 已完成', 'Agent 1 已完成', 'Agent 2 已完成', 'Agent 3 已完成', 'Agent 4 已完成', 'Agent 5 失败',
+    'Agent 0 completed', 'Agent 1 completed', 'Agent 2 completed', 'Agent 3 completed', 'Agent 4 completed', 'Agent 5 failed',
   ])
   view.rerender(<ToolCallBlock toolCall={{ id: 'task', source: 'native', name: 'task', status: 'success', structured_content: { agents, subagentProgressByTask: Object.fromEntries(agents.map(agent => [agent.agentId, { status: 'running' }])) } }} />)
-  expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(agents.map(agent => `${agent.name} 开始工作`))
+  expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(agents.map(agent => `${agent.name} started working`))
 })
 
 it('isolates generations and admitted child runs while retaining richer metrics through receipt merges', () => {
@@ -310,7 +310,7 @@ it('isolates generations and admitted child runs while retaining richer metrics 
   expect(mergeSubagentProgress(next, { ...event, generation: 2, childRunId: 'other', status: 'running', preview: 'Wrong run' })).toBe(next)
   const receipt = mergeToolRecord(next, { ...tool, structured_content: { agents: [{ agentId: 'worker', name: 'Worker' }], subagentProgressByTask: { worker: { generation: 1, status: 'completed', preview: 'Old receipt' } } } })
   render(<ToolCallBlock toolCall={receipt} />)
-  fireEvent.click(screen.getByRole('button', { name: 'Worker 开始工作' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Worker started working' }))
   expect(screen.getByText('Current output')).toBeVisible()
   expect(screen.getByText(/1 请求 · 上下文 50/)).toBeVisible()
   expect(screen.queryByText('First output')).not.toBeInTheDocument()

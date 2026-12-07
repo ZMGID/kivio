@@ -510,7 +510,7 @@ function WorkspaceActionsPanel({
         onClick={() => { setPopoverOpen(false); if (conversationId) requestDockSubagent({ conversationId, agentId: agent.id }) }}
       >
         <span className="min-w-0 flex-1 truncate">{agent.displayName || agent.id}</span>
-        <AgentStatus state={agent.status} zh={lang === 'zh'} />
+        <AgentStatus state={agent.status} />
       </PanelRow>
       {agent.status === 'running' && conversationId && (
         <IconButton

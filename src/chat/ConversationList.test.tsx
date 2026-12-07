@@ -217,7 +217,7 @@ describe('ConversationList generating wave', () => {
     const onSelect = vi.fn()
     const props = { ...listProps, ...layout, onSelectConversation: onSelect }
     const view = render(<ConversationList {...props} generatingConversationIds={new Set([conversation.id])} />)
-    const wave = screen.getByRole('status', { name: '正在生成' })
+    const wave = screen.getByRole('status', { name: 'Generating' })
     const title = screen.getByRole('button', { name: conversation.title })
     expect(wave.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(wave.closest('.kv-conv-trailing')).toBeNull()
@@ -225,14 +225,14 @@ describe('ConversationList generating wave', () => {
     expect(onSelect).toHaveBeenCalledWith(conversation.id, conversation)
 
     view.rerender(<ConversationList {...props} />)
-    expect(screen.queryByRole('status', { name: '正在生成' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('status', { name: 'Generating' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: conversation.title })).toBe(title)
     expect(wave).toBeInTheDocument()
     expect(wave).toHaveAttribute('aria-hidden', 'true')
     expect(title.previousElementSibling?.querySelector('svg')).not.toBeInTheDocument()
 
     view.rerender(<ConversationList {...props} generatingConversationIds={new Set([conversation.id])} />)
-    expect(screen.getByRole('status', { name: '正在生成' })).toBe(wave)
+    expect(screen.getByRole('status', { name: 'Generating' })).toBe(wave)
     expect(wave).not.toHaveAttribute('aria-hidden')
   })
 
@@ -246,7 +246,7 @@ describe('ConversationList generating wave', () => {
         onTogglePinConversation={onTogglePin}
       />,
     )
-    expect(screen.getByRole('status', { name: '正在生成' })).toBeInTheDocument()
+    expect(screen.getByRole('status', { name: 'Generating' })).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: '置顶聊天', hidden: true }))
     expect(onTogglePin).toHaveBeenCalledWith('conversation-1', true)
@@ -264,7 +264,7 @@ describe('ConversationList generating wave', () => {
     const trailing = container.querySelector('.kv-conv-trailing')
     expect(trailing).toHaveAttribute('data-pinned')
     expect(container.querySelector('.kv-conv-meta svg')).toBeInTheDocument()
-    expect(screen.getByRole('status', { name: '正在生成' })).toBeInTheDocument()
+    expect(screen.getByRole('status', { name: 'Generating' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '取消置顶' })).toBeInTheDocument()
   })
 })
@@ -377,7 +377,7 @@ describe('ConversationList folder marker and metadata slots', () => {
     // Row 0: PR wins left slot with waiting ring (beats generating), scheduled clock spills to trailing, plus 待审批 pill & worktree branch glyph
     expect(rows[0].querySelector('.kv-lead-icon[data-waiting]')).toBeInTheDocument()
     expect(rows[0].querySelector('.kv-lead-wait-ring')).toBeInTheDocument()
-    expect(rows[0].querySelector('.kv-conv-trailing')?.textContent).toContain('待审批')
+    expect(rows[0].querySelector('.kv-conv-trailing')?.textContent).toContain('Approve')
     expect(rows[0].querySelector('.kv-conv-trailing [aria-label="定时任务：每日巡检"]')).toBeInTheDocument()
     expect(rows[0].querySelector('.kv-conv-trailing [aria-label="Worktree 分支：feat/tasks-ui"]')).toBeInTheDocument()
 
@@ -390,7 +390,7 @@ describe('ConversationList folder marker and metadata slots', () => {
     expect(rows[2].querySelector('.kv-run-mark[data-waiting]')).toBeInTheDocument()
     expect(rows[2].querySelector('.kv-wait-mark')).toBeInTheDocument()
     expect(rows[2].querySelector('.kv-run-mark-ring')).toBeNull()
-    expect(rows[2].querySelector('.kv-conv-trailing')?.textContent).toContain('待回复')
+    expect(rows[2].querySelector('.kv-conv-trailing')?.textContent).toContain('Reply')
   })
 
   it('marks the selected row', () => {

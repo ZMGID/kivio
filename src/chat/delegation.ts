@@ -12,20 +12,20 @@ import type { SharedSubagentMember } from './SharedSubagentGroup'
 export const OpenDelegatedConversation = createContext<((id: string, focusMessageId?: string) => void) | undefined>(undefined)
 
 const statuses = {
-  queued: ['已排队', 'Queued'],
-  steering: ['进行中', 'Running'],
-  waiting_for_children: ['等待子任务', 'Waiting for subtasks'],
-  running: ['进行中', 'Running'],
-  completed: ['已完成', 'Completed'],
-  failed: ['失败', 'Failed'],
-  cancelled: ['已取消', 'Cancelled'],
-  interrupted: ['已中断', 'Interrupted'],
+  queued: 'Queued',
+  steering: 'Running',
+  waiting_for_children: 'Waiting for subtasks',
+  running: 'Running',
+  completed: 'Completed',
+  failed: 'Failed',
+  cancelled: 'Cancelled',
+  interrupted: 'Interrupted',
 }
 type Status = keyof typeof statuses
 const peerStatuses = {
-  awaiting_approval: ['等待远端确认', 'Awaiting approval in linked environment'],
-  submitted: ['已提交到远端', 'Submitted to linked environment'],
-  declined: ['远端已拒绝', 'Declined in linked environment'],
+  awaiting_approval: 'Awaiting approval in linked environment',
+  submitted: 'Submitted to linked environment',
+  declined: 'Declined in linked environment',
 }
 type PeerStatus = keyof typeof peerStatuses
 
@@ -217,13 +217,13 @@ export function cancelDelegatedTask(conversationId: string, taskId: string): Pro
   return request
 }
 
-export function delegationStatusLabel(status: Status, zh: boolean, awaitingInput: boolean, remote: boolean): string {
-  if (awaitingInput) return zh ? '等待确认' : 'Awaiting input'
-  if (remote && isDelegationPending(status)) return zh ? '已提交到远端' : 'Submitted to linked environment'
-  return statuses[status][zh ? 0 : 1]
+export function delegationStatusLabel(status: Status, awaitingInput: boolean, remote: boolean): string {
+  if (awaitingInput) return 'Awaiting input'
+  if (remote && isDelegationPending(status)) return 'Submitted to linked environment'
+  return statuses[status]
 }
 
-export function asSubagentMember(child: DelegationChild, openConversation?: (id: string) => void, zh = false): SharedSubagentMember {
+export function asSubagentMember(child: DelegationChild, openConversation?: (id: string) => void): SharedSubagentMember {
   const state = child.status === 'queued' ? 'queued'
     : isDelegationPending(child.status) ? 'running'
       : child.status === 'completed' || child.status === 'failed' ? child.status : 'cancelled'
@@ -233,7 +233,7 @@ export function asSubagentMember(child: DelegationChild, openConversation?: (id:
     provider: child.runtime ?? undefined,
     state,
     statusLabel: child.waitingForInput || child.status === 'waiting_for_children' || child.status === 'interrupted'
-      ? delegationStatusLabel(child.status, zh, child.waitingForInput, false) : undefined,
+      ? delegationStatusLabel(child.status, child.waitingForInput, false) : undefined,
     activity: child.activity ?? undefined,
     result: child.result ?? undefined,
     error: child.error ?? undefined,
@@ -393,8 +393,8 @@ export function asRemoteSubagentMember(receipt: PeerReceipt, zh: boolean): Share
     state: status === 'completed' || status === 'failed' ? status
       : status === 'cancelled' || status === 'interrupted' || status === 'declined' ? 'cancelled'
         : status === 'awaiting_approval' ? 'queued' : 'unknown',
-    statusLabel: isPeerStatus(status) ? peerStatuses[status][zh ? 0 : 1]
-      : delegationStatusLabel(status, zh, false, true),
+    statusLabel: isPeerStatus(status) ? peerStatuses[status]
+      : delegationStatusLabel(status, false, true),
     error: receipt.error,
   }
 }

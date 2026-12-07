@@ -239,7 +239,7 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
       </span>
       {(backgroundWait || (active && liveStats?.waitingForJobs)) && (
         <span className="sr-only" role="status">
-          {lang === 'zh' ? '等待任务结果' : 'Waiting for task results'}
+          Waiting for task results
           {backgroundWait === 'subagent' && (lang === 'zh' ? ' · Esc 停止等待' : ' · Esc to stop waiting')}
         </span>
       )}

@@ -36,13 +36,13 @@ it.each([
     </ExternalSubagentRuntimeContext.Provider>
   }
   const { rerender } = render(view(toolCall))
-  const row = screen.getByRole('button', { name: `${name} 运行中` })
+  const row = screen.getByRole('button', { name: `${name} Running` })
   expect(within(row).getByTitle(provider)).toBeVisible()
   fireEvent.click(row)
   const details = within(screen.getByRole('dialog', { name }))
   expect(details.getByText(new RegExp(task))).toBeVisible()
   rerender(view({ ...toolCall, status: 'success', result_preview: 'Found the important paths' }))
-  expect(screen.getByRole('button', { name: `${name} 已完成` })).toBe(row)
+  expect(screen.getByRole('button', { name: `${name} Completed` })).toBe(row)
   expect(details.getByText('Found the important paths')).toBeVisible()
 })
 
@@ -57,10 +57,10 @@ it('groups consecutive Gemini dispatches in the chat timeline', () => {
       ],
     }} />
   </ExternalSubagentRuntimeContext.Provider>)
-  fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
+  fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
   fireEvent.click(screen.getByRole('button', { name: '2 个子代理' }))
-  expect(screen.getByRole('button', { name: 'reviewer 运行中' })).toBeVisible()
-  expect(screen.getByRole('button', { name: 'scout 已完成' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'reviewer Running' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'scout Completed' })).toBeVisible()
 })
 
 it.each([
@@ -112,13 +112,13 @@ it('groups parallel Antigravity invoke_subagent dispatches, settles completed/im
       ],
     }} />
   </ExternalSubagentRuntimeContext.Provider>)
-  fireEvent.click(screen.getByRole('button', { name: /^已工作/ }))
+  fireEvent.click(screen.getByRole('button', { name: /^Worked/ }))
   fireEvent.click(screen.getByRole('button', { name: '3 个子代理' }))
-  expect(screen.getByRole('button', { name: 'Root Docs Auditor 已完成' })).toBeVisible()
-  expect(screen.getByRole('button', { name: 'Architecture Docs Auditor 已完成' })).toBeVisible()
-  expect(screen.getByRole('button', { name: 'Website Docs Checker 运行中' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Root Docs Auditor Completed' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Architecture Docs Auditor Completed' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Website Docs Checker Running' })).toBeVisible()
 
-  fireEvent.click(screen.getByRole('button', { name: 'Root Docs Auditor 已完成' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Root Docs Auditor Completed' }))
   const dialog = within(screen.getByRole('dialog', { name: 'Root Docs Auditor' }))
   expect(dialog.getByText('research · flash')).toBeVisible()
   expect(dialog.getByText('Check README and CONTEXT.md')).toBeVisible()
@@ -131,7 +131,7 @@ it('groups parallel Antigravity invoke_subagent dispatches, settles completed/im
       segments: [{ id: 's3', kind: 'tool', phase: 'tool_loop', order: 0, tool_call_id: subdir.id }],
     }} />
   </ExternalSubagentRuntimeContext.Provider>)
-  expect(screen.getByRole('button', { name: 'Website Docs Checker 已中断' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Website Docs Checker Cancelled' })).toBeVisible()
 })
 
 it.each([
@@ -142,8 +142,8 @@ it.each([
   render(<ExternalSubagentRuntimeContext.Provider value={provider}>
     <ToolCallBlock toolCall={{ ...toolCall, status: 'success', result_preview }} />
   </ExternalSubagentRuntimeContext.Provider>)
-  expect(screen.getByRole('button', { name: /状态未知/ })).toBeVisible()
-  expect(screen.queryByRole('button', { name: /已完成/ })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /Unknown status/ })).toBeVisible()
+  expect(screen.queryByRole('button', { name: /Completed/ })).not.toBeInTheDocument()
 })
 
 it('handles Kimi foreground [summary] unwrap, optional description, object resume_agent_ids, and imported ACP records', () => {
@@ -174,7 +174,7 @@ it('handles Kimi foreground [summary] unwrap, optional description, object resum
   render(<ExternalSubagentRuntimeContext.Provider value="kimi">
     <ToolCallBlock toolCall={importedKimi} />
   </ExternalSubagentRuntimeContext.Provider>)
-  const row = screen.getByRole('button', { name: 'Check parser 已完成' })
+  const row = screen.getByRole('button', { name: 'Check parser Completed' })
   fireEvent.click(row)
   const dialog = within(screen.getByRole('dialog', { name: 'Check parser' }))
   expect(dialog.getByText('KIMI_CLEAN_SUMMARY')).toBeVisible()
@@ -199,7 +199,7 @@ it('extracts Pi subagent details.results and DSH provider/model metadata', () =>
   const { unmount } = render(<ExternalSubagentRuntimeContext.Provider value="pi">
     <ToolCallBlock toolCall={piSingle} />
   </ExternalSubagentRuntimeContext.Provider>)
-  fireEvent.click(screen.getByRole('button', { name: 'scout 已完成' }))
+  fireEvent.click(screen.getByRole('button', { name: 'scout Completed' }))
   const piDialog = within(screen.getByRole('dialog', { name: 'scout' }))
   expect(piDialog.getByText('anthropic/claude-haiku-4-5')).toBeVisible()
   expect(piDialog.getByText('PI_DETAIL_RESULT')).toBeVisible()
@@ -222,7 +222,7 @@ it('extracts Pi subagent details.results and DSH provider/model metadata', () =>
   render(<ExternalSubagentRuntimeContext.Provider value="dsh">
     <ToolCallBlock toolCall={dshCall} />
   </ExternalSubagentRuntimeContext.Provider>)
-  fireEvent.click(screen.getByRole('button', { name: 'Audit security 已完成' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Audit security Completed' }))
   const dshDialog = within(screen.getByRole('dialog', { name: 'Audit security' }))
   expect(dshDialog.getByText('standard · anthropic/claude-sonnet-4-6')).toBeVisible()
   expect(dshDialog.getByText('DSH_AUTH_OK')).toBeVisible()

@@ -3051,7 +3051,7 @@ function MessageListBase({
           }}><GitFork size={13} aria-hidden="true" />{label} · {item.title}</TimelineDivider>
         }
         case 'interruption': {
-          const label = lang === 'zh' ? '运行已中断' : 'Run interrupted'
+          const label = 'Run interrupted'
           const message = item.message
           const detail = message.degraded?.reason || ((message.group_id ?? message.groupId) && message.model)
           return <TimelineDivider label={label}><CircleStop size={13} aria-hidden="true" />

@@ -223,33 +223,33 @@ describe('groupTimelineSegments', () => {
 
 describe('summarizeToolGroup', () => {
   it.each([
-    ['kivio_web_fetch', '读取 1 个网页'],
-    ['kivio_web_search', '搜索网络'],
-    ['kivio_knowledge_search', '检索知识库'],
-    ['kivio_generate_image', '处理图像'],
+    ['kivio_web_fetch', 'Read 1 web page'],
+    ['kivio_web_search', 'Search the web'],
+    ['kivio_knowledge_search', 'Search the knowledge base'],
+    ['kivio_generate_image', 'Process images'],
   ])('describes completed %s calls in the folded timeline', (name, text) => {
     const call = tool({ id: 'c1', name: `mcp__Kivio-server__${name}`, source: 'external_cli' })
     expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [call]).text).toBe(text)
   })
 
   it.each([
-    { name: 'view_file', arguments: { path: 'probe.txt' }, text: '读取 1 个文件' },
-    { name: 'Read the fixture', arguments: { sessionUpdate: 'tool_call', kind: 'read', rawInput: { path: 'probe.txt' } }, text: '读取 1 个文件' },
-    { name: 'Check the output', arguments: { sessionUpdate: 'tool_call', kind: 'execute' }, text: '执行 1 条命令' },
-    { name: 'X search:', arguments: { sessionUpdate: 'tool_call', title: 'X search:', kind: 'other', _meta: { 'x.ai/tool': { name: 'x_search' } } }, text: '搜索 X' },
-    { name: 'image_generation', arguments: { prompt: 'logo' }, text: '处理图像' },
-    { name: 'sleep', arguments: { durationMs: 2000 }, text: '定时与等待' },
-    { name: 'TaskCreate', arguments: { subject: 'Add tests' }, text: '更新任务清单' },
-    { name: 'Run read_url_content', arguments: { sessionUpdate: 'tool_call', title: 'Run read_url_content', kind: 'other', rawInput: { Url: 'https://example.com' } }, text: '读取 1 个网页' },
-    { name: 'Bash', arguments: { command: 'sed -n 1,20p a.ts', commandActions: [{ type: 'read', path: 'a.ts' }] }, text: '读取 1 个文件' },
-    { name: 'SearchWeb', arguments: { query: 'kimi' }, text: '搜索网络' },
-    { name: 'FetchURL', arguments: { url: 'https://moonshot.cn' }, text: '读取 1 个网页' },
-    { name: 'google_web_search', arguments: { query: 'gemini' }, text: '搜索网络' },
-    { name: 'codesearch', arguments: { query: 'foo' }, text: '搜索代码' },
-    { name: 'web_extract', arguments: { urls: ['https://nousresearch.com'] }, text: '读取 1 个网页' },
-    { name: 'session_search', arguments: { query: 'history' }, text: '检索记忆' },
-    { name: 'skill_view', arguments: { name: 'review' }, text: '运行技能' },
-    { name: 'schedule_view', arguments: { id: 's1' }, text: '定时与等待' },
+    { name: 'view_file', arguments: { path: 'probe.txt' }, text: 'Read 1 file' },
+    { name: 'Read the fixture', arguments: { sessionUpdate: 'tool_call', kind: 'read', rawInput: { path: 'probe.txt' } }, text: 'Read 1 file' },
+    { name: 'Check the output', arguments: { sessionUpdate: 'tool_call', kind: 'execute' }, text: 'Run 1 command' },
+    { name: 'X search:', arguments: { sessionUpdate: 'tool_call', title: 'X search:', kind: 'other', _meta: { 'x.ai/tool': { name: 'x_search' } } }, text: 'Search X' },
+    { name: 'image_generation', arguments: { prompt: 'logo' }, text: 'Process images' },
+    { name: 'sleep', arguments: { durationMs: 2000 }, text: 'Schedule and wait' },
+    { name: 'TaskCreate', arguments: { subject: 'Add tests' }, text: 'Update the task list' },
+    { name: 'Run read_url_content', arguments: { sessionUpdate: 'tool_call', title: 'Run read_url_content', kind: 'other', rawInput: { Url: 'https://example.com' } }, text: 'Read 1 web page' },
+    { name: 'Bash', arguments: { command: 'sed -n 1,20p a.ts', commandActions: [{ type: 'read', path: 'a.ts' }] }, text: 'Read 1 file' },
+    { name: 'SearchWeb', arguments: { query: 'kimi' }, text: 'Search the web' },
+    { name: 'FetchURL', arguments: { url: 'https://moonshot.cn' }, text: 'Read 1 web page' },
+    { name: 'google_web_search', arguments: { query: 'gemini' }, text: 'Search the web' },
+    { name: 'codesearch', arguments: { query: 'foo' }, text: 'Search code' },
+    { name: 'web_extract', arguments: { urls: ['https://nousresearch.com'] }, text: 'Read 1 web page' },
+    { name: 'session_search', arguments: { query: 'history' }, text: 'Search memory' },
+    { name: 'skill_view', arguments: { name: 'review' }, text: 'Run skills' },
+    { name: 'schedule_view', arguments: { id: 's1' }, text: 'Schedule and wait' },
   ])('uses recorded CLI tool metadata for $name', ({ name, arguments: args, text }) => {
     const summary = summarizeToolGroup([toolSegment('t1', 1, 'c1')], [
       tool({ id: 'c1', name, source: 'external_cli', arguments: args }),
@@ -267,7 +267,7 @@ describe('summarizeToolGroup', () => {
       [toolSegment('s1', 1, 'x1'), toolSegment('s2', 2, 'x2'), toolSegment('s3', 3, 'w1')],
       calls,
     )
-    expect(summary.text).toBe('搜索 X和搜索网络')
+    expect(summary.text).toBe('Search X · Search the web')
   })
 
   it('summarizes a single category with file count (done)', () => {
@@ -277,7 +277,7 @@ describe('summarizeToolGroup', () => {
       tool({ id: 'c2', name: 'read', arguments: { path: 'b.ts' } }),
     ]
     const summary = summarizeToolGroup(segments, toolCalls)
-    expect(summary.text).toBe('读取 2 个文件')
+    expect(summary.text).toBe('Read 2 files')
     expect(summary.status).toBe('done')
     expect(summary.icon).toBe('read')
     // 单类组：去重后仅一个类别
@@ -288,7 +288,7 @@ describe('summarizeToolGroup', () => {
     const segments = [toolSegment('t1', 1, 'c1')]
     const toolCalls = [tool({ id: 'c1', name: 'search_files' })]
     const summary = summarizeToolGroup(segments, toolCalls)
-    expect(summary.text).toBe('搜索代码')
+    expect(summary.text).toBe('Search code')
     expect(summary.icon).toBe('codeSearch')
     expect(summary.categories).toEqual(['codeSearch'])
   })
@@ -301,7 +301,7 @@ describe('summarizeToolGroup', () => {
     { name: 'subagent_fork', source: 'external_cli' },
   ])('classifies $source $name as a sub-agent operation', ({ name, source }) => {
     const summary = summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name, source })])
-    expect(summary.text).toBe('调度 Subagent')
+    expect(summary.text).toBe('Delegate to subagents')
     expect(summary.icon).toBe('subAgent')
   })
 
@@ -310,7 +310,7 @@ describe('summarizeToolGroup', () => {
     expect(summary.categories).not.toContain('subAgent')
   })
 
-  it('joins two categories with 和 (each keeping its own count)', () => {
+  it('joins two categories (each keeping its own count)', () => {
     const segments = [
       toolSegment('t1', 1, 'c1'),
       toolSegment('t2', 2, 'c2'),
@@ -324,7 +324,7 @@ describe('summarizeToolGroup', () => {
       tool({ id: 'c4', name: 'search_files' }),
     ]
     const summary = summarizeToolGroup(segments, toolCalls)
-    expect(summary.text).toBe('读取 3 个文件和搜索代码')
+    expect(summary.text).toBe('Read 3 files · Search code')
     // 混合类别 → 通用兜底图标
     expect(summary.icon).toBe('other')
     // 两个去重类别，保持首次出现顺序
@@ -345,7 +345,7 @@ describe('summarizeToolGroup', () => {
       tool({ id: 'c4', name: 'Edit', arguments: { file_path: 'a.ts' } }),
     ]
     const summary = summarizeToolGroup(segments, toolCalls)
-    expect(summary.text).toBe('编辑 1 个文件和执行 1 条命令和其他 2 项操作')
+    expect(summary.text).toBe('Edit 1 file · Run 1 command · 2 other actions')
     expect(summary.categories).toEqual(['read', 'codeSearch', 'runCommand', 'fileWrite'])
   })
 
@@ -361,7 +361,7 @@ describe('summarizeToolGroup', () => {
       tool({ id: 'c3', name: 'read' }),
     ]
     const summary = summarizeToolGroup(segments, toolCalls)
-    expect(summary.text).toBe('读取 2 次和其他 1 项操作')
+    expect(summary.text).toBe('2 reads · 1 other action')
     expect(summary.categories).toEqual(['read'])
   })
 
@@ -372,7 +372,7 @@ describe('summarizeToolGroup', () => {
       tool({ id: 'c2', name: 'Bash' }),
     ]
     const summary = summarizeToolGroup(segments, toolCalls)
-    expect(summary.text).toBe('执行 2 条命令')
+    expect(summary.text).toBe('Run 2 commands')
     expect(summary.icon).toBe('runCommand')
     expect(summary.categories).toEqual(['runCommand'])
   })
@@ -381,7 +381,7 @@ describe('summarizeToolGroup', () => {
     expect(summarizeToolGroup(
       [toolSegment('t1', 1, 'c1')],
       [tool({ id: 'c1', name: 'job_output' })],
-    ).text).toBe('执行 1 条命令')
+    ).text).toBe('Run 1 command')
     expect(summarizeToolGroup(
       [toolSegment('t1', 1, 'c1')],
       [tool({
@@ -389,19 +389,19 @@ describe('summarizeToolGroup', () => {
         name: 'str_replace_editor',
         arguments: { command: 'str_replace', path: 'a.ts', old_str: 'a', new_str: 'b' },
       })],
-    ).text).toBe('编辑 1 个文件')
+    ).text).toBe('Edit 1 file')
     expect(summarizeToolGroup(
       [toolSegment('t1', 1, 'c1')],
       [tool({ id: 'c1', name: 'str_replace_editor', arguments: { command: 'view', path: 'a.ts' } })],
-    ).text).toBe('读取 1 个文件')
+    ).text).toBe('Read 1 file')
     expect(summarizeToolGroup(
       [toolSegment('t1', 1, 'c1')],
       [tool({ id: 'c1', name: 'run_code' })],
-    ).text).toBe('执行 1 条命令')
+    ).text).toBe('Run 1 command')
     expect(summarizeToolGroup(
       [toolSegment('t1', 1, 'c1')],
       [tool({ id: 'c1', name: 'read_image' })],
-    ).text).toBe('读取 1 次')
+    ).text).toBe('1 read')
   })
 
   it('falls back to a step count when every category is unknown (m===0)', () => {
@@ -411,17 +411,17 @@ describe('summarizeToolGroup', () => {
       tool({ id: 'c2', name: 'another_unknown', source: 'native' }),
     ]
     const summary = summarizeToolGroup(segments, toolCalls)
-    expect(summary.text).toBe('调用 2 次工具')
+    expect(summary.text).toBe('2 tool calls')
     expect(summary.icon).toBe('other')
     // 全是 other → categories 为空
     expect(summary.categories).toEqual([])
   })
 
-  it('uses the 正在…(…) running form when any tool is running', () => {
+  it('marks the summary as running when any tool is running', () => {
     const segments = [toolSegment('t1', 1, 'c1')]
     const toolCalls = [tool({ id: 'c1', name: 'read_file', status: 'running' })]
     const summary = summarizeToolGroup(segments, toolCalls)
-    expect(summary.text).toBe('正在读取 1 次…')
+    expect(summary.text).toBe('Running · 1 read…')
     expect(summary.text.endsWith('…')).toBe(true)
     expect(summary.status).toBe('running')
   })
@@ -433,7 +433,7 @@ describe('summarizeToolGroup', () => {
       tool({ id: 'c2', name: 'run_command', status: 'completed' }),
     ]
     const summary = summarizeToolGroup(segments, toolCalls)
-    expect(summary.text).toBe('执行 2 条命令')
+    expect(summary.text).toBe('Run 2 commands')
     expect(summary.failedCount).toBe(1)
     expect(summary.status).toBe('error')
   })
@@ -445,16 +445,16 @@ describe('summarizeToolGroup', () => {
       tool({ id: 'c2', name: 'read_file', arguments: { path: 'a.ts' } }),
       tool({ id: 'c3', name: 'read', arguments: { paths: ['a.ts', 'b.ts'] } }),
     ])
-    expect(summary.text).toBe('读取 2 个文件')
+    expect(summary.text).toBe('Read 2 files')
     const edits = summarizeToolGroup(segments.slice(0, 2), [
       tool({ id: 'c1', name: 'NotebookEdit', arguments: { notebook_path: 'a.ipynb' } }),
       tool({ id: 'c2', name: 'Edit', arguments: { file_path: 'a.ipynb' } }),
     ])
-    expect(edits.text).toBe('编辑 1 个文件')
+    expect(edits.text).toBe('Edit 1 file')
     expect(summarizeToolGroup(segments.slice(0, 2), [
       tool({ id: 'c1', name: 'Read', arguments: { file_path: 'a.ts' } }),
       tool({ id: 'c2', name: 'Read' }),
-    ]).text).toBe('读取 2 次')
+    ]).text).toBe('2 reads')
   })
 
   it('shows pending activity and preserves failure and stopped counts while running', () => {
@@ -467,9 +467,9 @@ describe('summarizeToolGroup', () => {
     ]
     const summary = summarizeToolGroup(segments, calls)
     expect(summary.status).toBe('running')
-    expect(summary.text).toContain('正在')
+    expect(summary.text).toContain('Running · ')
     expect(summary.text).not.toContain('失败')
-    expect(summary.text).toContain('2 项已停止')
+    expect(summary.text).toContain('2 stopped')
     expect(summary.failedCount).toBe(1)
     expect(summary.stoppedCount).toBe(2)
     const running = summarizeToolGroup(segments, [
@@ -480,7 +480,7 @@ describe('summarizeToolGroup', () => {
     expect(running.text).not.toContain('失败')
     const inactive = summarizeToolGroup(segments, calls, undefined, false)
     expect(inactive.status).toBe('error')
-    expect(inactive.text).not.toContain('正在')
+    expect(inactive.text).not.toContain('Running · ')
     expect(inactive.failedCount).toBe(1)
     expect(inactive.stoppedCount).toBe(2)
   })
@@ -493,7 +493,7 @@ describe('summarizeToolGroup', () => {
       false,
     )
     expect(summary.status).toBe('done')
-    expect(summary.text).not.toContain('正在')
+    expect(summary.text).not.toContain('Running · ')
   })
 
   it('keeps stopped-only outcomes visible', () => {
@@ -503,14 +503,14 @@ describe('summarizeToolGroup', () => {
     )
     expect(summary.stoppedCount).toBe(1)
     expect(summary.failedCount).toBe(0)
-    expect(summary.text).toContain('1 项已停止')
+    expect(summary.text).toContain('1 stopped')
   })
 
   it('categorizes notion mcp tools as Notion retrieval', () => {
     const segments = [toolSegment('t1', 1, 'c1')]
     const toolCalls = [tool({ id: 'c1', name: 'search', source: 'mcp', server_name: 'notion-mcp' })]
     const summary = summarizeToolGroup(segments, toolCalls)
-    expect(summary.text).toBe('检索 Notion')
+    expect(summary.text).toBe('Search Notion')
     expect(summary.icon).toBe('notion')
   })
 
@@ -526,7 +526,7 @@ describe('summarizeToolGroup', () => {
       [toolSegment('t1', 1, 'g1'), toolSegment('t2', 2, 'g2')],
       [gh1, gh2],
     )).toMatchObject({
-      text: '使用 GitHub 集成',
+      text: 'Use the GitHub integration',
       icon: 'mcp',
     })
 
@@ -534,7 +534,7 @@ describe('summarizeToolGroup', () => {
       [toolSegment('t1', 1, 'g1'), toolSegment('t2', 2, 'c1')],
       [gh1, ctx],
     )).toMatchObject({
-      text: '调用 MCP 工具',
+      text: 'Call MCP tools',
       icon: 'mcp',
     })
   })
@@ -542,19 +542,19 @@ describe('summarizeToolGroup', () => {
   it('categorizes Kivio native goal, automation, advisor, and config tools cleanly', () => {
     expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'report_goal_progress', source: 'native' })]).icon).toBe('todo')
     expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'automation', source: 'native' })])).toMatchObject({
-      text: '运行自动化',
+      text: 'Run automation',
       icon: 'automation',
     })
     expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'advisor', source: 'native' })])).toMatchObject({
-      text: '咨询顾问',
+      text: 'Consult an advisor',
       icon: 'advisor',
     })
     expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'kivio_inspect', source: 'native' })])).toMatchObject({
-      text: '配置 Kivio',
+      text: 'Configure Kivio',
       icon: 'config',
     })
     expect(summarizeToolGroup([toolSegment('t1', 1, 'c1')], [tool({ id: 'c1', name: 'orchestrator_capabilities', source: 'native' })])).toMatchObject({
-      text: '调度 Subagent',
+      text: 'Delegate to subagents',
       icon: 'subAgent',
     })
     expect(summarizeToolGroup(
@@ -564,7 +564,7 @@ describe('summarizeToolGroup', () => {
         tool({ id: 'c2', name: 'read', source: 'native', arguments: { path: 'src/App.tsx' } }),
       ],
     )).toMatchObject({
-      text: '读取 1 个文件和其他 1 项操作',
+      text: 'Read 1 file · 1 other action',
       icon: 'read',
     })
   })
@@ -575,7 +575,7 @@ describe('summarizeToolGroup', () => {
       segment({ id: 'r2', kind: 'reasoning', order: 2, text: 'b' }),
     ]
     const summary = summarizeToolGroup(segments, [])
-    expect(summary.text).toBe('思考')
+    expect(summary.text).toBe('Reasoning')
     expect(summary.icon).toBe('reasoning')
     // 纯思考组不进图标排
     expect(summary.categories).toEqual([])

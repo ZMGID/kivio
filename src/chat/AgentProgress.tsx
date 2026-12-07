@@ -1,17 +1,17 @@
 import { subagentProgress } from '../api/subagents'
 
-export function AgentStatus({ state, zh, label: customLabel }: { state: string; zh: boolean; label?: string }) {
+export function AgentStatus({ state, label: customLabel }: { state: string; label?: string }) {
   if (state === 'idle' || state === 'parked') return null
   const label = customLabel ?? (() => {
     switch (state) {
-      case 'running': return zh ? '运行中' : 'Running'
-      case 'completed': return zh ? '已完成' : 'Completed'
+      case 'running': return 'Running'
+      case 'completed': return 'Completed'
       case 'failed':
-      case 'error': return zh ? '失败' : 'Failed'
+      case 'error': return 'Failed'
       case 'aborted':
-      case 'cancelled': return zh ? '已中断' : 'Cancelled'
-      case 'unknown': return zh ? '状态未知' : 'Unknown status'
-      default: return zh ? '等待运行' : 'Queued'
+      case 'cancelled': return 'Cancelled'
+      case 'unknown': return 'Unknown status'
+      default: return 'Queued'
     }
   })()
   return <span className="kv-agent-status" data-state={state}><span aria-hidden="true" />{label}</span>
@@ -35,7 +35,7 @@ export function AgentProgress({ value, expanded = true, zh }: { value: unknown; 
     {progress.stage && <p className="break-words">{progress.stage}</p>}
     {(progress.currentToolIntent || progress.currentTool) && <p className="break-words font-mono text-xs text-[var(--text-muted)]" title={progress.currentToolArgs ?? undefined}>{progress.currentToolIntent || progress.currentTool}{progress.currentToolStartMs != null ? ` · ${Math.max(0, (Date.now() - progress.currentToolStartMs) / 1000).toFixed(1)}s` : ''}</p>}
     {expanded && <>
-      {progress.recentTools?.length ? progress.recentTools.map((tool, index) => <p key={index} title={tool.args} className="break-words font-mono text-xs text-[var(--text-muted)]">{tool.intent || tool.tool}{tool.isError ? zh ? ' · 失败' : ' · Failed' : ''}</p>)
+      {progress.recentTools?.length ? progress.recentTools.map((tool, index) => <p key={index} title={tool.args} className="break-words font-mono text-xs text-[var(--text-muted)]">{tool.intent || tool.tool}{tool.isError ? ' · Failed' : ''}</p>)
         : progress.steps?.map((step, index) => <p key={index} className="break-words font-mono text-xs text-[var(--text-muted)]">{step}</p>)}
       {output && <AgentOutput content={output} />}
       {progress.error && <p role="alert" className="whitespace-pre-wrap break-words">{progress.error}</p>}

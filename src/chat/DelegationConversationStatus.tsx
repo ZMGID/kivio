@@ -15,16 +15,16 @@ export function DelegationCompletion({ taskId, timestamp }: { taskId: string; ti
   const zh = useLang() === 'zh'
   const child = useContext(DelegationProjectionContext).children.find(child => child.taskId === taskId)
   const open = useContext(OpenDelegatedConversation)
-  const fallback = zh ? '委派任务已结束' : 'Delegated task ended'
+  const fallback = 'Delegated task ended'
   if (!child) return <div className="kv-subagent-line text-[var(--text-muted)]">
     <Users size={14} aria-hidden="true" />{fallback}
   </div>
   const original = child.originalTurn
     ? { ...child, ...child.originalTurn, activity: null, waitingForInput: false }
     : child
-  const member = asSubagentMember(original, open, zh)
+  const member = asSubagentMember(original, open)
   const pending = isDelegationPending(original.status)
-  const label = pending ? fallback : delegationStatusLabel(original.status, zh, false, false)
+  const label = pending ? fallback : delegationStatusLabel(original.status, false, false)
   const summary = `${child.title} · ${label}`
   return <SharedSubagentGroup members={[{
     ...member,
