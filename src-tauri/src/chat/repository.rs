@@ -979,12 +979,18 @@ impl ConversationRepository {
         }
         let kb_backup = crate::chat::knowledge_base::try_lock_for_backup()?;
         let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let app = app.clone();
         Self::spawn_storage(
             move || {
                 let _barrier = barrier;
                 let _kb_backup = kb_backup;
                 let _catalog = super::storage::catalog_mutation_lock();
-                crate::backup::chat_archive::export(&root, &path)
+                let export = || crate::backup::chat_archive::export(&root, &path);
+                if let Some(bots) = crate::bots::try_service(&app) {
+                    bots.store.with_conn(|_| export())
+                } else {
+                    export()
+                }
             },
             "export chat backup",
         )

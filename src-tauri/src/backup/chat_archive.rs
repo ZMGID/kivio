@@ -5,7 +5,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const DIRECTORY_VERSIONS: [(&str, u64); 7] = [
+const BOT_DIRECTORY: &str = "bots";
+const BOT_DATABASE: &str = "bots.sqlite";
+const DIRECTORY_VERSIONS: [(&str, u64); 8] = [
     ("conversations", 1),
     ("external-agent-sessions", 1),
     ("subagents", 1),
@@ -13,9 +15,10 @@ const DIRECTORY_VERSIONS: [(&str, u64); 7] = [
     (crate::notes::DIRECTORY, 2),
     (crate::chat::memory::DIRECTORY, 3),
     (crate::chat::knowledge_base::DIRECTORY, 4),
+    (BOT_DIRECTORY, 5),
 ];
 const FORMAT: &str = "kivio-chat-backup";
-const VERSION: u64 = 4;
+const VERSION: u64 = 5;
 pub(super) const MAX_BYTES: u64 = 50 * 1024 * 1024 * 1024;
 
 fn error(e: impl std::fmt::Display) -> String {
@@ -30,6 +33,34 @@ fn sibling(root: &Path, suffix: &str) -> PathBuf {
 }
 fn stage_path(root: &Path) -> PathBuf {
     sibling(root, "chat-restore")
+}
+
+fn is_backup_sidecar(relative: &Path) -> bool {
+    crate::chat::history_projection::is_archive_sidecar(relative)
+        || crate::chat::knowledge_base::is_backup_sidecar(relative)
+        || (relative.parent() == Some(Path::new(BOT_DIRECTORY))
+            && relative
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    ["bots.sqlite-wal", "bots.sqlite-shm", "bots.sqlite-journal"]
+                        .iter()
+                        .any(|sidecar| name.eq_ignore_ascii_case(sidecar))
+                }))
+}
+
+fn open_bot_database(path: &Path) -> Result<rusqlite::Connection, String> {
+    use rusqlite::OpenFlags;
+
+    if !path.symlink_metadata().map_err(error)?.is_file() {
+        return Err("Bot 备份需要常规数据库文件".into());
+    }
+    let path = path.canonicalize().map_err(error)?;
+    rusqlite::Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|err| format!("无法读取 Bot 数据库：{err}"))
 }
 
 pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
@@ -56,9 +87,7 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
         remaining: &mut u64,
     ) -> Result<(), String> {
         let relative = path.strip_prefix(root).map_err(error)?;
-        if crate::chat::history_projection::is_archive_sidecar(relative)
-            || crate::chat::knowledge_base::is_backup_sidecar(relative)
-        {
+        if is_backup_sidecar(relative) {
             return Ok(());
         }
         let metadata = fs::symlink_metadata(path).map_err(error)?;
@@ -66,13 +95,19 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
             return Err(format!("不能备份符号链接：{}", path.display()));
         }
         if metadata.is_dir() {
+            if relative.starts_with(BOT_DIRECTORY) && relative != Path::new(BOT_DIRECTORY) {
+                let name = relative
+                    .to_str()
+                    .ok_or("备份路径不是 UTF-8")?
+                    .replace('\\', "/");
+                zip.add_directory(name, zip::write::SimpleFileOptions::default())
+                    .map_err(error)?;
+            }
             for entry in fs::read_dir(path).map_err(error)? {
                 append(zip, root, &entry.map_err(error)?.path(), remaining)?;
             }
         } else if metadata.is_file() {
-            let name = path
-                .strip_prefix(root)
-                .map_err(error)?
+            let name = relative
                 .to_str()
                 .ok_or("备份路径不是 UTF-8")?
                 .replace('\\', "/");
@@ -94,10 +129,8 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
         }
         Ok(())
     }
-    let target = parent
-        .canonicalize()
-        .map_err(error)?
-        .join(destination.file_name().ok_or("无效备份路径")?);
+    let parent = parent.canonicalize().map_err(error)?;
+    let target = parent.join(destination.file_name().ok_or("无效备份路径")?);
     let mut remaining = MAX_BYTES;
     for (directory, _) in DIRECTORY_VERSIONS {
         let _notes = (directory == crate::notes::DIRECTORY).then(crate::notes::lock_storage);
@@ -114,7 +147,33 @@ pub(crate) fn export(root: &Path, destination: &Path) -> Result<(), String> {
             if directory == crate::chat::knowledge_base::DIRECTORY {
                 crate::chat::knowledge_base::checkpoint_for_backup(&path)?;
             }
-            append(&mut zip, root, &path, &mut remaining)?;
+            let bot_db = path.join(BOT_DATABASE);
+            if directory == BOT_DIRECTORY && bot_db.exists() {
+                if !path.symlink_metadata().map_err(error)?.is_dir() {
+                    return Err("Bot 备份源必须是本机目录".into());
+                }
+                let snapshot = tempfile::tempdir_in(&parent).map_err(error)?;
+                let snapshot_dir = snapshot.path().join(BOT_DIRECTORY);
+                fs::create_dir(&snapshot_dir).map_err(error)?;
+                let snapshot_db = snapshot_dir.join(BOT_DATABASE);
+                let db = open_bot_database(&bot_db)?;
+                db.busy_timeout(std::time::Duration::from_secs(5))
+                    .map_err(error)?;
+                db.execute(
+                    "VACUUM INTO ?1",
+                    [snapshot_db.to_str().ok_or("备份路径不是 UTF-8")?],
+                )
+                .map_err(|err| format!("无法备份 Bot 数据库：{err}"))?;
+                append(&mut zip, snapshot.path(), &snapshot_db, &mut remaining)?;
+                for entry in fs::read_dir(&path).map_err(error)? {
+                    let entry = entry.map_err(error)?;
+                    if entry.file_name() != BOT_DATABASE {
+                        append(&mut zip, root, &entry.path(), &mut remaining)?;
+                    }
+                }
+            } else {
+                append(&mut zip, root, &path, &mut remaining)?;
+            }
         }
     }
     zip.finish().map_err(error)?;
@@ -213,9 +272,7 @@ pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<(), String> {
         {
             return Err(format!("无效或重复的备份路径：{name}"));
         }
-        if crate::chat::history_projection::is_archive_sidecar(path)
-            || crate::chat::knowledge_base::is_backup_sidecar(path)
-        {
+        if is_backup_sidecar(path) {
             continue;
         }
         let destination = data.join(path);
@@ -270,6 +327,18 @@ pub(crate) fn prepare(root: &Path, archive: &Path) -> Result<(), String> {
             .sync_all()
             .map_err(error)?;
     }
+    let bot_db = data.join(BOT_DIRECTORY).join(BOT_DATABASE);
+    if bot_db.exists() {
+        let db = open_bot_database(&bot_db)?;
+        db.prepare("SELECT id, slug FROM bots LIMIT 0")
+            .map_err(error)?;
+        let check: String = db
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .map_err(error)?;
+        if check != "ok" {
+            return Err(format!("Bot 数据库备份损坏：{check}"));
+        }
+    }
     fs::write(temporary.path().join("ready"), FORMAT).map_err(error)?;
     fs::OpenOptions::new()
         .write(true)
@@ -310,6 +379,11 @@ pub(crate) fn restore_at_startup(root: &Path) -> Result<(), String> {
         }
         fs::rename(incoming, current).map_err(error)?;
     }
+    if previous.join(BOT_DIRECTORY).is_dir() {
+        crate::chat::orchestration_queue::OrchestrationQueue::reconcile_restored_bot_mail(
+            root, &previous,
+        )?;
+    }
     let retained = sibling(
         root,
         &format!("chat-before-restore-{}", uuid::Uuid::new_v4()),
@@ -325,6 +399,139 @@ mod tests {
         memory_dir_at, read_layer_at, save_layer_at, tool_modify_at, MemoryLayer,
     };
     use std::io::Write;
+
+    #[test]
+    fn full_archive_restores_live_bot_data_and_home_files() {
+        use crate::bots::{
+            items::{list_items, save_item, SaveBotItemArgs},
+            store::{
+                direct::{DirectKind, DirectSend, DirectSendRoute, DirectSource},
+                BotStore,
+            },
+            types::BotCreateInput,
+        };
+
+        let workspace = tempfile::tempdir().unwrap();
+        let source = workspace.path().join("source");
+        let target = workspace.path().join("target");
+        let store = BotStore::open(source.join("bots")).unwrap();
+        let create = |name: &str| {
+            store
+                .create_bot(BotCreateInput {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0
+        };
+        let sender = create("Assistant");
+        let recipient = create("Researcher");
+        store
+            .set_home_conversation_id(&sender.id, "conv_sender")
+            .unwrap();
+        store
+            .set_home_conversation_id(&recipient.id, "conv_recipient")
+            .unwrap();
+        save_item(
+            &store,
+            &recipient.id,
+            "conv_recipient",
+            SaveBotItemArgs {
+                title: Some("Prepare the report".into()),
+                done_means: Some("A verified report".into()),
+                conversation_id: Some("conv_recipient".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let message = store
+            .direct_send(
+                &DirectSource {
+                    bot_id: &sender.id,
+                    conversation_id: "conv_sender",
+                    scope_id: "conv_sender",
+                    operation_key: None,
+                },
+                &DirectSend {
+                    target: &recipient.id,
+                    subject: "Report",
+                    body: "Please check the attachment",
+                    kind: DirectKind::Question,
+                    item_number: None,
+                    new_topic: false,
+                    causal_message_id: None,
+                },
+                &DirectSendRoute {
+                    to_bot_id: &recipient.id,
+                    target_conversation_id: "conv_recipient",
+                    item_uid: None,
+                },
+                |_| Ok("Check the attachment".into()),
+            )
+            .unwrap();
+        let home = store.bot_home_dir(&recipient);
+        fs::write(home.join("SOUL.md"), b"Research and verify reports").unwrap();
+        fs::write(home.join("MEMORY.md"), b"Remember the weekly report").unwrap();
+        fs::create_dir_all(home.join("deliverables/drafts")).unwrap();
+        fs::write(home.join("deliverables/report.bin"), [0, 1, 2, 255]).unwrap();
+        fs::create_dir_all(source.join("conversations")).unwrap();
+        fs::write(
+            source.join("conversations/conv_recipient.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "botId": recipient.id,
+                "workingDir": home,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let archive = workspace.path().join("chat.zip");
+        assert!(
+            source
+                .join("bots/bots.sqlite-wal")
+                .metadata()
+                .unwrap()
+                .len()
+                > 0
+        );
+        export(&source, &archive).unwrap();
+        prepare(&target, &archive).unwrap();
+        restore_at_startup(&target).unwrap();
+        let restored = BotStore::open(target.join("bots")).unwrap();
+        let bot = restored.get_bot(&recipient.id).unwrap();
+        let restored_home = restored.bot_home_dir(&bot);
+        assert_eq!(bot.home_conversation_id.as_deref(), Some("conv_recipient"));
+        assert_eq!(
+            restored.read_soul_document(&bot.id).unwrap().content,
+            "Research and verify reports"
+        );
+        assert_eq!(
+            restored.read_memory_document(&bot.id).unwrap().content,
+            "Remember the weekly report"
+        );
+        assert_eq!(
+            list_items(&restored, &bot.id, false).unwrap()[0].title,
+            "Prepare the report"
+        );
+        assert_eq!(
+            restored
+                .direct_message(&message.message_id)
+                .unwrap()
+                .unwrap()
+                .body,
+            "Please check the attachment"
+        );
+        assert_eq!(
+            fs::read(restored_home.join("deliverables/report.bin")).unwrap(),
+            [0, 1, 2, 255]
+        );
+        assert!(restored_home.join("deliverables/drafts").is_dir());
+        let conversation: serde_json::Value = serde_json::from_slice(
+            &fs::read(target.join("conversations/conv_recipient.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(conversation["workingDir"], serde_json::json!(restored_home));
+    }
 
     #[test]
     fn full_archive_roundtrips_notes_and_trash_and_preserves_previous_notes() {
@@ -604,11 +811,14 @@ mod tests {
         save_layer_at(&memory, MemoryLayer::L1, "keep memory").unwrap();
         fs::create_dir_all(target.join("knowledge_base")).unwrap();
         fs::write(target.join("knowledge_base/libraries.json"), b"keep kb").unwrap();
+        fs::create_dir_all(target.join("bots/existing")).unwrap();
+        fs::write(target.join("bots/existing/notes.md"), b"keep Bot files").unwrap();
         let archive = workspace.path().join("old.zip");
         for (version, note, mem) in [
             (1, "keep me", "keep memory"),
             (2, "from version 2", "keep memory"),
             (3, "from version 3", "from version 3 memory"),
+            (4, "from version 4", "from version 4 memory"),
         ] {
             let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
             let options = zip::write::SimpleFileOptions::default();
@@ -627,6 +837,11 @@ mod tests {
                 zip.start_file("chat-memory/L1.md", options).unwrap();
                 zip.write_all(mem.as_bytes()).unwrap();
             }
+            if version >= 4 {
+                zip.start_file("knowledge_base/libraries.json", options)
+                    .unwrap();
+                zip.write_all(b"keep kb").unwrap();
+            }
             zip.finish().unwrap();
 
             prepare(&target, &archive).unwrap();
@@ -643,6 +858,10 @@ mod tests {
                 fs::read_to_string(target.join("knowledge_base/libraries.json")).unwrap(),
                 "keep kb"
             );
+            assert_eq!(
+                fs::read(target.join("bots/existing/notes.md")).unwrap(),
+                b"keep Bot files"
+            );
         }
 
         let archive = workspace.path().join("current.zip");
@@ -652,6 +871,7 @@ mod tests {
         assert_eq!(target.join("notes").read_dir().unwrap().count(), 0);
         assert_eq!(memory.read_dir().unwrap().count(), 0);
         assert_eq!(target.join("knowledge_base").read_dir().unwrap().count(), 0);
+        assert_eq!(target.join("bots").read_dir().unwrap().count(), 0);
     }
     #[test]
     fn restart_resumes_after_old_directory_was_moved() {

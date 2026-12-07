@@ -880,12 +880,7 @@ impl OrchestrationQueue {
     }
     pub(crate) fn load(directory: &Path) -> Result<Self, String> {
         let path = directory.join(FILE_NAME);
-        let mut snapshot: Snapshot = match fs::read(&path) {
-            Ok(raw) => serde_json::from_slice(&raw)
-                .map_err(|error| format!("Decode orchestration queue: {error}"))?,
-            Err(error) if error.kind() == ErrorKind::NotFound => Snapshot::default(),
-            Err(error) => return Err(format!("Read orchestration queue: {error}")),
-        };
+        let mut snapshot = Self::read_snapshot(&path)?;
         let mut interrupted = false;
         for message in snapshot
             .threads
@@ -923,6 +918,57 @@ impl OrchestrationQueue {
     fn persist(path: &Path, snapshot: &Snapshot) -> Result<(), String> {
         let text = serde_json::to_string(snapshot).map_err(|error| error.to_string())?;
         atomic_write(path, &text, "orchestration queue")
+    }
+
+    fn read_snapshot(path: &Path) -> Result<Snapshot, String> {
+        match fs::read(path) {
+            Ok(raw) => serde_json::from_slice(&raw)
+                .map_err(|error| format!("Decode orchestration queue: {error}")),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Snapshot::default()),
+            Err(error) => Err(format!("Read orchestration queue: {error}")),
+        }
+    }
+
+    pub(crate) fn reconcile_restored_bot_mail(root: &Path, retained: &Path) -> Result<(), String> {
+        let path = root.join("orchestration").join(FILE_NAME);
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("Read pre-restore orchestration queue: {error}")),
+        };
+        let old_queue = retained.join(FILE_NAME);
+        let mut snapshot: Snapshot = match serde_json::from_slice(&raw) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("Retaining the unreadable pre-restore orchestration queue: {error}");
+                fs::rename(path, old_queue).map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+        };
+        let mut changed = false;
+        for thread in snapshot.threads.values_mut() {
+            let old_len = thread.messages.len();
+            thread.messages.retain(|message| {
+                message.owner != super::orchestration::BOT_EVENT_OWNER
+                    || !message.request.as_ref().is_some_and(|request| {
+                        request
+                            .id
+                            .starts_with(super::orchestration::BOT_PEER_REQUEST_PREFIX)
+                    })
+            });
+            changed |= thread.messages.len() != old_len;
+        }
+        if changed {
+            if !old_queue.try_exists().map_err(|error| error.to_string())? {
+                super::storage::atomic_write_bytes(
+                    &old_queue,
+                    &raw,
+                    "pre-restore orchestration queue",
+                )?;
+            }
+            Self::persist(&path, &snapshot)?;
+        }
+        Ok(())
     }
 
     fn commit<T>(
@@ -2809,6 +2855,64 @@ mod tests {
         let origin = queue.delegation_projection(&resumed.id).0.unwrap();
         assert_eq!(origin.thread_id, "parent");
         assert_eq!(origin.agent_id.as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn chat_restore_clears_stale_bot_mail_receipts_and_preserves_other_queue_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let archive_dir = tempfile::tempdir().unwrap();
+        let archive = archive_dir.path().join("chat.zip");
+        let queue_dir = root.path().join("orchestration");
+        let owner = super::super::orchestration::BOT_EVENT_OWNER;
+        crate::backup::chat_archive::export(root.path(), &archive).unwrap();
+
+        let queue = OrchestrationQueue::load(&queue_dir).unwrap();
+        let request = "bot-peer:work-request";
+        let (work, _) = queue
+            .save_submission(
+                owner,
+                "recipient",
+                "work request",
+                Some(request),
+                Some("bot:recipient".into()),
+                QueueStatus::Queued,
+                false,
+                None,
+            )
+            .unwrap();
+        queue
+            .claim_next("recipient", None, Ok(()))
+            .unwrap()
+            .unwrap();
+        queue
+            .finish_turn(
+                "recipient",
+                &work.id,
+                AutomationTurnOutcome::Completed("result after backup".into()),
+            )
+            .unwrap();
+        let (kickoff, _) = queue
+            .save_submission(
+                owner,
+                "recipient",
+                "kickoff",
+                Some("bot-kickoff:recipient"),
+                Some("bot:recipient".into()),
+                QueueStatus::Queued,
+                false,
+                None,
+            )
+            .unwrap();
+        drop(queue);
+
+        crate::backup::chat_archive::prepare(root.path(), &archive).unwrap();
+        crate::backup::chat_archive::restore_at_startup(root.path()).unwrap();
+        let restored = OrchestrationQueue::load(&queue_dir).unwrap();
+        assert!(restored.lookup_request(owner, request).is_none());
+        assert_eq!(
+            restored.get(owner, &kickoff.id).unwrap().status,
+            QueueStatus::Queued
+        );
     }
 
     #[test]

@@ -233,8 +233,8 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       export: api.exportChatBackup,
       restore: api.restoreChatBackup,
       confirmRestore: () => confirm(lang === 'zh'
-        ? '将替换项目记录、助手、集和全部聊天数据。备份涵盖的笔记、文件夹、回收站、L1/L2 记忆和知识库也会被替换。恢复后应用会重启，原数据保留在本机。继续？'
-        : 'Replace project records, assistants, sets and all chat data? The restore also replaces notes, folders, Trash, L1/L2 memory and knowledge bases when covered by the archive. The app restarts after restore and retains your previous data locally.',
+        ? '将替换项目记录、助手、集和全部聊天数据。备份涵盖的笔记、记忆、知识库和数字员工数据（含家目录文件）也会被替换。恢复后应用会重启，原数据保留在本机。继续？'
+        : 'Replace project records, assistants, sets and all chat data? The restore also replaces notes, memory, knowledge bases and Bot data (including home files) when covered by the archive. The app restarts after restore and retains your previous data locally.',
       { title: lang === 'zh' ? '恢复聊天全量备份' : 'Restore full chat backup', kind: 'warning' }),
     },
     webdav: {
