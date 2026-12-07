@@ -433,7 +433,7 @@ fn bot_send_creates_bots_dispatches_initial_work_and_enforces_caller_limits() {
             "title": "日常工作对话",
             "provider_id": "",
             "model": "",
-            "messages": [{"id": "msg_u1", "role": "user", "content": "创建一个代码审查 Bot 去检查模块边界"}],
+            "messages": [{"id": "msg_u1", "role": "user", "content": "创建一个代码审查 Bot 去检查模块边界", "timestamp": 1}],
             "created_at": 1,
             "updated_at": 1
         }))

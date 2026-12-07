@@ -219,7 +219,10 @@ fn remap(value: &mut serde_json::Value, source: &str, target: &str) {
                             .trim_start_matches(['/', '\\'])
                             .starts_with(&format!("{dir}\\"))
                 }) {
-                    *text = format!("{target}{}", tail.replace('\\', "/"));
+                    *text = format!(
+                        "{target}{}",
+                        tail.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR)
+                    );
                 }
             }
         }

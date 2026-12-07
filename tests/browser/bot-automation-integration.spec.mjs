@@ -1067,7 +1067,7 @@ test('Centered timeline notices verify exact column centering, Bot avatar identi
   await page.getByRole('button', { name: '聊天', exact: true }).click()
   await page.locator('.chat-dock-shell').getByText('专项周报子话题').click()
   // Close RightDock so main chat column occupies full center stage
-  await page.locator('.chat-dock-shell').getByRole('button', { name: /关闭|收起/ }).first().click().catch(() => {})
+  await page.getByRole('button', { name: /^(面板|关闭面板)$/, expanded: true }).click()
 
   const dmWriterBtn = page.getByRole('button', { name: '已发消息给 X AI 笔杆' })
   const designBtn = page.getByRole('button', { name: '已发消息给 视觉设计师' })
