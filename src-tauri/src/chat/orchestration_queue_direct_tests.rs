@@ -518,7 +518,7 @@ fn bot_send_creates_bots_dispatches_initial_work_and_enforces_caller_limits() {
             &json!({
                 "action": "create",
                 "name": "架构审查员",
-                "template_id": "pr-reviewer",
+                "template_id": "code-review",
                 "include_schedules": false,
                 "task": "请审查 architecture-boundaries.json 并输出风险摘要"
             }),
