@@ -3715,6 +3715,7 @@ html[data-focus-source="keyboard"] .kv-cli-entry:focus-visible {
 }
 
 .kv-modal-backdrop,
+.kv-modal-scrim,
 dialog.kv-modal::backdrop {
   background: color-mix(in srgb, var(--text) 30%, transparent);
   -webkit-backdrop-filter: blur(1px);

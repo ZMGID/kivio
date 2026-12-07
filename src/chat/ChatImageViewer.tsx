@@ -261,7 +261,7 @@ export function ChatImageViewer({
 
   return (
     <section
-      className={`chat-motion-pane-in flex min-h-0 flex-1 flex-col bg-[color-mix(in_srgb,var(--theme-surface-soft)_55%,var(--theme-surface))]${
+      className={`kv-modal-scrim chat-motion-pane-in flex min-h-0 flex-1 flex-col${
         toolbarInTitlebar ? ' border-t border-[var(--theme-surface-border)]/70' : ''
       }`}
       aria-label={t.chatImageViewerLabel}
@@ -273,12 +273,17 @@ export function ChatImageViewer({
             {toolbarContent}
           </header>
         )}
-      <div className="custom-scrollbar min-h-0 flex-1 overflow-auto px-6 py-6">
+      <div
+        className="custom-scrollbar min-h-0 flex-1 cursor-pointer overflow-auto px-6 py-6"
+        onClick={(event) => {
+          if (!(event.target instanceof HTMLImageElement)) onClose()
+        }}
+      >
         <div className="flex min-h-full items-center justify-center">
           <img
             src={fullSrc ?? item.src}
             alt={item.alt ?? ''}
-            className="block rounded-lg bg-[var(--theme-surface)] shadow-md ring-1 ring-black/8 dark:ring-white/10"
+            className="block cursor-default rounded-lg bg-[var(--theme-surface)] shadow-md ring-1 ring-black/8 dark:ring-white/10"
             style={{
               width: zoom <= 1 ? 'auto' : `${zoom * 100}%`,
               maxWidth: zoom <= 1 ? '100%' : 'none',

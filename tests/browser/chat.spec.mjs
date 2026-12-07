@@ -3,6 +3,48 @@ import { expect, test } from '@playwright/test'
 const fixture = '/scripts/fixtures/chat-performance.html'
 const viewport = '.chat-scroll-viewport'
 
+test('dims the conversation and closes image preview from the surrounding area', async ({ page }) => {
+  await page.addInitScript(() => {
+    const image = new URL('/search-icons/grok.png', location.origin)
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([{
+      id: 'image-preview', title: '图片预览对话', created_at: 1, updated_at: 2, revision: 1,
+      provider_id: 'demo', model: 'dev-model', agent_runtime: { kind: 'native' },
+      messages: [
+        { id: 'question', role: 'user', content: '显示一张图片', timestamp: 1 },
+        { id: 'answer', role: 'assistant', content: `![示例图片](${image})`, timestamp: 2 },
+      ],
+    }]))
+  })
+  await page.goto('/#chat/image-preview')
+  const thumbnail = page.getByRole('button', { name: '预览图片', exact: true })
+  await thumbnail.click()
+
+  const preview = page.getByRole('region', { name: '图片查看' })
+  await preview.getByRole('img', { name: '示例图片' }).click()
+  await expect(preview).toBeVisible()
+  await page.getByRole('button', { name: '放大', exact: true }).click()
+  const zoom = page.getByRole('button', { name: '重置缩放' })
+  await expect(zoom).toHaveText('125%')
+  await zoom.click()
+
+  const bounds = await preview.boundingBox()
+  await page.mouse.click(bounds.x + 8, bounds.y + bounds.height / 2)
+  await expect(preview).toBeHidden()
+  await expect(thumbnail).toBeVisible()
+
+  await thumbnail.click()
+  const backgroundAlpha = await preview.evaluate(element => {
+    const context = document.createElement('canvas').getContext('2d')
+    context.fillStyle = getComputedStyle(element).backgroundColor
+    context.fillRect(0, 0, 1, 1)
+    return context.getImageData(0, 0, 1, 1).data[3]
+  })
+  expect(backgroundAlpha).toBeGreaterThan(0)
+  expect(backgroundAlpha).toBeLessThan(255)
+  await page.keyboard.press('Escape')
+  await expect(preview).toBeHidden()
+})
+
 test.describe('project sidebar conversation gestures', () => {
   test.beforeEach(async ({ page }) => {
     await page.addInitScript(() => {
