@@ -34,8 +34,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
+      ci_verified: ${{ steps.checks.outputs.ci }}
+      sdk_verified: ${{ steps.checks.outputs.sdk }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,9 +57,26 @@ jobs:
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
+      - id: checks
+        name: Find successful main checks for the tagged commit
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_checks) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          for workflow in ci agent-sdk; do
+            verified=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow.yml/runs" \
+              -f branch=main -f event=push -f status=success -f head_sha="$SHA" -F per_page=1 \
+              --jq '.workflow_runs | length > 0')
+            key=ci
+            if [[ "$workflow" == agent-sdk ]]; then key=sdk; fi
+            echo "$key=$verified" >> "$GITHUB_OUTPUT"
+          done
+
   ci:
     needs: source
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_checks) }}
+    if: ${{ needs.source.outputs.ci_verified != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.skip_checks) }}
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
@@ -65,7 +85,7 @@ jobs:
 
   sdk:
     needs: source
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_checks) }}
+    if: ${{ needs.source.outputs.sdk_verified != 'true' && !(github.event_name == 'workflow_dispatch' && inputs.skip_checks) }}
     permissions:
       contents: read
     uses: ./.github/workflows/agent-sdk.yml
@@ -104,8 +124,8 @@ jobs:
       !cancelled() &&
       needs.source.result == 'success' &&
       needs.model-database.result == 'success' &&
-      (needs.ci.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.skip_checks && needs.ci.result == 'skipped')) &&
-      (needs.sdk.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.skip_checks && needs.sdk.result == 'skipped'))
+      (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && (needs.source.outputs.ci_verified == 'true' || (github.event_name == 'workflow_dispatch' && inputs.skip_checks)))) &&
+      (needs.sdk.result == 'success' || (needs.sdk.result == 'skipped' && (needs.source.outputs.sdk_verified == 'true' || (github.event_name == 'workflow_dispatch' && inputs.skip_checks))))
     env:
       BUILD_REF: ${{ needs.source.outputs.sha }}
     # Both platform jobs upload their verified installers into this release.
