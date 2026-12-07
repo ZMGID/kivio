@@ -5167,8 +5167,7 @@ mod tests {
             let mut responses = BufReader::new(read).lines();
             let mut calls = BufReader::new(agent_read).lines();
             let mut next_id = 3;
-            let verify =
-                acp_session_is_listed(&mut responses, &mut write, "target", &mut next_id);
+            let verify = acp_session_is_listed(&mut responses, &mut write, "target", &mut next_id);
             let peer = async {
                 for (params, page) in [
                     (
@@ -5187,10 +5186,7 @@ mod tests {
                 }
             };
             let (result, ()) = tokio::join!(verify, peer);
-            assert_eq!(
-                result.as_ref().copied().map_err(String::as_str),
-                expected
-            );
+            assert_eq!(result.as_ref().copied().map_err(String::as_str), expected);
             assert_eq!(next_id, 5);
         }
     }

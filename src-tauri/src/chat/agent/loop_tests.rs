@@ -193,10 +193,12 @@ impl AgentHost for TestHost {
                     .unwrap()
                     .push(export_history(history.context()));
                 if self.fail_compaction_checkpoint
-                    && history.active_path().last().is_some_and(|entry| matches!(
-                        entry.kind,
-                        kivio_agent_sdk::agent::SessionEntryKind::Compaction { .. }
-                    ))
+                    && history.active_path().last().is_some_and(|entry| {
+                        matches!(
+                            entry.kind,
+                            kivio_agent_sdk::agent::SessionEntryKind::Compaction { .. }
+                        )
+                    })
                 {
                     return Err("checkpoint persistence failed".into());
                 }
@@ -870,7 +872,9 @@ fn long_summary_sse(prefix: &str) -> String {
 /// 同上，但 content 包在 `<summary>...</summary>` 内（验证 extract_summary_text 抽签）。
 fn long_summary_sse_tagged(prefix: &str) -> String {
     let pad = "细节填充".repeat(60);
-    format!(r#"{{"choices":[{{"delta":{{"content":"<summary>\n{prefix}{pad}\n</summary>"}},"finish_reason":"stop"}}]}}"#)
+    format!(
+        r#"{{"choices":[{{"delta":{{"content":"<summary>\n{prefix}{pad}\n</summary>"}},"finish_reason":"stop"}}]}}"#
+    )
 }
 
 /// A complete archived group exceeding the recent-history budget.
@@ -3450,10 +3454,7 @@ async fn recovery_followed_by_success_drops_stale_degraded_card() {
 
 #[tokio::test]
 async fn run_loop_empty_planning_response_fails_without_executing_tools() {
-    let server = MockModelServer::start(vec![
-        final_answer_sse(""),
-        final_answer_sse(""),
-    ]);
+    let server = MockModelServer::start(vec![final_answer_sse(""), final_answer_sse("")]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
     let host = Arc::new(TestHost::default());
@@ -3928,7 +3929,8 @@ fn summary_auth_failure() -> MockResponse {
 
 fn final_answer_sse(text: &str) -> MockResponse {
     MockResponse::Sse(vec![
-        serde_json::json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}).to_string(),
+        serde_json::json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]})
+            .to_string(),
         "[DONE]".to_string(),
     ])
 }
@@ -5102,7 +5104,8 @@ async fn collaboration_returns_each_parent_answer_directly() {
         ("我先核对，再给你结论。", 1, true),
     ] {
         let events = vec![
-            serde_json::json!({"choices":[{"delta":{"content":answer},"finish_reason":"stop"}]}).to_string(),
+            serde_json::json!({"choices":[{"delta":{"content":answer},"finish_reason":"stop"}]})
+                .to_string(),
             "[DONE]".into(),
         ];
         let server = MockModelServer::start(vec![
@@ -5727,9 +5730,7 @@ async fn compaction_fix_overflow_finish_exhaustion_preserves_original_history() 
 /// does not repeat it on later steps.
 #[tokio::test]
 async fn todo_list_missing_from_history_is_restated_once_at_the_end() {
-    let response = || {
-        final_answer_sse("继续推进。")
-    };
+    let response = || final_answer_sse("继续推进。");
     let server = MockModelServer::start(vec![response(), response()]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -5807,13 +5808,7 @@ async fn todo_list_missing_from_history_is_restated_once_at_the_end() {
 
 #[tokio::test]
 async fn queued_follow_ups_without_tool_calls_keep_periodic_todo_reminders() {
-    let server = MockModelServer::start(
-        (0..12)
-            .map(|_| {
-                final_answer_sse("answer")
-            })
-            .collect(),
-    );
+    let server = MockModelServer::start((0..12).map(|_| final_answer_sse("answer")).collect());
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     config.tools.push(crate::chat::todo::todo_write_tool());
