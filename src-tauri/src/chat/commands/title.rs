@@ -39,6 +39,8 @@ enum AutoTitleAttemptState {
 struct AutoTitleAttempt {
     user_message_id: String,
     state: AutoTitleAttemptState,
+    /// 轮末兜底是否已经跑过（它可能跑在标题请求还在飞的时候）。
+    turn_ended: bool,
 }
 
 fn auto_title_attempts() -> &'static Mutex<HashMap<String, AutoTitleAttempt>> {
@@ -59,42 +61,54 @@ fn set_auto_title_attempt(
         AutoTitleAttempt {
             user_message_id: user_message_id.to_string(),
             state,
+            turn_ended: false,
         },
     );
 }
 
+/// 返回 true 表示“轮末兜底已经跑过且这次失败了”：调用方应立即补一次重试。
 fn finish_auto_title_attempt(
     conversation_id: &str,
     user_message_id: &str,
     state: AutoTitleAttemptState,
-) {
+) -> bool {
     let mut map = auto_title_attempts()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = map.get_mut(conversation_id) {
         if entry.user_message_id == user_message_id {
             entry.state = state;
+            return state == AutoTitleAttemptState::Failed && entry.turn_ended;
         }
     }
+    false
 }
 
 fn should_retry_at_turn_end(conversation_id: &str, user_message_id: &str) -> bool {
     let mut map = auto_title_attempts()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    match map.get(conversation_id) {
-        Some(entry) if entry.user_message_id == user_message_id => match entry.state {
-            AutoTitleAttemptState::InFlight => false,
-            AutoTitleAttemptState::Completed | AutoTitleAttemptState::NoModel => {
-                map.remove(conversation_id);
-                false
+    let state = match map.get(conversation_id) {
+        Some(entry) if entry.user_message_id == user_message_id => Some(entry.state),
+        _ => None,
+    };
+    match state {
+        None => true,
+        Some(AutoTitleAttemptState::InFlight) => {
+            // 轮末比标题请求先到：记下来，让该请求失败时知道已经没有第二次轮末兜底了。
+            if let Some(entry) = map.get_mut(conversation_id) {
+                entry.turn_ended = true;
             }
-            AutoTitleAttemptState::Failed => {
-                map.remove(conversation_id);
-                true
-            }
-        },
-        _ => true,
+            false
+        }
+        Some(AutoTitleAttemptState::Completed) | Some(AutoTitleAttemptState::NoModel) => {
+            map.remove(conversation_id);
+            false
+        }
+        Some(AutoTitleAttemptState::Failed) => {
+            map.remove(conversation_id);
+            true
+        }
     }
 }
 
@@ -344,11 +358,23 @@ fn schedule_auto_title_summary_inner(
             }
             Err(TitleModelOutcome::Failed) => {
                 if let Some(user_id) = tracked_user_id.as_deref() {
-                    finish_auto_title_attempt(
+                    let retry_now = finish_auto_title_attempt(
                         &conversation_id,
                         user_id,
                         AutoTitleAttemptState::Failed,
                     );
+                    // 轮末兜底已经跑过（它看到 InFlight 直接返回了）：这里就是唯一的重试机会。
+                    // 补一次不再追踪的尝试，避免无限重试。
+                    if retry_now {
+                        schedule_auto_title_summary_inner(
+                            app.clone(),
+                            settings.clone(),
+                            conversation.clone(),
+                            first_user.clone(),
+                            assistant_content.clone(),
+                            None,
+                        );
+                    }
                 }
                 return;
             }
@@ -1190,6 +1216,29 @@ mod tests {
         set_auto_title_attempt(&cid, "u1", AutoTitleAttemptState::InFlight);
         finish_auto_title_attempt(&cid, "u1", AutoTitleAttemptState::Completed);
         assert!(!should_retry_at_turn_end(&cid, "u1"));
+    }
+
+    #[test]
+    fn in_flight_failure_after_turn_end_asks_for_an_immediate_retry() {
+        let cid = format!("conv_retry_after_turn_end_{}", uuid::Uuid::new_v4());
+        set_auto_title_attempt(&cid, "u1", AutoTitleAttemptState::InFlight);
+        // 轮末比标题请求先到：这一次不重试，但记下“已经没有下一次轮末兜底了”。
+        assert!(!should_retry_at_turn_end(&cid, "u1"));
+        assert!(finish_auto_title_attempt(
+            &cid,
+            "u1",
+            AutoTitleAttemptState::Failed
+        ));
+
+        // 没有轮末先到的情况仍然由轮末自己重试，不需要立即补。
+        let cid2 = format!("conv_retry_plain_{}", uuid::Uuid::new_v4());
+        set_auto_title_attempt(&cid2, "u1", AutoTitleAttemptState::InFlight);
+        assert!(!finish_auto_title_attempt(
+            &cid2,
+            "u1",
+            AutoTitleAttemptState::Failed
+        ));
+        assert!(should_retry_at_turn_end(&cid2, "u1"));
     }
 
     #[test]

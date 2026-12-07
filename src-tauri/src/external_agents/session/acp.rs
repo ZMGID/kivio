@@ -3733,6 +3733,8 @@ impl AntigravityWake {
                         steps: Vec::new(),
                     }
                 }
+                // 会话中途退出不等于子代理失败：它可能仍在后台跑，所以保持上游语义
+                // （发一条 is_error:false 的「Started」，卡片留在“运行中”）。
                 Err(_) => UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
                     content: "Started".to_string(),
@@ -3856,7 +3858,12 @@ async fn acp_read_prompt(
                         )
                         .await;
                     }
-                    return Err("cancelled".to_string());
+                    return Err(
+                        // 尾段（用量遥测 / Antigravity 唤醒结算）取消时已经没有待消费的 prompt 响应可
+                        // 排空：若保留会话，迟到的 `session/update` 会被下一轮当成正文增量。
+                        // 按「会话已失联」丢弃，保持“保留会话 ⇒ 流位置在轮次边界”这一不变式。
+                        crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string(),
+                    );
                 }
                 Ok(SessionCommand::Close) => return Err("closed".to_string()),
                 Ok(SessionCommand::Steer { accepted, .. }) => {
@@ -5818,7 +5825,11 @@ mod tests {
             .unwrap();
             let updates: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
             if cancel {
-                assert_eq!(result, Err("cancelled".to_string()));
+                // 尾段取消没有可排空的 prompt 响应：出口是「会话已失联」，由 run.rs 丢弃 live 会话。
+                assert_eq!(
+                    result,
+                    Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string())
+                );
                 assert_eq!(updates.len(), 1);
             } else {
                 assert_eq!(result, Ok(()));

@@ -34,7 +34,7 @@ import { ToolAccessIcon, ToolAgentIcon, ToolArtifactsIcon, ToolAskUserIcon, Tool
 import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { api } from '../api/tauri'
 import { HistoricalToolResult } from './HistoricalToolResult'
-import { useLang, useT, type I18n } from '../components/i18n'
+import { useLang, useT, type I18n, type Lang } from '../components/i18n'
 import { automationHash, setHash } from './chatRoutes'
 import { loadAttachmentDataUrl } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
@@ -1215,19 +1215,19 @@ function stringListTarget(value: unknown): string {
     .join(' · ')
 }
 
-function durationArgLabel(args: Record<string, unknown> | null): string {
+function durationArgLabel(lang: Lang, args: Record<string, unknown> | null): string {
   const ms = typeof args?.durationMs === 'number' && Number.isFinite(args.durationMs)
     ? args.durationMs
     : typeof args?.duration_ms === 'number' && Number.isFinite(args.duration_ms)
       ? args.duration_ms
       : undefined
-  if (ms !== undefined && ms >= 0) return formatWorkDuration(ms)
+  if (ms !== undefined && ms >= 0) return formatWorkDuration(ms, lang)
   const seconds = typeof args?.delaySeconds === 'number' && Number.isFinite(args.delaySeconds)
     ? args.delaySeconds
     : typeof args?.seconds === 'number' && Number.isFinite(args.seconds)
       ? args.seconds
       : undefined
-  if (seconds !== undefined && seconds >= 0) return formatWorkDuration(seconds * 1000)
+  if (seconds !== undefined && seconds >= 0) return formatWorkDuration(seconds * 1000, lang)
   return firstString(args?.duration)
 }
 
@@ -1341,7 +1341,7 @@ function formatReadFilePreview(t: I18n, view: ReadFileView): string {
 
 /** 折叠行的「目标」：以输入参数为主（文件名 / 命令 / pattern / url），不含动词、不含结果。
  *  Cursor 风格 —— 行内只呈现「动词 + 目标」，其余细节（结果、diff、错误）放展开区。 */
-function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
+function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
   const schedule = antigravitySchedule(toolCall)
   if (schedule) {
     const delay = schedule.seconds === undefined ? '' : fill(t.chatNativeScheduleDelay, 'n', schedule.seconds)
@@ -1409,7 +1409,7 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'find': {
         const pattern = compactText(firstString(args?.pattern, args?.glob), 140)
         const dir = firstString(args?.path, args?.SearchDirectory)
-        return dir && dir !== '.' ? `${pattern} in ${basename(dir)}` : pattern
+        return dir && dir !== '.' ? `${pattern} · ${basename(dir)}` : pattern
       }
       case 'ls':
       case 'list_dir':
@@ -1481,18 +1481,18 @@ function getToolTarget(t: I18n, toolCall: ToolCallRecord): string {
       case 'cron_list':
         return compactText(firstString(args?.cron, args?.schedule, args?.prompt, args?.id), 140)
       case 'schedule_wakeup':
-        return compactText([durationArgLabel(args), firstString(args?.reason, args?.prompt)].filter(Boolean).join(' · '), 140)
+        return compactText([durationArgLabel(lang, args), firstString(args?.reason, args?.prompt)].filter(Boolean).join(' · '), 140)
       case 'sleep':
-        return compactText(durationArgLabel(args), 80)
+        return compactText(durationArgLabel(lang, args), 80)
       case 'clock':
-        return compactText(firstString(args?.currentTime) || durationArgLabel(args), 80)
+        return compactText(firstString(args?.currentTime) || durationArgLabel(lang, args), 80)
       case 'wait_tasks': {
         const ids = Array.isArray(args?.task_ids) ? args.task_ids
           : Array.isArray(args?.taskIds) ? args.taskIds
           : Array.isArray(args?.agents) ? args.agents
           : null
         const label = ids?.length ? `${ids.length} tasks` : firstString(args?.task_id, args?.taskId, args?.agent)
-        return compactText([label, durationArgLabel(args)].filter(Boolean).join(' · '), 120)
+        return compactText([label, durationArgLabel(lang, args)].filter(Boolean).join(' · '), 120)
       }
       case 'task_get':
       case 'task_output':
@@ -1871,6 +1871,7 @@ export function ToolCallCluster({
   children: () => ReactNode
 }) {
   const t = useT()
+  const lang = useLang()
   const previewEnabled = useContext(ReasoningPreviewContext)
   const [open, setOpen] = useWorkDisclosure('cluster', segments[0]?.id)
   const appliedReveal = useRef<number>()
@@ -1909,7 +1910,7 @@ export function ToolCallCluster({
     ? 'completed' : currentStatus
   const showLiveTool = !open && !showReasoning && messageStreaming && currentTool
   const imageRead = showLiveTool && isImageReadToolCall(currentTool)
-  const target = showLiveTool && !imageRead ? getToolTarget(t, currentTool) : ''
+  const target = showLiveTool && !imageRead ? getToolTarget(t, lang, currentTool) : ''
   // Codex-style summaries title each step as **heading**; the one-line preview shows plain text.
   const reasoningPreview = !open && showReasoning && messageStreaming && previewEnabled
     ? latestReasoning?.text.trimEnd().split(/[\r\n]/).pop()?.replace(/\*\*/g, '').trim()
@@ -1933,7 +1934,7 @@ export function ToolCallCluster({
           currentTool && displayStatus ? <ToolTypeIcon toolCall={currentTool} status={displayStatus} /> : <ToolGenericIcon size={14} className="shrink-0" />}
         <span className={`min-w-0 truncate${target || reasoningPreview ? ' max-w-[60%] shrink-0' : ''}${activeTool && currentStatus === 'running' ? ' chat-motion-tool-shimmer' : ''}`}>
           {open ? t.chatToolActivitiesCount.replace('{n}', String(activityCount ?? segments.length)) :
-            showReasoning ? (messageStreaming && latestReasoning?.streaming ? 'Thinking…' : 'Thought') :
+            showReasoning ? (messageStreaming && latestReasoning?.streaming ? t.chatMsgThinking : t.chatMsgThought) :
               messageStreaming && currentTool ? (imageRead
                 ? fill(activeTool ? t.chatViewingImages : t.chatViewedImages, 'n', imageReadCount(currentTool))
                 : getToolName(t, currentTool)) : summary.text}
@@ -1981,6 +1982,7 @@ function DefaultToolCallBlock({
   extraDetails,
 }: ToolCallBlockProps & { target?: string; extraDetails?: ReactNode }) {
   const t = useT()
+  const lang = useLang()
   const status = normalizeToolCallStatus(toolCall.status)
   const [open, setOpen] = useWorkDisclosure('tool', toolRecordId(toolCall), defaultOpen)
 
@@ -2002,8 +2004,8 @@ function DefaultToolCallBlock({
       : '')
   const argumentSummary = question || searchQuery
   const target = useMemo(
-    () => automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, toolCall),
-    [automationTarget, argumentSummary, t, toolCall],
+    () => automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, lang, toolCall),
+    [automationTarget, argumentSummary, t, lang, toolCall],
   )
   const fileMutation = useMemo(() => structuredFileMutation(toolCall), [toolCall])
   const inlineStats = useMemo(

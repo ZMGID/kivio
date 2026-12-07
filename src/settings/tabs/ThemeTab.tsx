@@ -8,6 +8,7 @@ import { SettingRow, SettingsGroup } from '../components'
 import type { Settings } from '../../api/tauri'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
+import { updateSettingsCached } from '../../api/settingsCache'
 import { BUILTIN_THEMES, exportThemeJson, paletteVariables, parseThemeJson, resolveTheme } from '../../theme/theme'
 import { THEME_FIELDS, type ThemeDefinition, type ThemePalette } from '../../theme/types'
 import { themeDisplayName } from '../themeLabels'
@@ -155,7 +156,17 @@ export function ThemeTab({ settings, lang, draft, onDraftChange, onCommit }: {
         </SettingRow>
         <SettingRow label={zh ? '半透明侧边栏' : 'Translucent sidebar'} description={zh ? '侧边栏透出桌面背景。' : 'Lets the desktop show through the sidebar.'}>
           <Toggle checked={settings.translucentSidebar} disabled={Boolean(busy)} ariaLabel={zh ? '半透明侧边栏' : 'Translucent sidebar'}
-            onChange={value => void run('settings', () => onCommit(current => ({ ...current, translucentSidebar: value })))} />
+            // 两步写：① 让主题编辑器把新值纳入草稿并 flush（它同时是最主要的写盘通道）；
+            // ② 再用 updateSettingsCached 兜一次——编辑器 flush 失败时会把
+            // theme/themeColor/customThemes/translucentSidebar 一起回滚成旧值，
+            // 那正是「打开后半透明闪一下又恢复、settings.json 里仍是 false」的来源。
+            onChange={value => void run('settings', async () => {
+              try {
+                await onCommit(current => ({ ...current, translucentSidebar: value }))
+              } finally {
+                await updateSettingsCached(current => ({ ...current, translucentSidebar: value })).catch(() => {})
+              }
+            })} />
         </SettingRow>
       </SettingsGroup>}
 

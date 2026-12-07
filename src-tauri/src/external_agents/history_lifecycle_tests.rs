@@ -444,7 +444,6 @@ fn external_history_publication_and_recovery_on_real_files() {
         crate::chat::storage::fail_write_under_for_test(Some((&data, "conversation")));
         assert!(crate::chat::commands::mutations::chat_fork_conversation(
             app.clone(),
-            app.state(),
             source_id.clone(),
             "answer_a".into(),
             None
@@ -464,7 +463,6 @@ fn external_history_publication_and_recovery_on_real_files() {
         .unwrap();
         let branch = crate::chat::commands::mutations::chat_fork_conversation(
             app.clone(),
-            app.state(),
             source_id.clone(),
             "answer_a".into(),
             None,
@@ -502,7 +500,6 @@ fn external_history_publication_and_recovery_on_real_files() {
         );
         let regenerate_branch = crate::chat::commands::mutations::chat_fork_conversation(
             app.clone(),
-            app.state(),
             source_id.clone(),
             "answer_a".into(),
             None,

@@ -6,7 +6,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { api, isTauriRuntime } from './api/tauri'
 import { getSettingsCached, subscribeSettings, updateSettingsCached } from './api/settingsCache'
 import { applyThemeSettings, disposeTheme } from './theme/theme'
-import { i18n, type Lang } from './components/i18n'
+import { i18n, LangContext, type Lang } from './components/i18n'
 import { useWindowInteractionFocus } from './api/windowFocus'
 import { ChatWindowHost } from './chat/ChatWindowHost'
 import {
@@ -551,9 +551,13 @@ function App() {
     return (
       <>
         <AppNoticeHost lang={lang} />
-        <Suspense fallback={null}>
-          <Lens />
-        </Suspense>
+        {/* Lens 里的 ChatMarkdown 走 useT() 取按钮文案，这里补上语言上下文，
+            否则英文界面下代码块/图表/HTML 预览按钮会退回默认中文。 */}
+        <LangContext.Provider value={lang}>
+          <Suspense fallback={null}>
+            <Lens />
+          </Suspense>
+        </LangContext.Provider>
       </>
     )
   }

@@ -38,6 +38,9 @@ const MAX_PATCH_BYTES: usize = 512 * 1024;
 const MAX_LISTED_FILES: usize = 200;
 const ADD_BATCH_SIZE: usize = 100;
 const PATCH_PATHSPEC_BATCH_CHARS: usize = 16_000;
+/// Prefix every explicit pathspec so git treats it literally: a tracked `app/[id]/page.tsx`
+/// would otherwise be globbed and pull in unrelated siblings that the turn filter excluded.
+const LITERAL_PATHSPEC_PREFIX: &str = ":(literal)";
 const MAX_PEER_MUTATION_ENTRIES: usize = 2_048;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -1027,7 +1030,8 @@ fn is_readonly_tool_folded(folded: &str) -> bool {
             | "creategoal"
             | "updategoal"
             | "reportgoalprogress"
-            | "delegatetask"
+            // `delegate_task` 不在这里：子代理默认继承同一个 checkout，能在父轮"只委派"时改动
+            // 工作区文件（与 `task`/`agent`/`invoke_subagent` 一致），否则父轮会显示"本轮无改动"。
             | "orchestratorcapabilities"
             | "taskstatus"
             | "listmcpresources"
@@ -1920,12 +1924,16 @@ fn capture_tree_oid(
     // Stage untracked files (excluding nested git directories and oversized blobs).
     let untracked = parse_untracked_from_porcelain_z(&status_out.stdout, repo_root);
     for chunk in untracked.chunks(ADD_BATCH_SIZE) {
-        let mut args = Vec::with_capacity(chunk.len() + 2);
+        // Literal pathspec: status output is authoritative, but `git add` would still glob a
+        // path like `app/[id]/page.tsx` and stage unrelated siblings.
+        let owned: Vec<String> = chunk
+            .iter()
+            .map(|path| format!("{LITERAL_PATHSPEC_PREFIX}{path}"))
+            .collect();
+        let mut args: Vec<&str> = Vec::with_capacity(owned.len() + 2);
         args.push("add");
         args.push("--");
-        for path in chunk {
-            args.push(path.as_str());
-        }
+        args.extend(owned.iter().map(String::as_str));
         let added = run_git_raw(repo_root, &args, &env, None)?;
         if !added.status.success() {
             return None;
@@ -2288,19 +2296,25 @@ fn capture_patch_for_files(
     }
 
     // Batch pathspecs to stay well below Windows's 32,767-char command-line limit.
-    let mut batches: Vec<Vec<&str>> = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
+    // Paths are passed as `:(literal)` pathspecs: git otherwise globs them, so a tracked file
+    // named `app/[id]/page.tsx` would also pull in every sibling that matches the pattern
+    // (e.g. `app/i/page.tsx`) — i.e. changes the turn filter deliberately excluded.
+    let mut batches: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
     let mut chars_used = 0usize;
     for file in subset {
-        let extra = file.path.len() + file.old_path.as_ref().map_or(0, |o| o.len() + 4) + 4;
+        let extra = file.path.len()
+            + file.old_path.as_ref().map_or(0, |o| o.len() + 4)
+            + 4
+            + LITERAL_PATHSPEC_PREFIX.len() * 2;
         if !current.is_empty() && chars_used + extra > PATCH_PATHSPEC_BATCH_CHARS {
             batches.push(std::mem::take(&mut current));
             chars_used = 0;
         }
         if let Some(old) = file.old_path.as_deref() {
-            current.push(old);
+            current.push(format!("{LITERAL_PATHSPEC_PREFIX}{old}"));
         }
-        current.push(file.path.as_str());
+        current.push(format!("{LITERAL_PATHSPEC_PREFIX}{}", file.path));
         chars_used += extra;
     }
     if !current.is_empty() {
@@ -2309,8 +2323,7 @@ fn capture_patch_for_files(
 
     let mut combined = String::new();
     for batch in batches {
-        let mut args = Vec::with_capacity(batch.len() + 10);
-        args.extend([
+        let mut args: Vec<&str> = vec![
             "-c",
             "core.quotePath=false",
             "diff-tree",
@@ -2321,8 +2334,8 @@ fn capture_patch_for_files(
             pre_tree,
             post_tree,
             "--",
-        ]);
-        args.extend(batch);
+        ];
+        args.extend(batch.iter().map(String::as_str));
         let Some(patch_out) = run_git_raw(repo_root, &args, env, None) else {
             return (None, false);
         };

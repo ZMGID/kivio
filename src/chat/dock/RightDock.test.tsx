@@ -174,7 +174,7 @@ describe('RightDock tabs', () => {
     const tasks = within(screen.getByRole('region', { name: '子代理' }))
     fireEvent.click(tasks.getByText('已结束 · 1'))
     const row = tasks.getByRole('button', { name: 'reviewer 已完成' })
-    expect(within(row).getByText('12s')).toBeVisible()
+    expect(within(row).getByText('12 秒')).toBeVisible()
     fireEvent.click(row)
     expect(within(screen.getByRole('dialog', { name: 'reviewer' })).getByText('Tests verified')).toBeVisible()
   })
@@ -192,6 +192,7 @@ describe('RightDock tabs', () => {
     render(<DockHarness />)
     act(() => requestDockSubagent({ conversationId: 'another', agentId: 'Scout' }))
     expect(screen.queryByRole('region', { name: 'Review tests' })).not.toBeInTheDocument()
+    // 点时间线里的子代理 → 打开 dock 的任务页签展示 transcript（工作区卡片内改为弹浮层）。
     fireEvent.click(screen.getByRole('button', { name: 'Review tests 已完成' }))
     expect(await screen.findByText('Checked the tests.')).toBeVisible()
     expect(screen.getByRole('region', { name: 'Review tests' }).closest('aside')).not.toBeNull()

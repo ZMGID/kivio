@@ -186,7 +186,8 @@ export function McpAppFrame({
   }, [reference.toolName, toolCallId])
 
   useEffect(() => {
-    syncThemeAndContext(frameRef.current?.contentWindow, fullscreen ? 'fullscreen' : 'inline')
+    // inline 实例始终是 inline（全屏由 dialog 里的独立实例承担），否则切全屏后 inline 会误报 fullscreen。
+    syncThemeAndContext(frameRef.current?.contentWindow, 'inline')
     if (fullscreen) {
       syncThemeAndContext(dialogFrameRef.current?.contentWindow, 'fullscreen')
     }
@@ -324,6 +325,8 @@ export function McpAppFrame({
         return
       }
 
+      // 未声明 updateModelContext 能力的方法统一落到下面的 method-not-found 分支如实报错，
+      // 而不是假成功地吞掉上下文。
       postJsonRpcError(target, requestId, -32601, `Method not found: ${method}`)
     }
 

@@ -436,6 +436,7 @@ pub fn bots_undo_memory_change(
         let prev_doc = bots.store.read_memory_document(&bot_id)?;
         memory::undo_memory_change(&bots.store, &bot_id, &history_id)?;
         let updated = bots.store.read_memory_document(&bot_id)?;
+        // Rebase active turn baselines so the turn-end guard doesn't refill what was undone.
         bots.memory_turns.reconcile_external_change(
             &bot_id,
             None,
@@ -450,5 +451,6 @@ pub fn bots_undo_memory_change(
 
 #[tauri::command]
 pub async fn bots_run_tidy_up_now(app: AppHandle, bot_id: String) -> Result<TidyUpOutcome, String> {
+    // tidy-up rebases active turn baselines itself after applying its ops.
     tidy_up::run_tidy_up_now(&app, &bot_id).await
 }

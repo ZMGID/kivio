@@ -230,7 +230,7 @@ test('toggling Working at the live end keeps the arriving answer in view', async
     window.statusLine.append('Checking a file.', {id: 'step', kind: 'text', phase: 'tool_loop', order: 0})
     window.statusLine.completeTool()
   })
-  await page.getByRole('button', {name: /^Working/}).click()
+  await page.getByRole('button', {name: /^正在工作/}).click()
   await page.evaluate(() => {
     window.statusLine.append('A finding.\n\n'.repeat(40) + 'Final finding.', {
       id: 'findings', kind: 'text', phase: 'synthesis', order: 2,

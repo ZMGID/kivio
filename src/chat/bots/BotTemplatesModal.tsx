@@ -104,7 +104,7 @@ export function BotTemplatesModal({
       }}
     >
       {/* 左侧目录栏：无框化分类标签与列表项 */}
-      <div className="flex min-h-0 flex-col border-r border-[var(--theme-surface-border)] bg-[var(--theme-surface-soft)]">
+      <div className="kv-tpl-nav flex min-h-0 flex-col border-r border-[var(--theme-surface-border)]">
         <div className="space-y-2.5 px-3.5 pb-2.5 pt-3.5">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-[var(--text)]">
@@ -183,9 +183,9 @@ export function BotTemplatesModal({
                   aria-selected={selected}
                   onClick={() => setSelectedId(tpl.id)}
                   onDoubleClick={() => onSelectTemplate(tpl)}
-                  className={`group flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 transition-colors duration-[var(--kv-dur-fast)] ${
+                  className={`kv-tpl-card group flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 transition-colors duration-[var(--kv-dur-fast)] ${
                     selected
-                      ? 'bg-[var(--theme-surface-active)]'
+                      ? 'kv-tpl-card--active'
                       : 'hover:bg-[var(--bg-hover)]'
                   }`}
                 >
@@ -211,7 +211,7 @@ export function BotTemplatesModal({
 
       {/* 右侧详情预览区：呼吸感排版 + 单层柔和底块，彻底取消盒中盒 */}
       <div
-        className="relative flex min-h-0 flex-col overflow-hidden bg-[var(--theme-surface)]"
+        className="kv-tpl-detail relative flex min-h-0 flex-col overflow-hidden"
         style={{
           ['--tpl-band' as string]: resolveBotInkColor(
             activeTemplate?.color,

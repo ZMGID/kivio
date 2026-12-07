@@ -312,9 +312,15 @@ export function CliProviderModal({
 
   useModalEscape(onClose)
 
+  // 丢弃 JSON 直编草稿，同时清掉它的校验错误；只清草稿会让旧错误永久拦住保存
+  const clearJsonDraft = () => {
+    setJsonDraft(null)
+    setJsonError('')
+  }
+
   const patchEnv = (key: string, value: string) => {
     setEnv((prev) => writeEnv(prev, key, value))
-    setJsonDraft(null)
+    clearJsonDraft()
   }
   const baseUrl = readEnv(env, CLAUDE_BASE_URL)
   const modelSelectOptions = useMemo<SelectOption[]>(
@@ -578,7 +584,8 @@ export function CliProviderModal({
       return
     }
     if (isClaude) {
-      if (jsonError) {
+      // 只有用户仍处于 JSON 直编状态时才拦保存；草稿已丢弃则忽略旧错误
+      if (jsonDraft !== null && jsonError) {
         setError(jsonError)
         return
       }
@@ -850,7 +857,7 @@ export function CliProviderModal({
             value={pair.key}
             onChange={(value) => {
               setEnv((prev) => prev.map((p, i) => (i === idx ? { ...p, key: value } : p)))
-              setJsonDraft(null)
+              clearJsonDraft()
             }}
             placeholder={t.externalAgentsEnvKey}
             mono
@@ -859,7 +866,7 @@ export function CliProviderModal({
             value={pair.value}
             onChange={(value) => {
               setEnv((prev) => prev.map((p, i) => (i === idx ? { ...p, value } : p)))
-              setJsonDraft(null)
+              clearJsonDraft()
             }}
             placeholder={t.externalAgentsEnvValue}
             mono
@@ -869,7 +876,7 @@ export function CliProviderModal({
             label={t.externalAgentsRemove}
             onClick={() => {
               setEnv((prev) => prev.filter((_, i) => i !== idx))
-              setJsonDraft(null)
+              clearJsonDraft()
             }}
           >
             <Trash2 size={13} />
@@ -880,7 +887,7 @@ export function CliProviderModal({
         size="sm"
         onClick={() => {
           setEnv((prev) => [...prev, { key: '', value: '' }])
-          setJsonDraft(null)
+          clearJsonDraft()
         }}
       >
         <Plus size={12} />
@@ -957,7 +964,7 @@ export function CliProviderModal({
                 value={readClaudeApiKey(env)}
                 onChange={(value) => {
                   setEnv((prev) => writeClaudeApiKey(prev, value))
-                  setJsonDraft(null)
+                  clearJsonDraft()
                 }}
                 type={showKey ? 'text' : 'password'}
                 mono

@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use uuid::Uuid;
 
@@ -512,23 +513,48 @@ pub async fn ensure_home_conversation(
         }
     }
 
-    let conv_id = format!("conv_{}", Uuid::new_v4());
-    let (provider_id, model, launch) =
-        effective_conversation_launch_for_bot(app, &bot, conv_id, bot.name.clone())?;
-    let state = app.state::<AppState>();
-    let conv = create_chat_conversation_configured(
-        app,
-        state.inner(),
-        provider_id,
-        model,
-        None,
-        None,
-        None,
-        None,
-        false,
-        Some(launch),
-    )
-    .await?;
+    let previous = bot.home_conversation_id.as_deref();
+    // Reuse the same replacement if either durable write has to be retried after a restart.
+    let conv_id = match previous {
+        Some(id) => format!(
+            "conv_{:x}",
+            Sha256::digest(format!("bot-home:{bot_id}:{id}"))
+        ),
+        None => format!("conv_{}", Uuid::new_v4()),
+    };
+    let conv = match crate::chat::storage::load_conversation(app, &conv_id) {
+        Ok(conversation)
+            if conversation.bot_id.as_deref() == Some(bot_id) && !conversation.archived =>
+        {
+            conversation
+        }
+        Ok(_) => {
+            return Err(format!(
+                "Bot Home Chat replacement is unavailable: {conv_id}"
+            ))
+        }
+        Err(_) => {
+            let (provider_id, model, launch) =
+                effective_conversation_launch_for_bot(app, &bot, conv_id, bot.name.clone())?;
+            let state = app.state::<AppState>();
+            create_chat_conversation_configured(
+                app,
+                state.inner(),
+                provider_id,
+                model,
+                None,
+                None,
+                None,
+                None,
+                false,
+                Some(launch),
+            )
+            .await?
+        }
+    };
+    if let Some(previous) = previous {
+        crate::scheduled_tasks::rebind_conversation_targets(app, previous, &conv.id)?;
+    }
     service(app)
         .store
         .set_home_conversation_id(&bot.id, &conv.id)?;

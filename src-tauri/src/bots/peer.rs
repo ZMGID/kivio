@@ -730,7 +730,7 @@ fn finish_request_turn(store: &BotStore, mail: &PendingMail, text: &str) -> Resu
     })?;
     if is_simple_question {
         if super::connector::should_suppress_outbound_reply(text) {
-            return finish_mail(store, mail, Some("接收方本轮没有可回传的答复"));
+            return fail_mail(store, mail, "接收方本轮没有可回传的答复");
         }
         let body = automatic_reply_body(text);
         record_peer_reply(

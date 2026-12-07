@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Check, Copy, FolderOpen, Pause, Plug, Save, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type { TidyUpFrequency } from '../../api/botContracts'
@@ -41,7 +41,15 @@ export function BotSettingsPanel({
     if (active) void refreshBotsSnapshot()
   }, [active, botId])
 
+  // 只有用户没在编辑名称时才跟随服务端同步草稿：快照刷新会重建 bot 对象，
+  // 若无条件覆盖会把正在输入的名称重置掉。
+  const nameDraftDirty = useRef(false)
   useEffect(() => {
+    nameDraftDirty.current = false
+  }, [botId])
+
+  useEffect(() => {
+    if (nameDraftDirty.current) return
     if (bot?.name) setNameDraft(bot.name)
   }, [botId, bot?.name])
 
@@ -150,7 +158,10 @@ export function BotSettingsPanel({
               type="text"
               maxLength={64}
               value={nameDraft}
-              onChange={(e) => setNameDraft(e.target.value)}
+              onChange={(e) => {
+                nameDraftDirty.current = true
+                setNameDraft(e.target.value)
+              }}
               placeholder={zh ? 'Bot 名称' : 'Bot name'}
               aria-label={zh ? 'Bot 名称' : 'Bot name'}
               onKeyDown={(e) => {

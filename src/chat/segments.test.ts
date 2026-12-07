@@ -591,6 +591,15 @@ it('formats reply durations from milliseconds through hours', () => {
   expect(formatWorkDuration(3_630_000)).toBe('1h 30s')
 })
 
+it('formats reply durations with Chinese units when the UI is Chinese', () => {
+  expect(formatWorkDuration(450, 'zh')).toBe('450 毫秒')
+  expect(formatWorkDuration(2450, 'zh')).toBe('2.5 秒')
+  expect(formatWorkDuration(12_000, 'zh')).toBe('12 秒')
+  expect(formatWorkDuration(59_500, 'zh')).toBe('1 分 0 秒')
+  expect(formatWorkDuration(93_000, 'zh')).toBe('1 分 33 秒')
+  expect(formatWorkDuration(3_630_000, 'zh')).toBe('1 小时 30 秒')
+})
+
 describe('image reads', () => {
   it('recognizes image reads from structured content, artifacts, and paths', () => {
     expect(isImageReadToolCall(tool({

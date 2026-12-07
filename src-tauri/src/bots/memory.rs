@@ -272,7 +272,9 @@ impl MemoryTurnRegistry {
                 &removed_diffs,
                 true,
             )?;
-            // Rebase only the lines this operation removed, including in its own turn.
+            // Rebase every active turn's baseline (this one included) so finish_turn_guard
+            // doesn't double-log this removal and a sibling conversation's in-flight turn can't
+            // restore the lines.
             self.reconcile_external_change(bot_id, None, &current_doc.content, &rebuilt);
         }
 

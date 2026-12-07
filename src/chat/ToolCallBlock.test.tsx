@@ -324,11 +324,11 @@ describe('ToolCallCluster', () => {
         <ToolCallCluster segments={[segment]} toolCalls={[]} toolCallById={toolIndex()} messageStreaming latestReasoning={{ text: 'private thought', streaming: true }}>{() => null}</ToolCallCluster>
       </ReasoningPreviewContext.Provider>,
     )
-    expect(screen.getByRole('button')).toHaveTextContent('Thinking…')
+    expect(screen.getByRole('button')).toHaveTextContent('思考中')
     expect(screen.getByRole('button')).toHaveAttribute('title', '展开完整思考')
     expect(screen.queryByText('private thought')).not.toBeInTheDocument()
     rerender(<ToolCallCluster segments={[segment]} toolCalls={[]} toolCallById={toolIndex()} messageStreaming={false}>{() => null}</ToolCallCluster>)
-    expect(screen.getByRole('button')).toHaveTextContent('Thought')
+    expect(screen.getByRole('button')).toHaveTextContent('思考')
   })
 })
 
@@ -628,7 +628,7 @@ describe('ToolCallBlock', () => {
     expect(within(button).queryByText(/agent\.ts/)).not.toBeInTheDocument()
   })
 
-  it('renders glob as "Glob <pattern> in <dir>"', () => {
+  it('renders glob as "Glob <pattern> · <dir>"', () => {
     render(
       <ToolCallBlock
         toolCall={buildToolCall({
@@ -640,7 +640,7 @@ describe('ToolCallBlock', () => {
     )
     const button = screen.getByRole('button', { name: /Glob/ })
     expect(within(button).getByText('Glob')).toBeInTheDocument()
-    expect(within(button).getByText('**/*overlay* in lens')).toBeInTheDocument()
+    expect(within(button).getByText('**/*overlay* · lens')).toBeInTheDocument()
   })
 
   it('falls back to stored grep argument preview when parsed arguments are unavailable', () => {
@@ -1852,7 +1852,7 @@ describe('ToolCallBlock', () => {
 
     it.each([
       { toolName: 'image_generation', args: { prompt: 'an isometric icon' }, label: 'Generate image', target: 'an isometric icon', icon: 'svg[data-tool-icon="image-gen"]' },
-      { toolName: 'sleep', args: { durationMs: 1500 }, label: 'Wait', target: '1.5s', icon: 'svg[data-tool-icon="schedule"]' },
+      { toolName: 'sleep', args: { durationMs: 1500 }, label: 'Wait', target: '1.5 秒', icon: 'svg[data-tool-icon="schedule"]' },
       { toolName: 'clock', args: { currentTime: '2026-12-01T01:00:00Z' }, label: 'Clock', target: '2026-12-01T01:00:00Z', icon: 'svg[data-tool-icon="schedule"]' },
       { toolName: 'web_search', args: { action: 'openPage', url: 'https://openai.com/docs', query: 'https://openai.com/docs' }, label: 'Fetch', target: 'https://openai.com/docs', icon: 'svg[data-tool-icon="fetch"]' },
       { toolName: 'web_search', args: { action: 'findInPage', pattern: 'ThreadItem', url: 'https://developers.openai.com/codex' }, label: 'Find in page', target: 'ThreadItem · developers.openai.com', icon: 'svg[data-tool-icon="search"]' },
@@ -2009,7 +2009,7 @@ describe('ToolCallBlock', () => {
       { cli: 'dsh', toolName: 'schedule_view', args: { id: 'daily-brief' }, label: 'View schedule', target: 'daily-brief', icon: 'svg[data-tool-icon="schedule"]' },
       { cli: 'dsh', toolName: 'present', args: { paths: ['/tmp/report.pdf'] }, label: 'Present files', target: 'report.pdf', icon: 'svg[data-tool-icon="artifacts"]' },
       { cli: 'dsh', toolName: 'list_subagent_models', args: { provider: 'deepseek' }, label: 'Subagent models', target: 'deepseek', icon: 'svg[data-tool-icon="agent"]' },
-      { cli: 'Pi', toolName: 'find', args: { pattern: '*.rs', path: 'src-tauri' }, label: 'Glob', target: '*.rs in src-tauri', icon: 'svg[data-tool-icon="glob"]' },
+      { cli: 'Pi', toolName: 'find', args: { pattern: '*.rs', path: 'src-tauri' }, label: 'Glob', target: '*.rs · src-tauri', icon: 'svg[data-tool-icon="glob"]' },
     ])('adapts $cli tool $toolName -> $label', ({ toolName, args, label, target, icon }) => {
       const frame = { sessionUpdate: 'tool_call', title: toolName, kind: 'other', rawInput: args }
       const { container } = render(

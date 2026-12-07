@@ -1327,7 +1327,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       if (payload.reason === 'error') {
         setStreamErrorForConversation(
           conversationId,
-          streamErrorsRef.current[conversationId] || '回复生成失败，请稍后重试。',
+          streamErrorsRef.current[conversationId] || i18n[uiLangRef.current].chatReplyFailedRetry,
         )
       }
       if (currentConversationIdRef.current === conversationId) {
@@ -1394,7 +1394,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         } else if (reason === 'error' && canPresent()) {
           setStreamErrorForConversation(
             conversationId,
-            streamErrorsRef.current[conversationId] || '回复生成失败，请稍后重试。',
+            streamErrorsRef.current[conversationId] || i18n[uiLangRef.current].chatReplyFailedRetry,
           )
         }
         refreshSidebar()

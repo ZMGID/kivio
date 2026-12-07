@@ -2,7 +2,14 @@ import { createContext, useContext } from 'react'
 
 export type Lang = 'zh' | 'en'
 
-const scheduledWakeLabels = {
+// 两个语言各一份：之前把同一份英文对象 spread 进 zh，中文界面会直接显示英文。
+const scheduledWakeLabelsZh = {
+  chatNativeSchedule: '定时唤醒',
+  chatNativeScheduleDelay: '{n} 秒后',
+  chatWaitingForScheduledWake: '等待定时唤醒',
+}
+
+const scheduledWakeLabelsEn = {
   chatNativeSchedule: 'Scheduled wake',
   chatNativeScheduleDelay: 'In {n}s',
   chatWaitingForScheduledWake: 'Waiting for scheduled wake',
@@ -2185,6 +2192,7 @@ export const i18n = {
     chatWorktreeBranch: 'Worktree 分支：',
     chatReplyUnread: '回复已生成，未读',
     chatReplyFailed: '回复生成失败',
+    chatReplyFailedRetry: '回复生成失败，请稍后重试。',
     chatConversationActions: '对话操作',
     chatOpenProjectFolder: '打开项目文件夹',
     chatPickFolderFirst: '请先在项目设置中选择文件夹',
@@ -2339,7 +2347,7 @@ export const i18n = {
     chatToolWarnings: '警告',
     chatToolDiagnostics: '诊断',
     chatToolActivitiesCount: '{n} 项活动',
-    ...scheduledWakeLabels,
+    ...scheduledWakeLabelsZh,
     chatToolStoppedCount: '{n} 项已停止',
     chatMdErrorDetails: '错误详情',
     chatMdCopyCode: '复制代码',
@@ -2476,6 +2484,14 @@ export const i18n = {
     chatMsgRegenerate: '重新生成',
     chatMsgThinkingExpand: '展开完整思考',
     chatMsgThinkingCollapse: '收起完整思考',
+    chatMsgThinking: '思考中',
+    chatMsgThought: '思考',
+    chatMsgThinkingSection: '思考过程',
+    chatMsgWorking: '正在工作',
+    chatMsgWorked: '已工作',
+    chatMsgWorkedDuration: '已工作 {duration}',
+    chatMsgWorkedEstimate: '已工作 ≈{duration}',
+    chatMsgConnecting: '正在连接 {agent}',
     chatMsgModel: '模型',
     chatMsgContinueWithThis: '用这条继续',
     chatMsgSelectedAsContext: '已选为续聊上下文',
@@ -5173,6 +5189,7 @@ export const i18n = {
     chatWorktreeBranch: 'Worktree branch: ',
     chatReplyUnread: 'New reply, unread',
     chatReplyFailed: 'Reply failed',
+    chatReplyFailedRetry: 'The reply failed. Please try again.',
     chatConversationActions: 'Chat actions',
     chatOpenProjectFolder: 'Open project folder',
     chatPickFolderFirst: 'Pick a folder in project settings first',
@@ -5330,7 +5347,7 @@ export const i18n = {
     chatToolWarnings: 'Warnings',
     chatToolDiagnostics: 'Diagnostics',
     chatToolActivitiesCount: '{n} activities',
-    ...scheduledWakeLabels,
+    ...scheduledWakeLabelsEn,
     chatToolStoppedCount: '{n} stopped',
     chatMdErrorDetails: 'Error details',
     chatMdCopyCode: 'Copy code',
@@ -5467,6 +5484,14 @@ export const i18n = {
     chatMsgRegenerate: 'Regenerate',
     chatMsgThinkingExpand: 'Show full thinking',
     chatMsgThinkingCollapse: 'Hide full thinking',
+    chatMsgThinking: 'Thinking…',
+    chatMsgThought: 'Thought',
+    chatMsgThinkingSection: 'Reasoning',
+    chatMsgWorking: 'Working',
+    chatMsgWorked: 'Worked',
+    chatMsgWorkedDuration: 'Worked for {duration}',
+    chatMsgWorkedEstimate: 'Worked for ≈{duration}',
+    chatMsgConnecting: 'Connecting {agent}',
     chatMsgModel: 'Model',
     chatMsgContinueWithThis: 'Continue with this',
     chatMsgSelectedAsContext: 'Selected as the context for follow-ups',
