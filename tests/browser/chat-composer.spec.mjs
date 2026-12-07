@@ -350,10 +350,14 @@ test('pastes over the captured selection and keeps later typing after a pending 
   }
   const finish = name => page.evaluate(name => window.finishImagePaste(name), name)
 
+  await composer.click()
   await composer.fill('前删后')
-  await page.keyboard.press('Home')
-  await page.keyboard.press('ArrowRight')
-  await page.keyboard.press('Shift+ArrowRight')
+  await expectTextCaret(composer, 3)
+  await composer.evaluate(editor => {
+    const text = editor.firstChild
+    getSelection().setBaseAndExtent(text, 1, text, 2)
+  })
+  await expect.poll(() => page.evaluate(() => getSelection().toString())).toBe('删')
   await paste('selection.png')
   await finish('selection.png')
   await expect(composer).toHaveText('前selection.png 5 B后')
@@ -369,6 +373,7 @@ test('pastes over the captured selection and keeps later typing after a pending 
 
   await page.keyboard.press('End')
   await page.keyboard.press('Shift+ArrowLeft')
+  await expect.poll(() => page.evaluate(() => getSelection().toString())).toBe('写')
   await paste('edited-selection.png')
   await page.keyboard.insertText('写的内容')
   await finish('edited-selection.png')

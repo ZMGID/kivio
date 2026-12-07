@@ -429,7 +429,10 @@ fn tool_draft_preview(name: &str, phase: &str, argument_chars: usize) -> String 
     if argument_chars == 0 {
         format!("{prefix}…")
     } else {
-        format!("{prefix}… {} characters received", format_count(argument_chars))
+        format!(
+            "{prefix}… {} characters received",
+            format_count(argument_chars)
+        )
     }
 }
 

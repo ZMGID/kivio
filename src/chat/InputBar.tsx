@@ -1691,8 +1691,11 @@ export const InputBar = memo(function InputBar({
 
     const viewport = list.getBoundingClientRect()
     const row = option.getBoundingClientRect()
+    const padding = getComputedStyle(list)
+    const top = viewport.top + list.clientTop + parseFloat(padding.paddingTop)
+    const bottom = viewport.top + list.clientTop + list.clientHeight - parseFloat(padding.paddingBottom)
     // Scroll only the list so keyboard navigation keeps the welcome page in place.
-    list.scrollTop += Math.min(0, row.top - viewport.top) + Math.max(0, row.bottom - viewport.bottom)
+    list.scrollTop += Math.floor(Math.min(0, row.top - top)) + Math.ceil(Math.max(0, row.bottom - bottom))
   }, [suggestionIndex, suggestionPanel, suggestions.length, suggestionsOpen])
 
   useEffect(() => {
