@@ -375,6 +375,7 @@ pub enum SessionCommand {
     StageCodexTurnOptions {
         developer_instructions: Option<String>,
         service_tier: Option<String>,
+        mentions: Vec<(String, String)>,
     },
     /// Shut the session down (close stdin + kill the child) and end the actor.
     Close,

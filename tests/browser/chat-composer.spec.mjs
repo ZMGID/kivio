@@ -25,7 +25,7 @@ test('selects an advertised Antigravity command and opens the subagent roster fr
   const editor = page.locator('[contenteditable="true"][role="textbox"]').first()
   await editor.fill('/swa')
   await page.getByRole('option', { name: /swarm/i }).click()
-  await expect(editor).toContainText('/swarm')
+  await expect(editor.getByTitle('/swarm — Parallel workers')).toHaveText('swarm')
 })
 
 test('keeps the effort fill and knob on the previewed step while dragging in either direction', async ({ page }) => {

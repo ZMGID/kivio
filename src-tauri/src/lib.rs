@@ -782,6 +782,7 @@ pub fn run() {
             external_agents::commands::chat_external_cli_account,
             external_agents::commands::chat_external_cli_redeem_codex_reset_credit,
             external_agents::commands::chat_list_external_cli_slash_commands,
+            external_agents::composer_plugins::chat_list_composer_plugins,
             external_agents::commands::chat_external_cli_pi_agent_dir,
             external_agents::commands::chat_external_cli_scan_cc_switch,
             external_agents::commands::chat_external_cli_import_cc_switch,

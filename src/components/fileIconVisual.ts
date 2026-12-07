@@ -1,4 +1,4 @@
-import { createFileTreeIconResolver } from '@pierre/trees'
+import { createFileTreeIconResolver, getBuiltInSpriteSheet } from '@pierre/trees'
 
 type FileKindVisual = {
   label: string
@@ -33,6 +33,78 @@ function extensionOf(name: string): string {
   const dot = base.lastIndexOf('.')
   if (dot <= 0 || dot === base.length - 1) return ''
   return base.slice(dot + 1).toLowerCase()
+}
+
+export function ensureFileIconSprite() {
+  if (typeof document === 'undefined' || document.getElementById('kivio-file-icon-sprite')) return
+  const sprite = document.createElement('div')
+  sprite.id = 'kivio-file-icon-sprite'
+  sprite.style.cssText = 'position:absolute;width:0;height:0;overflow:hidden;pointer-events:none'
+  sprite.setAttribute('aria-hidden', 'true')
+  // Only the pinned package's built-in SVG enters the document, never file names or content.
+  sprite.innerHTML = getBuiltInSpriteSheet('complete')
+  document.body.prepend(sprite)
+}
+
+export function createFileIconElement(name: string, folder = false, size = 15): SVGSVGElement {
+  ensureFileIconSprite()
+  const svgNs = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(svgNs, 'svg')
+  svg.setAttribute('aria-hidden', 'true')
+  svg.setAttribute('focusable', 'false')
+  svg.setAttribute('width', String(size))
+  svg.setAttribute('height', String(size))
+  svg.setAttribute('viewBox', folder ? '0 0 24 24' : '0 0 16 16')
+  if (folder) {
+    svg.setAttribute('fill', 'none')
+    svg.setAttribute('stroke', 'currentColor')
+    svg.setAttribute('stroke-width', '2')
+    svg.setAttribute('stroke-linecap', 'round')
+    svg.setAttribute('stroke-linejoin', 'round')
+    svg.setAttribute('class', `inline-block shrink-0 ${folderKindVisual().iconClass}`)
+    const path = document.createElementNS(svgNs, 'path')
+    path.setAttribute('d', 'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z')
+    svg.append(path)
+    return svg
+  }
+  const visual = fileKindVisual(name)
+  const icon = fileIconResolver.resolveIcon('file-tree-icon-file', name.replace(/\\/g, '/'))
+  const colorClass = fileIconColors.get(icon.token ?? '') ?? visual.iconClass
+  svg.setAttribute('class', `inline-block shrink-0 ${colorClass}`)
+  const useEl = document.createElementNS(svgNs, 'use')
+  useEl.setAttribute('href', `#${icon.name}`)
+  svg.append(useEl)
+  return svg
+}
+
+export function createCommandGlyphElement(kind: 'skill' | 'command', size = 14): SVGSVGElement {
+  const svgNs = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(svgNs, 'svg')
+  svg.setAttribute('aria-hidden', 'true')
+  svg.setAttribute('focusable', 'false')
+  svg.setAttribute('width', String(size))
+  svg.setAttribute('height', String(size))
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '1.85')
+  svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('class', 'inline-block shrink-0')
+  const paths = kind === 'skill'
+    ? [
+        'M15 8 H10',
+        'M15 12 H10',
+        'M19 17 V5 A2 2 0 0 0 17 3 H4',
+        'M8 21 H20 A2 2 0 0 0 22 19 V18 A1 1 0 0 0 21 17 H11 A1 1 0 0 0 10 18 V19 A2 2 0 1 1 6 19 V5 A2 2 0 1 0 2 5 V7 A1 1 0 0 0 3 8 H6',
+      ]
+    : ['m4 17 6-6-6-6', 'M12 19h8']
+  for (const d of paths) {
+    const p = document.createElementNS(svgNs, 'path')
+    p.setAttribute('d', d)
+    svg.append(p)
+  }
+  return svg
 }
 
 export function isSourceCodeFile(name: string): boolean {

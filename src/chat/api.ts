@@ -2293,6 +2293,19 @@ export const chatApi = {
     }
   },
 
+  async listComposerPlugins(
+    agentId?: string | null,
+    conversationId?: string | null,
+    projectId?: string | null,
+  ): Promise<import('./composerPluginsStore').ComposerPluginItem[]> {
+    if (!isTauriRuntime()) return []
+    return invoke<import('./composerPluginsStore').ComposerPluginItem[]>('chat_list_composer_plugins', {
+      agentId: agentId ?? null,
+      conversationId: conversationId ?? null,
+      projectId: projectId ?? null,
+    })
+  },
+
   async setAgentRuntime(
     conversationId: string,
     agentRuntime: AgentRuntimeConfig,

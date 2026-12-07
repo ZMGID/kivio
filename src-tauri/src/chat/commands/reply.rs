@@ -751,6 +751,28 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 Some(session_model_for_conversation(conversation)),
             ),
         ) || video_plan.model.is_some();
+        let mentioned_builtin_plugins = if !builder_mode && user_content.contains('@') {
+            let catalog = crate::external_agents::composer_plugins::list_builtin_composer_plugins(
+                app,
+                state.inner(),
+            )
+            .await;
+            crate::external_agents::composer_plugins::find_mentioned_plugin_items(
+                user_content,
+                &catalog,
+            )
+            .into_iter()
+            .filter(|item| item.status == "connected")
+            .cloned()
+            .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mentioned_mcp_server_ids: std::collections::HashSet<String> = mentioned_builtin_plugins
+            .iter()
+            .filter(|item| item.id.starts_with("kivio-mcp:"))
+            .filter_map(|item| item.runtime_ref_id.clone())
+            .collect();
         let allowed_mcp = allowed_mcp_server_ids(conversation, &settings);
         let tool_list = await_chat_tool_discovery(
             state.inner(),
@@ -893,6 +915,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         if let Some(assistant) = &conversation.assistant_snapshot {
             agent_prepare::apply_assistant_mcp_preferences(&mut tools, assistant);
         }
+        agent_prepare::apply_mentioned_mcp_preferences(&mut tools, &mentioned_mcp_server_ids);
         super::tooling::move_mcp_tools_to_end(&mut tools);
         crate::chat::tool_on_demand::configure_tools(
             &mut tools,
@@ -976,6 +999,16 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             prepared_prompt
                 .context
                 .push_str(&format!("\n\n{dynamic_bot_ctx}"));
+        }
+        if !mentioned_builtin_plugins.is_empty() {
+            let names: Vec<String> = mentioned_builtin_plugins
+                .iter()
+                .map(|item| format!("{} ({})", item.name, item.kind.to_uppercase()))
+                .collect();
+            prepared_prompt.context.push_str(&format!(
+                "\n\n[用户在本轮消息中显式指定使用以下已启用插件/MCP：{}，请优先调用其对应的工具或技能完成任务。]",
+                names.join("、")
+            ));
         }
         crate::chat::tool_on_demand::update_prompt(&mut prepared_prompt.context, &tools);
         let mut conversation_context = String::new();

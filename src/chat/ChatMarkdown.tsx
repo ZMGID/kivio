@@ -1,7 +1,8 @@
 import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react'
 import { useT } from '../components/i18n'
 import { createPortal } from 'react-dom'
-import { Code2, ExternalLink, Eye, Loader2 } from 'lucide-react'
+import { Code2, ExternalLink, Eye, Loader2, Terminal } from 'lucide-react'
+import { SkillIcon } from '../settings/public/icons'
 import type { BlockProps, Components, UrlTransform } from 'streamdown'
 import { Block, defaultRehypePlugins, defaultRemarkPlugins, normalizeHtmlIndentation, parseMarkdownIntoBlocks } from 'streamdown'
 import 'streamdown/styles.css'
@@ -23,7 +24,21 @@ import { artifactId } from './artifactPresentation'
 import { ArtifactFileChip } from './GeneratedFileArtifacts'
 import { FileKindIcon } from './fileChip'
 import { useFileLocationMenu } from './useFileLocationMenu'
+import { FileIcon } from '../components/FileIcon'
 import { isSourceCodeFile } from '../components/fileIconVisual'
+import { BotAvatar } from './bots/BotAvatar'
+import { isVeryLightHex } from './bots/botAvatarUtils'
+import { normalizeBotMentionsForMarkdown, resolveBotByRef, resolveBotInkColor, useBotsSnapshot } from './bots/botsStore'
+import {
+  normalizePluginMentionsForMarkdown,
+  resolvePluginByRef,
+  useComposerPlugins,
+  type ComposerPluginItem,
+} from './composerPluginsStore'
+import { PluginEntityIcon } from './PluginEntityIcon'
+import { OpenDelegatedConversation } from './delegation'
+import { parseInlineCommandOrSkill, parseInlineFileReference, type ParsedInlineFileRef } from './slashCommands'
+import type { BotSummary } from '../api/botContracts'
 import { requestDockPreview } from './dock/dockPreview'
 import { SiteIcon } from './linkSiteIcon'
 import { loadArtifactDataUrl, loadAttachmentDataUrl, loadWorkspaceImagePreview } from './attachmentPreview'
@@ -1218,7 +1233,9 @@ function LinkAnchor({
       rel="noopener noreferrer"
       onContextMenu={onContextMenu}
       // Tailwind preflight 会抹掉 <a> 的颜色和下划线，不加样式链接与正文无法区分。
-      className="cursor-pointer text-[var(--accent)] underline decoration-[color-mix(in_srgb,var(--accent)_35%,transparent)] decoration-1 underline-offset-[3px] transition-colors hover:decoration-[var(--accent)]"
+      className={localTarget
+        ? 'cursor-pointer font-medium text-[var(--accent)] no-underline hover:underline hover:decoration-1 hover:underline-offset-[3px]'
+        : 'cursor-pointer text-[var(--accent)] underline decoration-[color-mix(in_srgb,var(--accent)_35%,transparent)] decoration-1 underline-offset-[3px] transition-colors hover:decoration-[var(--accent)]'}
       onClick={(event) => {
         // 除了系统 scheme 和页内锚点，**一律**掐掉默认导航。<a> 的默认行为会把 Tauri
         // webview 自己导航走，整个聊天 UI（含未落盘的会话状态）随之消失——实测点一条 CLI
@@ -1592,10 +1609,134 @@ function MarkdownArtifactReference({ url, label, image }: { url: string; label: 
   return <ArtifactFileChip artifact={artifact} conversationId={context.conversationId} variant="inline" />
 }
 
+const PlainInlineCode = markdownComponents.code as React.ComponentType<AstElementProps<'code'>>
+
+function openMarkdownInlineFile(
+  file: ParsedInlineFileRef,
+  conversationId: string | null | undefined,
+  openLinkFailedPrefix: string,
+) {
+  const lower = file.name.toLowerCase()
+  const preview = !file.folder
+    && (file.line !== undefined || !BROWSER_DOCUMENT_SUFFIX.test(file.name))
+    && (EXTENSIONLESS_FILES.has(lower) || isSourceCodeFile(file.name) || TEXT_FILE_SUFFIX.test(file.name))
+  if (preview && requestDockPreview(file.path, { line: file.line, conversationId })) return
+  void api.openLocalFile(file.path, conversationId).catch((err) => notifyError(openLinkFailedPrefix + String(err)))
+}
+
+function InlineBotEntity({ bot }: { bot: BotSummary }) {
+  const openConversation = useContext(OpenDelegatedConversation)
+  const ink = resolveBotInkColor(bot.color, bot.avatar.kind === 'mascot' ? bot.avatar.id : null)
+  const style = { ['--bot-mention-color' as string]: isVeryLightHex(ink) ? 'var(--text)' : ink }
+  const title = bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name
+  const inner = (
+    <>
+      <BotAvatar avatar={bot.avatar} color={bot.color} paused={bot.paused} size={17} roundedFull />
+      {'\u2060'}
+      <span>{bot.name}</span>
+    </>
+  )
+  const targetConvId = bot.homeConversationId
+  if (targetConvId && openConversation) {
+    return (
+      <button
+        type="button"
+        className="chat-inline-entity"
+        data-entity-kind="bot"
+        data-bot-mention={bot.id}
+        style={style}
+        title={title}
+        onClick={() => openConversation(targetConvId)}
+      >
+        {inner}
+      </button>
+    )
+  }
+  return (
+    <span className="chat-inline-entity" data-entity-kind="bot" data-bot-mention={bot.id} style={style} title={title}>
+      {inner}
+    </span>
+  )
+}
+
+function InlineFileEntity({ file, conversationId }: { file: ParsedInlineFileRef; conversationId?: string | null }) {
+  const t = useT()
+  const { onContextMenu, menu } = useFileLocationMenu(
+    !file.folder && (conversationId || /^(?:[a-z]:[\\/]|\/)/i.test(file.path))
+      ? () => api.revealLocalFile(file.path, conversationId)
+      : undefined,
+  )
+  return (
+    <>
+      <button
+        type="button"
+        className="chat-inline-entity"
+        data-entity-kind="file"
+        data-file-mention={file.path}
+        title={file.path}
+        onContextMenu={onContextMenu}
+        onClick={() => openMarkdownInlineFile(file, conversationId, t.chatMsgOpenLinkFailed)}
+      >
+        <FileIcon name={file.name} folder={file.folder} size="1em" className="inline-block" />
+        {'\u2060'}
+        <span>{file.displayName}</span>
+      </button>
+      {menu}
+    </>
+  )
+}
+
+function InlinePluginEntity({ plugin }: { plugin: ComposerPluginItem }) {
+  const title = plugin.description ? `${plugin.name} — ${plugin.description}` : plugin.name
+  return (
+    <span className="chat-inline-entity" data-entity-kind="plugin" data-plugin-mention={plugin.id} title={title}>
+      <PluginEntityIcon plugin={plugin} size={15} />
+      {'\u2060'}
+      <span>{plugin.name}</span>
+    </span>
+  )
+}
+
+function MarkdownInlineCode(props: AstElementProps<'code'>) {
+  const context = useContext(MarkdownReferencesContext)
+  const { bots } = useBotsSnapshot()
+  const plugins = useComposerPlugins()
+  const raw = codeChildrenToString(props.children)
+  if (props.className?.includes('language-') || raw.includes('\n')) {
+    return <PlainInlineCode {...props} />
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) return <PlainInlineCode {...props} />
+  if (trimmed.startsWith('@')) {
+    const bot = resolveBotByRef(bots, { name: trimmed })
+    if (bot) return <InlineBotEntity bot={bot} />
+    const plugin = resolvePluginByRef(plugins, trimmed)
+    if (plugin) return <InlinePluginEntity plugin={plugin} />
+    const fileFromAt = parseInlineFileReference(trimmed.slice(1), true)
+    if (fileFromAt) return <InlineFileEntity file={fileFromAt} conversationId={context.conversationId} />
+  }
+  const cmdOrSkill = parseInlineCommandOrSkill(trimmed)
+  if (cmdOrSkill) {
+    return (
+      <span className="chat-inline-entity" data-entity-kind={cmdOrSkill.kind} title={trimmed}>
+        {cmdOrSkill.kind === 'skill'
+          ? <SkillIcon size={14} strokeWidth={1.85} className="inline-block h-[0.95em] w-[0.95em]" />
+          : <Terminal size="0.95em" strokeWidth={1.85} className="inline-block" aria-hidden="true" />}
+        {'\u2060'}
+        <span>{cmdOrSkill.name}</span>
+      </span>
+    )
+  }
+  const file = parseInlineFileReference(trimmed, false)
+  if (file) return <InlineFileEntity file={file} conversationId={context.conversationId} />
+  return <PlainInlineCode {...props} />
+}
+
 // Stable component types let cached blocks receive late sources/images through
 // context without reparsing text or remounting their loaded DOM.
 const referencedMarkdownComponents: Components = {
   ...markdownComponents,
+  code: MarkdownInlineCode,
   a: function MarkdownLink({ href, children, node }) {
     const context = useContext(MarkdownReferencesContext)
     const url = decodeKivioInternalUrl(typeof href === 'string' ? href : '')
@@ -1830,6 +1971,14 @@ function ChatMarkdownComponent({
   const streaming = useContext(MarkdownStreamingContext)
   // 出字中按节奏显示新增文字；完成或停止时立即显示全文。
   const visibleContent = useRevealedText(content, useContext(LiveRevealContext))
+  const { bots } = useBotsSnapshot()
+  const plugins = useComposerPlugins()
+  const effectiveContent = useMemo(
+    () => (variant === 'reasoning'
+      ? visibleContent
+      : normalizePluginMentionsForMarkdown(normalizeBotMentionsForMarkdown(visibleContent, bots), plugins)),
+    [bots, plugins, variant, visibleContent],
+  )
   const [documentRoot, setDocumentRoot] = useState<HTMLDivElement | null>(null)
   useEffect(preloadMarkdownMathWhenIdle, [])
   const artifactContext = useMemo(() => ({
@@ -1851,7 +2000,7 @@ function ChatMarkdownComponent({
       <MarkdownErrorBoundary fallbackText={content}>
         <MarkdownReferencesContext.Provider value={artifactContext}>
           <MarkdownDocument
-            content={visibleContent}
+            content={effectiveContent}
             components={referencedMarkdownComponents}
             remarkPlugins={streamdownRemarkPlugins}
             streaming={streaming}

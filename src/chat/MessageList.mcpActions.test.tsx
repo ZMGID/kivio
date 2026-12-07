@@ -717,4 +717,49 @@ describe('Kivio action receipts in conversation history', () => {
     // Silent `accepted` reply must not produce a second timeline notice for msg_peer_h1
     expect(document.querySelectorAll('[data-timeline-notice="bot-work-reply"]')).toHaveLength(2)
   })
+
+  it('renders unified inline Bot, local file, skill, and command entities in user messages while ignoring email addresses', () => {
+    setBotsSnapshotLocal({
+      bots: [
+        {
+          ...sampleBaseBot,
+          id: 'bot-xiaod',
+          slug: 'xiaod',
+          name: '小D',
+          homeConversationId: 'conv_xiaod',
+          avatar: { kind: 'mascot', id: 'otter' },
+          color: '#1d8f65',
+        },
+      ],
+    })
+    const openConversation = vi.fn()
+    const { container } = render(
+      <MessageList
+        conversationId="ordinary-mention"
+        onOpenConversation={openConversation}
+        messages={[
+          {
+            id: 'u-mention',
+            role: 'user',
+            timestamp: 1,
+            content: '请 @小D 用 $caveman 和 /plan 核对 @src/chat/InputBar.tsx 与 user@xiaod.com 的模板',
+          },
+        ]}
+      />,
+    )
+    const botChip = container.querySelector('button[data-bot-mention="bot-xiaod"]')!
+    expect(botChip).toHaveTextContent('小D')
+    expect(botChip).not.toHaveTextContent('@')
+    expect(botChip.querySelector('.kv-bot-avatar-momo')).not.toBeNull()
+    fireEvent.click(botChip)
+    expect(openConversation).toHaveBeenCalledWith('conv_xiaod')
+
+    const fileChip = container.querySelector('button[data-entity-kind="file"]')!
+    expect(fileChip).toHaveTextContent('InputBar.tsx')
+    expect(fileChip).not.toHaveTextContent('@')
+
+    expect(container.querySelector('[data-entity-kind="skill"]')).toHaveTextContent('caveman')
+    expect(container.querySelector('[data-entity-kind="command"]')).toHaveTextContent('plan')
+    expect(screen.getByText(/user@xiaod\.com/)).toBeVisible()
+  })
 })

@@ -273,6 +273,12 @@ pub(crate) struct ExternalDiscoveryState {
             TimedCacheEntry<Vec<crate::external_agents::types::ExternalCliSlashCommand>>,
         >,
     >,
+    composer_plugins_cache: Mutex<
+        HashMap<
+            String,
+            TimedCacheEntry<Vec<crate::external_agents::composer_plugins::ComposerPluginItem>>,
+        >,
+    >,
     external_agent_models_cache:
         Mutex<HashMap<String, TimedCacheEntry<crate::external_agents::types::CachedAgentModels>>>,
     external_detected_agents_cache:
@@ -399,6 +405,45 @@ impl ExternalDiscoveryState {
             &self.external_slash_commands_cache,
             cache_key,
             commands,
+            EXTERNAL_DISCOVERY_CACHE_RETENTION,
+            EXTERNAL_DISCOVERY_CACHE_CAPACITY,
+        );
+    }
+
+    pub fn get_cached_composer_plugins(
+        &self,
+        cache_key: &str,
+        full_ttl: Duration,
+        empty_ttl: Duration,
+    ) -> Option<Vec<crate::external_agents::composer_plugins::ComposerPluginItem>> {
+        let mut cache = self
+            .composer_plugins_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let max_ttl = full_ttl.max(empty_ttl);
+        cache.retain(|_, entry| entry.created_at.elapsed() <= max_ttl);
+        let entry = cache.get_mut(cache_key)?;
+        let ttl = if entry.value.is_empty() {
+            empty_ttl
+        } else {
+            full_ttl
+        };
+        if entry.created_at.elapsed() > ttl {
+            return None;
+        }
+        entry.last_accessed = Instant::now();
+        Some(entry.value.clone())
+    }
+
+    pub fn set_cached_composer_plugins(
+        &self,
+        cache_key: String,
+        items: Vec<crate::external_agents::composer_plugins::ComposerPluginItem>,
+    ) {
+        set_cached(
+            &self.composer_plugins_cache,
+            cache_key,
+            items,
             EXTERNAL_DISCOVERY_CACHE_RETENTION,
             EXTERNAL_DISCOVERY_CACHE_CAPACITY,
         );

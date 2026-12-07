@@ -586,12 +586,73 @@
   margin-right: -100%;
   user-select: none;
 }
-.chat-composer-command {
-  border-radius: 4px;
-  color: var(--accent);
+.chat-composer-command,
+.chat-bot-mention,
+.chat-plugin-mention,
+.chat-file-mention,
+.chat-inline-entity {
+  border-radius: 5px;
   font: inherit;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.chat-composer-command,
+.chat-plugin-mention,
+.chat-inline-entity[data-entity-kind="plugin"],
+.chat-inline-entity[data-entity-kind="skill"],
+.chat-inline-entity[data-entity-kind="command"] {
+  color: var(--accent);
+}
+.chat-bot-mention,
+.chat-inline-entity[data-entity-kind="bot"] {
+  color: var(--bot-mention-color, var(--accent));
+}
+.chat-file-mention,
+.chat-inline-entity[data-entity-kind="file"] {
+  color: var(--accent);
+}
+.chat-composer-command > :first-child,
+.chat-bot-mention > :first-child,
+.chat-plugin-mention > :first-child,
+.chat-file-mention > :first-child,
+.chat-inline-entity > :first-child {
+  vertical-align: -0.18em;
+  margin-right: 0.24em;
+}
+.chat-bot-mention > :first-child,
+.chat-inline-entity[data-entity-kind="bot"] > :first-child {
+  vertical-align: -0.2em;
+  margin-right: 0.26em;
+}
+button.chat-inline-entity {
+  display: inline;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  vertical-align: baseline;
+}
+button.chat-inline-entity:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+button.chat-inline-entity:focus-visible {
+  outline: 2px solid var(--ring, var(--accent));
+  outline-offset: 2px;
 }
 .chat-composer-command.ProseMirror-selectednode {
+  background: color-mix(in srgb, var(--entity-command-color, var(--accent)) 14%, transparent);
+  outline: none;
+}
+.chat-bot-mention.ProseMirror-selectednode {
+  background: color-mix(in srgb, var(--bot-mention-color, var(--accent)) 14%, transparent);
+  outline: none;
+}
+.chat-file-mention.ProseMirror-selectednode,
+.chat-plugin-mention.ProseMirror-selectednode {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   outline: none;
 }

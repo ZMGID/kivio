@@ -2,6 +2,8 @@ import { render } from '../test/renderWithNotices'
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { InputBar } from './InputBar'
+import { setBotsSnapshotLocal } from './bots/botsStore'
+import { clearComposerPluginsLocal, type ComposerPluginItem } from './composerPluginsStore'
 import { getComposerDraft, setComposerDraft } from './composerDraft'
 import { dockApi } from './dock/api'
 import type { ExternalCliSlashCommandDto } from './externalCliSlashCommands'
@@ -14,15 +16,22 @@ vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({ onFocusCha
 vi.mock('../api/tauri', () => ({ api: {}, isTauriRuntime: () => false }))
 const cli = vi.hoisted(() => ({
   commands: [] as ExternalCliSlashCommandDto[],
+  plugins: [] as ComposerPluginItem[],
   list: vi.fn<(agent: string, conversationId?: string | null, projectId?: string | null) => Promise<{ commands: ExternalCliSlashCommandDto[] }>>(),
+  listPlugins: vi.fn<(agent?: string | null, conversationId?: string | null, projectId?: string | null) => Promise<ComposerPluginItem[]>>(),
 }))
 beforeEach(() => {
+  setBotsSnapshotLocal({ bots: [] })
+  clearComposerPluginsLocal()
   cli.commands = [{ name: 'compact', slash: '/compact' }]
+  cli.plugins = []
   cli.list.mockReset().mockImplementation(async () => ({ commands: cli.commands }))
+  cli.listPlugins.mockReset().mockImplementation(async () => cli.plugins)
 })
 vi.mock('./api', () => ({ chatApi: {
   getProjects: () => Promise.resolve([]),
   listExternalCliSlashCommands: cli.list,
+  listComposerPlugins: cli.listPlugins,
 } }))
 
 beforeAll(() => {
@@ -47,7 +56,7 @@ describe('InputBar with real command editor', () => {
     const composer = () => screen.getByRole('textbox').closest('[data-chat-composer]')
     for (const [on, status] of [[true, /已开启计划|Planning on/], [false, /已关闭计划|Planning off/]] as const) {
       paste('/pla')
-      fireEvent.click(await screen.findByText('/plan'))
+      fireEvent.click(await screen.findByText('plan'))
       await act(async () => { fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' }) })
       expect(await screen.findByRole('status')).toHaveTextContent(status)
       expect(composer()?.className.includes('border-emerald-500')).toBe(on)
@@ -59,10 +68,13 @@ describe('InputBar with real command editor', () => {
     const send = vi.fn().mockResolvedValue(true)
     render(<InputBar onSend={send} conversationId="inline-skill" enabledSkills={[{ id: 'review', name: 'Review', description: 'Review code' }]} />)
     paste(`请使用${prefix}rev`)
-    const choice = await screen.findByText(`${prefix}review`)
-    expect(choice.closest('button')?.querySelector('svg, img')).toBeNull()
+    const choice = await screen.findByText('review')
+    expect(choice.closest('button')?.querySelector('svg')).not.toBeNull()
     fireEvent.click(choice)
-    expect(screen.getByRole('textbox').querySelector('[data-command="skill:review"]')).not.toBeNull()
+    const chip = screen.getByRole('textbox').querySelector('[data-command="skill:review"]')
+    expect(chip).not.toBeNull()
+    expect(chip).toHaveAttribute('data-command-kind', 'skill')
+    expect(chip).toHaveTextContent('review')
     paste('检查代码')
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
     await waitFor(() => expect(send).toHaveBeenCalledWith('请使用/review 检查代码', [], expect.anything()))
@@ -73,7 +85,7 @@ describe('InputBar with real command editor', () => {
     const send = vi.fn().mockResolvedValue(true)
     render(<InputBar onSend={send} conversationId="native-skill" usesExternalRuntime externalAgentName="codex" />)
     paste('$')
-    await screen.findByRole('option', { name: /\$review/ })
+    await screen.findByRole('option', { name: /^review\b/ })
     expect(screen.getAllByRole('option')).toHaveLength(1)
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Tab' })
     paste('src/main.rs')
@@ -90,12 +102,12 @@ describe('InputBar with real command editor', () => {
     const props = { onSend: send, usesExternalRuntime: true, externalAgentName: 'kimi' }
     const { rerender } = render(<InputBar {...props} conversationId="acp-slash-menu" />)
     paste('/rev')
-    expect(await screen.findByRole('option', { name: /^\/review / })).toBeInTheDocument()
+    expect(await screen.findByRole('option', { name: /^review\b/ })).toBeInTheDocument()
     expect(screen.getAllByRole('option')).toHaveLength(1)
 
     rerender(<InputBar {...props} conversationId="acp-dollar-menu" />)
     paste('请使用$rev')
-    fireEvent.click(await screen.findByRole('option', { name: /^\$review / }))
+    fireEvent.click(await screen.findByRole('option', { name: /^review\b/ }))
     paste('检查代码')
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
     await waitFor(() => expect(send).toHaveBeenCalledWith('请使用$review 检查代码', [], expect.anything()))
@@ -116,6 +128,9 @@ describe('InputBar with real command editor', () => {
       await screen.findByRole('option', { name: 'src/测试 file/文档/goal' })
       await act(async () => finishSearch({ entries: [{ kind: 'file', path: 'src/unrelated.ts', hidden: false }], truncated: false }))
       fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Tab' })
+      const fileChip = screen.getByRole('textbox').querySelector('[data-file-mention="src/测试 file/文档/goal"]')
+      expect(fileChip).not.toBeNull()
+      expect(fileChip).toHaveTextContent('goal')
       paste('中的类型')
       fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
       await waitFor(() => expect(send).toHaveBeenCalledWith('检查 @`src/测试 file/文档/goal` 中的类型', [], expect.anything()))
@@ -130,7 +145,7 @@ describe('InputBar with real command editor', () => {
     const send = vi.fn()
     render(<InputBar onSend={send} onOpenSettings={settings} conversationId="inline-settings" />)
     paste('前文 /sett')
-    fireEvent.click(await screen.findByText('/settings'))
+    fireEvent.click(await screen.findByText('settings'))
     expect(screen.getByRole('textbox').querySelector('[data-command="settings"]')).not.toBeNull()
     expect(settings).not.toHaveBeenCalled()
     paste('后文')
@@ -146,7 +161,7 @@ describe('InputBar with real command editor', () => {
     render(<InputBar onSend={send} onReloadSkills={reload} conversationId={`reload-skills-${external}`} usesChatRuntime={!external} usesExternalRuntime={external} externalAgentName={external ? "pi" : undefined} />)
     const command = external ? '/kivio:reload' : '/reload'
     paste(`前文 ${command}`)
-    fireEvent.click(await screen.findByText(command))
+    fireEvent.click(await screen.findByText(command.slice(1)))
     paste('后文')
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
     await waitFor(() => expect(reload).toHaveBeenCalledOnce())
@@ -187,10 +202,11 @@ describe('InputBar with real command editor', () => {
     const send = vi.fn().mockResolvedValue(true)
     render(<InputBar onSend={send} conversationId={`inline-cli-${agent}-${command}`} usesExternalRuntime externalAgentName={agent} />)
     paste(`请执行/${command}`)
-    fireEvent.click(await screen.findByText(`/${command}`))
+    fireEvent.click(await screen.findByText(command))
     const chip = screen.getByRole('textbox').querySelector(`[data-command="cli:${agent}:${command}"]`)
-    expect(chip).toHaveTextContent(`/${command}`)
-    expect(chip?.querySelector('svg, img')).toBeNull()
+    expect(chip).toHaveTextContent(command)
+    expect(chip?.textContent).not.toContain('/')
+    expect(chip?.querySelector('svg')).not.toBeNull()
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
     await waitFor(() => expect(send).toHaveBeenCalledWith(`请执行/${command}`, [], expect.anything()))
   })
@@ -204,13 +220,13 @@ describe('InputBar with real command editor', () => {
     const props = { onSend: vi.fn(), usesExternalRuntime: true, externalAgentName: 'antigravity' }
     const { rerender } = render(<InputBar {...props} conversationId="slash-source" />)
     paste('/goal')
-    expect(await screen.findByRole('option', { name: /\/goal/ })).toBeInTheDocument()
+    expect(await screen.findByRole('option', { name: /^goal\b/ })).toBeInTheDocument()
     rerender(<InputBar {...props} conversationId="slash-target" />)
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' })
     paste('/goal')
-    expect(screen.queryByRole('option', { name: /\/goal/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /^goal\b/ })).not.toBeInTheDocument()
     await act(async () => finish({ commands: [{ name: 'plan', slash: '/plan' }] }))
-    expect(screen.queryByRole('option', { name: /\/goal/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /^goal\b/ })).not.toBeInTheDocument()
   })
 
   it('ignores a late catalog from the previous agent or draft project', async () => {
@@ -238,9 +254,10 @@ describe('InputBar with real command editor', () => {
     ]
     render(<InputBar onSend={vi.fn()} usesExternalRuntime externalAgentName="antigravity" conversationId="exact-native-command" />)
     paste('/plan')
-    expect(await screen.findByRole('option', { name: /\/plan/, selected: true })).toBeInTheDocument()
+    expect(await screen.findByRole('option', { name: /^plan\b/, selected: true })).toBeInTheDocument()
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
-    expect(screen.getByRole('textbox')).toHaveTextContent('/plan')
+    expect(screen.getByRole('textbox').querySelector('[data-command="cli:antigravity:plan"]')).toHaveTextContent('plan')
+    expect(getComposerDraft('exact-native-command')?.input).toBe('/plan ')
   })
 
   it('loads CLI commands when the command menu opens', async () => {
@@ -256,7 +273,7 @@ describe('InputBar with real command editor', () => {
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
     expect(send).not.toHaveBeenCalled()
     await act(async () => finish({ commands: cli.commands }))
-    expect(await screen.findByRole('option', { name: /\/compact/ })).toBeInTheDocument()
+    expect(await screen.findByRole('option', { name: /^compact\b/ })).toBeInTheDocument()
   })
 
   it('completes a native command prefix before a match in another command’s description', async () => {
@@ -266,9 +283,10 @@ describe('InputBar with real command editor', () => {
     ]
     render(<InputBar onSend={vi.fn()} usesExternalRuntime externalAgentName="opencode" conversationId="prefix-native-command" />)
     paste('/comp')
-    await screen.findByRole('option', { name: /\/compact/ })
+    await screen.findByRole('option', { name: /^compact\b/ })
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
-    expect(screen.getByRole('textbox')).toHaveTextContent('/compact')
+    expect(screen.getByRole('textbox').querySelector('[data-command="cli:opencode:compact"]')).toHaveTextContent('compact')
+    expect(getComposerDraft('prefix-native-command')?.input).toBe('/compact ')
   })
 
   it('sends a typed native command on Enter when its catalog is unavailable, without running the host action', async () => {
@@ -287,9 +305,9 @@ describe('InputBar with real command editor', () => {
   it('offers Goal only in the built-in Agent, not the read-only Chat runtime', async () => {
     const { rerender } = render(<InputBar onSend={vi.fn()} conversationId="builtin-goal-picker" usesChatRuntime />)
     paste('/goal')
-    expect(screen.queryByRole('option', { name: /\/goal/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /^goal\b/ })).not.toBeInTheDocument()
     rerender(<InputBar onSend={vi.fn()} conversationId="builtin-goal-picker" />)
-    expect(await screen.findByRole('option', { name: /\/goal/ })).toBeInTheDocument()
+    expect(await screen.findByRole('option', { name: /^goal\b/ })).toBeInTheDocument()
   })
 
   it('keeps a native goal command verbatim when an image chip precedes it', async () => {
@@ -311,11 +329,11 @@ describe('InputBar with real command editor', () => {
     render(<InputBar onSend={send} onReloadSkills={reload} conversationId="codex-native-goal" usesExternalRuntime externalAgentName="codex" />)
     paste('Explain /goal')
     await waitFor(() => expect(cli.list).toHaveBeenCalled())
-    expect(screen.queryByRole('option', { name: /\/goal/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: /^goal\b/ })).not.toBeInTheDocument()
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
     await waitFor(() => expect(send).toHaveBeenCalledWith('Explain /goal', [], expect.anything()))
     paste('/go')
-    fireEvent.click(await screen.findByRole('option', { name: /\/goal/ }))
+    fireEvent.click(await screen.findByRole('option', { name: /^goal\b/ }))
     paste('check the /kivio:reload handler')
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(send).toHaveBeenLastCalledWith('/goal check the /kivio:reload handler', [], expect.anything()))
@@ -334,5 +352,146 @@ describe('InputBar with real command editor', () => {
     await act(async () => reject(new Error('compaction failed')))
     expect(getComposerDraft(`action-origin-${command}`)?.input).toBe(`前文 /${command} 后文`)
     expect(getComposerDraft(`action-other-${command}`)).toBeUndefined()
+  })
+
+  it('renders Bot avatars in @ suggestions and stages completed @Bot mentions as inline avatar chips', async () => {
+    setBotsSnapshotLocal({
+      bots: [
+        {
+          id: 'bot_daily',
+          slug: 'daily',
+          name: '日常全能助理',
+          avatar: { kind: 'mascot', id: 'blob' },
+          color: '#2563eb',
+          homeConversationId: 'conv_daily',
+          runtime: { followDefault: true, agentRuntime: { kind: 'builtin' } },
+          inheritGlobalL1: true,
+          paused: false,
+          firstRun: false,
+          tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
+          itemsStaleDays: 7,
+          itemsSeenEventId: 0,
+          connector: null,
+          sortOrder: 0,
+          createdAt: 1,
+          updatedAt: 1,
+          homePath: '/tmp/daily',
+          soulSummary: '负责处理主人的日常综合事务',
+          needsYouCount: 0,
+          workingCount: 0,
+          waitingCount: 0,
+          unseenItemActivity: false,
+        },
+        {
+          id: 'bot_xiaod',
+          slug: 'xiaod',
+          name: '小D',
+          avatar: { kind: 'mascot', id: 'otter' },
+          color: '#1d8f65',
+          homeConversationId: 'conv_xiaod',
+          runtime: { followDefault: true, agentRuntime: { kind: 'builtin' } },
+          inheritGlobalL1: true,
+          paused: false,
+          firstRun: false,
+          tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
+          itemsStaleDays: 7,
+          itemsSeenEventId: 0,
+          connector: null,
+          sortOrder: 1,
+          createdAt: 1,
+          updatedAt: 1,
+          homePath: '/tmp/xiaod',
+          soulSummary: '主人的日常文书管家',
+          needsYouCount: 0,
+          workingCount: 0,
+          waitingCount: 0,
+          unseenItemActivity: false,
+        },
+      ],
+    })
+    const send = vi.fn().mockResolvedValue(true)
+    render(<InputBar onSend={send} conversationId="mention-bots" />)
+    paste('@')
+    const option = await screen.findByRole('option', { name: '日常全能助理' })
+    expect(option.querySelector('.kv-bot-avatar-momo')).not.toBeNull()
+    expect(option).not.toHaveTextContent('@')
+    const secondOption = await screen.findByRole('option', { name: '小D' })
+    expect(secondOption.querySelector('.kv-bot-avatar-momo')).not.toBeNull()
+
+    fireEvent.click(option)
+    const chip = screen.getByRole('textbox').querySelector('[data-bot-mention="bot_daily"]')
+    expect(chip).not.toBeNull()
+    expect(chip).toHaveTextContent('日常全能助理')
+    expect(chip).not.toHaveTextContent('@')
+    expect(chip?.querySelector('.kv-bot-avatar-momo')).not.toBeNull()
+
+    paste('帮我看下在线状态')
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    await waitFor(() => expect(send).toHaveBeenCalledWith('@日常全能助理 帮我看下在线状态', [], expect.anything()))
+  })
+
+  it('lists Kivio and CLI plugins/MCPs in @ menu with connection status, inserts connected mentions as icon chips, and opens settings for needs_auth items', async () => {
+    window.location.hash = '#chat'
+    cli.plugins = [
+      {
+        id: 'codex-plugin:figma@openai-curated-remote',
+        name: 'Figma',
+        kind: 'plugin',
+        status: 'connected',
+        description: 'Design inspect',
+        mentionUri: 'plugin://figma@openai-curated-remote',
+        settingsTarget: 'cli',
+      },
+      {
+        id: 'codex-plugin:cloudflare@openai-curated-remote',
+        name: 'Cloudflare',
+        kind: 'plugin',
+        status: 'needs_auth',
+        description: 'Workers & Pages',
+        mentionUri: 'plugin://cloudflare@openai-curated-remote',
+        settingsTarget: 'cli',
+      },
+      {
+        id: 'kivio-mcp:github',
+        name: 'GitHub',
+        kind: 'mcp',
+        status: 'needs_auth',
+        settingsTarget: 'mcp',
+      },
+    ]
+    const send = vi.fn().mockResolvedValue(true)
+    const { rerender } = render(
+      <InputBar onSend={send} conversationId="plugin-mentions-cli" usesExternalRuntime externalAgentName="codex" />,
+    )
+
+    paste('@')
+    const figmaOpt = await screen.findByRole('option', { name: 'Figma' })
+    expect(figmaOpt.querySelector('[data-plugin-status="connected"]')).toHaveTextContent(/已连接|Connected/)
+    expect(figmaOpt.querySelector('[data-tool-icon="figma-brand"]')).not.toBeNull()
+
+    const cfOpt = screen.getByRole('option', { name: 'Cloudflare' })
+    expect(cfOpt.querySelector('[data-plugin-status="needs_auth"]')).toHaveTextContent(/需要授权|Needs auth/)
+
+    // Clicking a needs_auth CLI plugin clears `@` and navigates to CLI settings
+    fireEvent.click(cfOpt)
+    expect(window.location.hash).toBe('#chat/settings?tab=externalAgents')
+    expect(getComposerDraft('plugin-mentions-cli')?.input ?? '').toBe('')
+
+    // Selecting a connected plugin inserts `@Figma ` as an inline icon + name chip
+    paste('@Fig')
+    fireEvent.click(await screen.findByRole('option', { name: 'Figma' }))
+    const pluginChip = screen.getByRole('textbox').querySelector('[data-plugin-mention="codex-plugin:figma@openai-curated-remote"]')
+    expect(pluginChip).not.toBeNull()
+    expect(pluginChip).toHaveTextContent('Figma')
+    expect(pluginChip).not.toHaveTextContent('@')
+    paste('检查设计稿尺寸')
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
+    await waitFor(() => expect(send).toHaveBeenCalledWith('@Figma 检查设计稿尺寸', [], expect.anything()))
+
+    // Built-in Kivio Agent needs_auth MCP item navigates to MCP settings
+    rerender(<InputBar onSend={send} conversationId="plugin-mentions-builtin" />)
+    paste('@Git')
+    fireEvent.click(await screen.findByRole('option', { name: 'GitHub' }))
+    expect(window.location.hash).toBe('#chat/settings?tab=plugins&section=mcp')
   })
 })

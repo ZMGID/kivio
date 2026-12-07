@@ -48,12 +48,27 @@ describe('ComposerEditor', () => {
     expect(editor.current!.value).toBe('')
   })
 
-  it('renders every command kind as slash text without icons and preserves plain-text serialization', () => {
+  it('renders command and skill atoms as icon + clean name while preserving plain-text serialization', () => {
     const text = '先 /plan 然后请用/review 最后 /compact '
     const { editor, textbox } = setup(text)
-    expect(textbox.querySelectorAll('[data-command]')).toHaveLength(3)
-    expect(textbox.querySelector('svg, img')).toBeNull()
-    expect(textbox.textContent).toBe(text)
+    const chips = textbox.querySelectorAll('[data-command]')
+    expect(chips).toHaveLength(3)
+    expect(chips[0]).toHaveAttribute('data-command-kind', 'command')
+    expect(chips[1]).toHaveAttribute('data-command-kind', 'skill')
+    expect(chips[2]).toHaveAttribute('data-command-kind', 'command')
+    expect(textbox.querySelectorAll('svg')).toHaveLength(3)
+    expect(textbox.textContent).toBe('先 plan 然后请用review 最后 compact ')
+    expect(editor.current!.value).toBe(text)
+  })
+
+  it('renders @file mentions as file-icon + filename atoms while preserving full @path serialization', () => {
+    const text = '请看 @src/chat/InputBar.tsx 和 @`src/测试 file/文档.md` '
+    const { editor, textbox } = setup(text)
+    const fileChips = textbox.querySelectorAll('[data-file-mention]')
+    expect(fileChips).toHaveLength(2)
+    expect(fileChips[0]).toHaveTextContent('InputBar.tsx')
+    expect(fileChips[1]).toHaveTextContent('文档.md')
+    expect(textbox.textContent).not.toContain('@')
     expect(editor.current!.value).toBe(text)
   })
 
@@ -164,17 +179,22 @@ describe('ComposerEditor', () => {
   })
 
   it('defers external draft replacement until composition finishes', async () => {
-    const props = { commands, placeholder: 'Write', scopeKey: 'a', onChange: vi.fn(),
+    const editor = createRef<ComposerEditorHandle>()
+    const props = { ref: editor, commands, placeholder: 'Write', scopeKey: 'a', onChange: vi.fn(),
       onSelect: vi.fn(), onKeyDown: vi.fn(), onPaste: vi.fn(), onContextMenu: vi.fn() }
     const { rerender } = render(<ComposerEditor {...props} value="/review 三）" />)
     const textbox = screen.getByRole('textbox')
     fireEvent.compositionStart(textbox)
     const text = textbox.lastChild
     rerender(<ComposerEditor {...props} value="/review 三）时间安排" />)
-    expect(textbox.textContent).toBe('/review 三）')
+    expect(textbox.textContent).toBe('review 三）')
+    expect(editor.current!.value).toBe('/review 三）')
     expect(textbox.lastChild).toBe(text)
     fireEvent.compositionEnd(textbox)
-    await waitFor(() => expect(textbox.textContent).toBe('/review 三）时间安排'))
+    await waitFor(() => {
+      expect(textbox.textContent).toBe('review 三）时间安排')
+      expect(editor.current!.value).toBe('/review 三）时间安排')
+    })
   })
 
 })

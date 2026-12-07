@@ -3,7 +3,9 @@ import { cloneElement, isValidElement, memo, useCallback, useEffect, useLayoutEf
 import { open } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { ArrowUp, Check, ChevronDown, Layers, Square, TextQuote, WandSparkles, X } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, Layers, Square, Terminal, TextQuote, WandSparkles, X } from 'lucide-react'
+import { FileIcon } from '../components/FileIcon'
+import { SkillIcon } from '../settings/public/icons'
 import { ChatAttachments } from './ChatAttachments'
 import { textWithImageReferences } from './attachmentPresentation'
 import { PastedTextEditorModal } from './PastedTextEditorModal'
@@ -18,7 +20,7 @@ import { AssistantPicker } from './AssistantPicker'
 import { MultiModelSelector } from './MultiModelSelector'
 import { AgentTodoIndicator } from './AgentTodoIndicator'
 import { Button, IconButton } from '../components/Button'
-import { useT } from '../components/i18n'
+import { useLang, useT } from '../components/i18n'
 import { api, type ChatToolDefinition, type ChatMcpServer } from '../api/tauri'
 import { chatApi } from './api'
 import type { AdditionalDirectory, AgentPlanMode, AgentPlanState, AgentTodoState, ChatAssistant, ChatSet, ModelRef, PendingAttachment, WebSearchMode } from './types'
@@ -38,7 +40,15 @@ import type { ModeOption, ModeTone } from './permissionModes'
 import { isTauriRuntime } from './utils'
 import { isVideoFile } from './attachmentType'
 import { usePopoverMenu } from './usePopoverMenu'
+import { BotAvatar } from './bots/BotAvatar'
 import { useBotsSnapshot } from './bots/botsStore'
+import { chatSettingsHash } from './chatSettingsRoute'
+import {
+  formatComposerPluginMention,
+  useComposerPlugins,
+  type ComposerPluginItem,
+} from './composerPluginsStore'
+import { PluginEntityIcon } from './PluginEntityIcon'
 
 const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tiff', 'tif', 'heic', 'heif']
 type AttachmentOperationScope = ReturnType<typeof beginComposerAttachmentOperation>
@@ -695,6 +705,20 @@ export const InputBar = memo(function InputBar({
     return () => { cancelled = true }
   }, [cliPickerOpen, conversationId, externalAgentName, projectId, slashScope, t.chatCliCommandsLoadFailed])
   const { bots: allBots } = useBotsSnapshot()
+  const zh = useLang() === 'zh'
+  const mentionableBots = useMemo(
+    () => allBots.filter((b) => b.id !== botId),
+    [allBots, botId],
+  )
+  const composerPlugins = useComposerPlugins({
+    enabled: !usesChatRuntime,
+    usesExternalRuntime,
+    externalAgentName,
+    conversationId,
+    projectId,
+    mcpServers,
+    eager: suggestionsOpen && trigger === '@',
+  })
   const fileQuery = suggestionsOpen && activeToken?.trigger === '@' ? activeToken.query : null
   const fileResult = useComposerFiles(fileQuery, conversationId, projectId)
   const leadingSlash = trigger === '/' && !input.slice(0, activeToken?.start).trim()
@@ -702,20 +726,56 @@ export const InputBar = memo(function InputBar({
     if (!suggestionsOpen) return []
     if (trigger === '@') {
       const q = (activeToken?.query ?? '').trim().toLowerCase()
-      const botItems = allBots
-        .filter((b) => b.id !== botId && (!q || b.name.toLowerCase().includes(q) || b.slug.toLowerCase().includes(q)))
-        .slice(0, 6)
+      const botItems = mentionableBots
+        .filter((b) => !q || b.name.toLowerCase().includes(q) || b.slug.toLowerCase().includes(q))
+        .slice(0, 8)
         .map((b) => ({
           id: `bot:${b.id}`,
-          label: `@${b.name}`,
+          label: b.name,
           insert: `@${b.name}`,
-          description: b.soulSummary || (b.paused ? '数字员工（已暂停）' : '数字员工'),
+          isSkill: false,
+          description: b.soulSummary ?? '',
           argumentHint: '',
+          bot: b,
+          plugin: undefined as ComposerPluginItem | undefined,
+        }))
+      const pluginItems = (usesChatRuntime ? [] : composerPlugins)
+        .filter((p) => !q || p.name.toLowerCase().includes(q) || (p.slug ?? '').toLowerCase().includes(q))
+        .slice(0, 80)
+        .map((p) => ({
+          id: `plugin:${p.id}`,
+          label: p.name,
+          insert: formatComposerPluginMention(p.name),
+          isSkill: false,
+          description: p.description ?? '',
+          argumentHint: '',
+          bot: undefined,
+          plugin: p,
         }))
       const fileItems = (fileResult?.paths ?? []).map(path => ({
-        id: path, label: path, insert: formatComposerFileMention(path), description: '', argumentHint: '',
+        id: path,
+        label: path,
+        insert: formatComposerFileMention(path),
+        isSkill: false,
+        description: '',
+        argumentHint: '',
+        bot: undefined,
+        plugin: undefined as ComposerPluginItem | undefined,
       }))
-      return [...botItems, ...fileItems]
+      if (!q) return [...botItems, ...pluginItems, ...fileItems]
+      const rankEntity = (label: string, slug?: string | null) => {
+        const l = label.toLowerCase()
+        const s = (slug ?? '').toLowerCase()
+        if (l === q || s === q) return 0
+        if (l.startsWith(q) || (s && s.startsWith(q))) return 1
+        return 2
+      }
+      const entities = [...botItems, ...pluginItems].sort((a, b) => {
+        const ra = rankEntity(a.label, a.bot?.slug ?? a.plugin?.slug)
+        const rb = rankEntity(b.label, b.bot?.slug ?? b.plugin?.slug)
+        return ra - rb
+      })
+      return [...entities, ...fileItems]
     }
     const query = activeToken?.query ?? ''
     const normalizedQuery = query.toLowerCase()
@@ -739,12 +799,15 @@ export const InputBar = memo(function InputBar({
     }).sort((a, b) => rank(a) - rank(b))
       .map(command => ({
       id: command.id,
-      label: trigger === '$' ? `$${command.slash.slice(1)}` : command.slash,
+      label: command.slash.slice(1),
       insert: command.slash,
+      isSkill: trigger === '$' || command.slash.startsWith('$') || command.kind === 'skill',
       description: command.description,
       argumentHint: command.argumentHint,
+      bot: undefined,
+      plugin: undefined as ComposerPluginItem | undefined,
     }))
-  }, [suggestionsOpen, trigger, allBots, botId, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime, leadingSlash])
+  }, [suggestionsOpen, trigger, mentionableBots, composerPlugins, usesChatRuntime, fileResult, activeToken?.query, allSlashCommands, usesExternalRuntime, leadingSlash])
   const completeSuggestion = useCallback((insert: string) => {
     const token = activeToken
     const editor = editorRef.current
@@ -754,6 +817,33 @@ export const InputBar = memo(function InputBar({
     setActiveToken(null)
     setSuggestionsOpen(false)
   }, [activeToken])
+  const selectSuggestion = useCallback((item: (typeof suggestions)[number]) => {
+    if (item.plugin && item.plugin.status !== 'connected') {
+      const token = activeToken
+      const editor = editorRef.current
+      if (token && editor) {
+        editor.replaceText(token.start, token.end, '')
+      }
+      setActiveToken(null)
+      setSuggestionsOpen(false)
+      if (window.location.hash.startsWith('#chat/popout') && onOpenSettings) {
+        onOpenSettings()
+        return
+      }
+      if (item.plugin.settingsTarget === 'plugins') {
+        window.location.hash = chatSettingsHash({
+          tab: 'plugins',
+          pluginId: item.plugin.settingsPluginId ?? null,
+        })
+      } else if (item.plugin.settingsTarget === 'mcp') {
+        window.location.hash = chatSettingsHash({ tab: 'plugins', section: 'mcp' })
+      } else {
+        window.location.hash = chatSettingsHash({ tab: 'externalAgents' })
+      }
+      return
+    }
+    completeSuggestion(item.insert)
+  }, [activeToken, completeSuggestion, onOpenSettings])
 
   const selectedSuggestion = suggestions[suggestionIndex]
     ?? suggestions[0]
@@ -1162,7 +1252,7 @@ export const InputBar = memo(function InputBar({
       if (e.key === 'Tab' && (selectedSuggestion || trigger === '/')) {
         e.preventDefault()
         if (selectedSuggestion) {
-          completeSuggestion(selectedSuggestion.insert)
+          selectSuggestion(selectedSuggestion)
         }
         return
       }
@@ -1170,7 +1260,7 @@ export const InputBar = memo(function InputBar({
       if (e.key === 'Enter' && !e.shiftKey && (selectedSuggestion || keepSlashMenuOpen || (trigger === '@' && !fileResult))) {
         e.preventDefault()
         if (selectedSuggestion) {
-          completeSuggestion(selectedSuggestion.insert)
+          selectSuggestion(selectedSuggestion)
         }
         return
       }
@@ -1773,6 +1863,74 @@ export const InputBar = memo(function InputBar({
               {suggestions.length > 0 && (
                 suggestions.map((item, index) => {
                   const selected = index === suggestionIndex
+                  if (trigger === '@') {
+                    const isFolder = !item.bot && !item.plugin && /[\\/]$/.test(item.label)
+                    const tooltip = item.bot || item.plugin
+                      ? (item.description ? `${item.label} — ${item.description}` : item.label)
+                      : item.label
+                    const pluginStatusLabel = item.plugin
+                      ? item.plugin.status === 'connected'
+                        ? (zh ? '已连接' : 'Connected')
+                        : item.plugin.status === 'needs_auth'
+                          ? (zh ? '需要授权' : 'Needs auth')
+                          : (zh ? '未启用' : 'Disabled')
+                      : null
+                    const kindLabel = item.bot
+                      ? (item.bot.paused ? (zh ? '已暂停' : 'Paused') : 'Bot')
+                      : item.plugin
+                        ? (item.plugin.kind === 'mcp' ? 'MCP' : (zh ? '插件' : 'Plugin'))
+                        : isFolder
+                          ? (zh ? '文件夹' : 'Folder')
+                          : (zh ? '文件' : 'File')
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        title={tooltip}
+                        onMouseMove={() => hoverSuggestion(index)}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => selectSuggestion(item)}
+                        className={`flex h-[32px] w-full min-w-0 items-center gap-2 rounded-lg px-2.5 text-left transition-colors ${
+                          selected
+                            ? 'bg-neutral-100 text-neutral-900 dark:bg-white/10 dark:text-neutral-100'
+                            : 'text-neutral-800 hover:bg-neutral-50 dark:text-neutral-200 dark:hover:bg-white/5'
+                        }`}
+                      >
+                        {item.bot ? (
+                          <BotAvatar
+                            avatar={item.bot.avatar}
+                            color={item.bot.color}
+                            paused={item.bot.paused}
+                            size={18}
+                            roundedFull
+                          />
+                        ) : item.plugin ? (
+                          <PluginEntityIcon plugin={item.plugin} size={18} />
+                        ) : (
+                          <FileIcon name={item.label} folder={isFolder} size={16} />
+                        )}
+                        <span className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden">
+                          <span className={`truncate text-[13px] ${item.bot || item.plugin ? 'font-medium' : 'font-normal'}`}>
+                            {item.label}
+                          </span>
+                          {pluginStatusLabel && (
+                            <span
+                              aria-hidden="true"
+                              data-plugin-status={item.plugin?.status}
+                              className="shrink-0 text-[12px] font-normal text-neutral-400 dark:text-neutral-500"
+                            >
+                              {pluginStatusLabel}
+                            </span>
+                          )}
+                        </span>
+                        <span aria-hidden="true" className="shrink-0 text-[11.5px] text-neutral-400 dark:text-neutral-500">
+                          {kindLabel}
+                        </span>
+                      </button>
+                    )
+                  }
                   return (
                     <button
                       key={item.id}
@@ -1781,13 +1939,18 @@ export const InputBar = memo(function InputBar({
                       aria-selected={selected}
                       onMouseMove={() => hoverSuggestion(index)}
                       onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => completeSuggestion(item.insert)}
-                      className={`flex h-[26px] w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left transition-colors ${
+                      onClick={() => selectSuggestion(item)}
+                      className={`flex h-[28px] w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left transition-colors ${
                         selected
-                          ? 'bg-neutral-100 text-neutral-900'
-                          : 'text-neutral-700 hover:bg-neutral-50'
+                          ? 'bg-neutral-100 text-neutral-900 dark:bg-white/10 dark:text-neutral-100'
+                          : 'text-neutral-700 hover:bg-neutral-50 dark:text-neutral-200 dark:hover:bg-white/5'
                       }`}
                     >
+                      {item.isSkill ? (
+                        <SkillIcon size={14} strokeWidth={1.85} className="shrink-0 text-[var(--text-muted)]" />
+                      ) : (
+                        <Terminal size={14} strokeWidth={1.85} className="shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+                      )}
                       <span className="min-w-0 flex-1 truncate text-[12px] leading-[18px]">
                         <span className="font-medium">{item.label}</span>
                         {item.argumentHint && (
@@ -1924,6 +2087,8 @@ export const InputBar = memo(function InputBar({
                 value={input}
                 scopeKey={draftKeyValue}
                 commands={allSlashCommands}
+                bots={mentionableBots}
+                plugins={usesChatRuntime ? undefined : composerPlugins}
                 attachments={attachments}
                 imageThumbnails={imageThumbnails}
                 readOnly={sendPending || optimizeBusy}

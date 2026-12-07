@@ -327,3 +327,157 @@ export function resolveBotByRef(
   }
   return undefined
 }
+
+export interface BotMentionMatch {
+  start: number
+  end: number
+  token: string
+  bot: BotSummary
+}
+
+export function findBotMentions(
+  text: string,
+  bots: readonly BotSummary[],
+  excludeBotId?: string | null,
+): BotMentionMatch[] {
+  if (!text.includes('@') || bots.length === 0) return []
+  const candidates: Array<{ lowerNeedle: string; bot: BotSummary }> = []
+  for (const bot of bots) {
+    if (excludeBotId && bot.id === excludeBotId) continue
+    const name = bot.name.trim()
+    if (name) candidates.push({ lowerNeedle: `@${name.toLowerCase()}`, bot })
+    const slug = bot.slug.trim()
+    if (slug && slug.toLowerCase() !== name.toLowerCase()) {
+      candidates.push({ lowerNeedle: `@${slug.toLowerCase()}`, bot })
+    }
+  }
+  if (candidates.length === 0) return []
+  candidates.sort((a, b) => b.lowerNeedle.length - a.lowerNeedle.length)
+
+  const lower = text.toLowerCase()
+  const matches: BotMentionMatch[] = []
+  let index = 0
+  while (index < lower.length) {
+    const at = lower.indexOf('@', index)
+    if (at < 0) break
+    const prev = at > 0 ? lower[at - 1] : ''
+    if (/[a-z0-9_.-]/.test(prev) || lower[at + 1] === '`') {
+      index = at + 1
+      continue
+    }
+    let matched: BotMentionMatch | null = null
+    for (const { lowerNeedle, bot } of candidates) {
+      if (!lower.startsWith(lowerNeedle, at)) continue
+      const end = at + lowerNeedle.length
+      const next = lower[end] ?? ''
+      if (/[a-z0-9_./-]/.test(next)) continue
+      matched = { start: at, end, token: text.slice(at, end), bot }
+      break
+    }
+    if (matched) {
+      matches.push(matched)
+      index = matched.end
+    } else {
+      index = at + 1
+    }
+  }
+  return matches
+}
+
+function escapeRegExp(source: string): string {
+  return source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function transformMarkdownProseOutsideCodeAndLinks(
+  line: string,
+  transform: (segment: string) => string,
+): string {
+  // Keep inline `code` spans and Markdown links `[label](url)` intact during plain-prose rewrites.
+  const protectedPattern = /`+[^`]*`+|!?\[[^\]]*\]\([^)]*\)/g
+  let out = ''
+  let last = 0
+  for (const m of line.matchAll(protectedPattern)) {
+    const idx = m.index ?? 0
+    if (idx > last) out += transform(line.slice(last, idx))
+    out += m[0]
+    last = idx + m[0].length
+  }
+  if (last < line.length) out += transform(line.slice(last))
+  return out
+}
+
+/**
+ * Rewrites Bot references in assistant Markdown (outside fenced code blocks) into canonical
+ * inline `` `@slug` `` tokens so `ChatMarkdown`'s `MarkdownInlineCode` renders them uniformly
+ * as `[BotAvatar] 名字` without duplicating `**名字**（`@slug`）`.
+ */
+export function normalizeBotMentionsForMarkdown(
+  content: string,
+  bots: readonly BotSummary[],
+): string {
+  if (!content || bots.length === 0) return content
+  const quickHit = content.includes('@') || bots.some((b) => content.includes(b.name))
+  if (!quickHit) return content
+
+  const sortedBots = [...bots].sort((a, b) => b.name.length - a.name.length)
+  const lines = content.split('\n')
+  let fenceMarker = ''
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0]
+      if (!fenceMarker) fenceMarker = marker
+      else if (marker === fenceMarker && /^\s*(?:`{3,}|~{3,})\s*$/.test(line)) fenceMarker = ''
+      continue
+    }
+    if (fenceMarker) continue
+
+    let updated = line
+    // 1. Collapse redundant `**BotName**（`@slug`）` / `「BotName」(@slug)` into a single `` `@slug` ``
+    for (const bot of sortedBots) {
+      const nameEsc = escapeRegExp(bot.name.trim())
+      const slugEsc = escapeRegExp(bot.slug.trim())
+      if (!nameEsc) continue
+      const refGroup = slugEsc && slugEsc.toLowerCase() !== nameEsc.toLowerCase()
+        ? `(?:${nameEsc}|${slugEsc})`
+        : nameEsc
+      const redundantRe = new RegExp(
+        `(?:\\*\\*${nameEsc}\\*\\*|「${nameEsc}」|${nameEsc})\\s*[（(]\\s*(?:\`@${refGroup}\`|@${refGroup})\\s*[）)]`,
+        'gi',
+      )
+      updated = updated.replace(redundantRe, `\`@${bot.slug || bot.name}\``)
+    }
+
+    // 2. Convert plain prose `**BotName**` and `@BotName` / `@slug` into canonical inline `` `@slug` ``
+    updated = transformMarkdownProseOutsideCodeAndLinks(updated, (segment) => {
+      let seg = segment
+      for (const bot of sortedBots) {
+        const nameTrim = bot.name.trim()
+        if (!nameTrim) continue
+        const boldRe = new RegExp(`\\*\\*${escapeRegExp(nameTrim)}\\*\\*`, 'g')
+        seg = seg.replace(boldRe, `\`@${bot.slug || nameTrim}\``)
+      }
+      if (!seg.includes('@')) return seg
+      return seg.split(/(`[^`]+`)/g).map((chunk) => {
+        if (chunk.startsWith('`')) return chunk
+        const found = findBotMentions(chunk, sortedBots)
+        if (found.length === 0) return chunk
+        let built = ''
+        let pos = 0
+        for (const hit of found) {
+          if (hit.start > pos) built += chunk.slice(pos, hit.start)
+          built += `\`@${hit.bot.slug || hit.bot.name}\``
+          pos = hit.end
+        }
+        if (pos < chunk.length) built += chunk.slice(pos)
+        return built
+      }).join('')
+    })
+
+    lines[i] = updated
+  }
+
+  return lines.join('\n')
+}

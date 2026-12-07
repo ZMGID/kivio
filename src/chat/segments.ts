@@ -278,6 +278,7 @@ const BRAND_TOKEN_MAP: Record<string, ToolBrandId> = {
   slack: 'slack',
   chrome: 'chrome',
   chromedevtools: 'chrome',
+  playwright: 'chrome',
   tavily: 'tavily',
   exa: 'exa',
   examcp: 'exa',
@@ -310,13 +311,16 @@ const BRAND_TOKEN_MAP: Record<string, ToolBrandId> = {
   hf: 'huggingface',
   aws: 'aws',
   azure: 'azure',
+  onedrive: 'azure',
+  outlook: 'azure',
+  sharepoint: 'azure',
   gcp: 'google',
   obsidian: 'obsidian',
   snowflake: 'snowflake',
   zapier: 'zapier',
 }
 
-function matchBrandToken(value: string): ToolBrandId | null {
+export function matchBrandToken(value: string): ToolBrandId | null {
   const trimmed = value.trim().toLowerCase()
   if (!trimmed) return null
   const compact = trimmed.replace(/[_\-\s]+/g, '')

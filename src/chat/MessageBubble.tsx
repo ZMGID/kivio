@@ -10,7 +10,16 @@ import {
   ListChecks,
   Play,
   RotateCcw,
+  Terminal,
 } from 'lucide-react'
+import { FileIcon } from '../components/FileIcon'
+import { SkillIcon } from '../settings/public/icons'
+import { isSourceCodeFile } from '../components/fileIconVisual'
+import {
+  findComposerFileMentions,
+  findInlineCommandOrSkillTokens,
+  type ParsedInlineFileRef,
+} from './slashCommands'
 import { Button, IconButton } from '../components/Button'
 import { useLang, useT, type I18n } from '../components/i18n'
 import { notifyError } from '../components/appNoticeStore'
@@ -25,7 +34,11 @@ import {
   type ParsedBotSystemTurn,
 } from '../api/botContracts'
 import { BotAvatar } from './bots/BotAvatar'
-import { resolveBotByRef, useBotsSnapshot } from './bots/botsStore'
+import { isVeryLightHex } from './bots/botAvatarUtils'
+import { BotDirectHistoryContext } from './bots/botDirectHistoryContext'
+import { findBotMentions, resolveBotByRef, resolveBotInkColor, useBotsSnapshot } from './bots/botsStore'
+import { findPluginMentions, useComposerPlugins, type ComposerPluginItem } from './composerPluginsStore'
+import { PluginEntityIcon } from './PluginEntityIcon'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
 import { messageBodySegments, messageBodyText } from './messageBody'
@@ -1558,8 +1571,165 @@ export function BotSystemTurnCard({
   )
 }
 
-function UserMessageText({ text }: { text: string }) {
+const USER_INLINE_BROWSER_SUFFIX = /\.(?:html?|xhtml)$/i
+const USER_INLINE_TEXT_SUFFIX = /\.(?:md|markdown|mdx|rst|txt|log|tex|bib|jsonc?|jsonl|ya?ml|toml|ini|cfg|conf|env|properties|xml|csv|tsv|lock|diff|patch|gitignore|gitattributes|editorconfig|cs|fs|dart|lua|pl|r|scala|gradle|clj|exs?|erl|hs|ml|mm?|s|asm|zig|proto|graphql|sass|styl|sol|tf|cmake|ipynb|fish|psm1|cmd|astro)$/i
+const USER_INLINE_EXTENSIONLESS = new Set(['makefile', 'dockerfile', 'license', 'readme', 'changelog', 'procfile', 'gemfile', 'rakefile', 'justfile'])
+
+function openUserInlineFile(
+  file: ParsedInlineFileRef,
+  conversationId: string | null | undefined,
+  openLinkFailedPrefix: string,
+) {
+  const lower = file.name.toLowerCase()
+  const preview = !file.folder
+    && (file.line !== undefined || !USER_INLINE_BROWSER_SUFFIX.test(file.name))
+    && (USER_INLINE_EXTENSIONLESS.has(lower) || isSourceCodeFile(file.name) || USER_INLINE_TEXT_SUFFIX.test(file.name))
+  if (preview && requestDockPreview(file.path, { line: file.line, conversationId })) return
+  void api.openLocalFile(file.path, conversationId).catch((err) => notifyError(openLinkFailedPrefix + String(err)))
+}
+
+function renderUserTextEntities(
+  part: string,
+  bots: ReturnType<typeof useBotsSnapshot>['bots'],
+  plugins: readonly ComposerPluginItem[],
+  excludeBotId: string | null | undefined,
+  openConversation: ((conversationId: string, messageId?: string) => void) | undefined,
+  conversationId: string | null | undefined,
+  openLinkFailedPrefix: string,
+): ReactNode {
+  type Span = { start: number; end: number; node: ReactNode }
+  const spans: Span[] = []
+  const overlaps = (start: number, end: number) => spans.some((s) => start < s.end && end > s.start)
+
+  for (const [idx, match] of findBotMentions(part, bots, excludeBotId).entries()) {
+    const ink = resolveBotInkColor(match.bot.color, match.bot.avatar.kind === 'mascot' ? match.bot.avatar.id : null)
+    const style = { ['--bot-mention-color' as string]: isVeryLightHex(ink) ? 'var(--text)' : ink }
+    const title = match.bot.soulSummary ? `${match.bot.name} — ${match.bot.soulSummary}` : match.bot.name
+    const inner = (
+      <>
+        <BotAvatar avatar={match.bot.avatar} color={match.bot.color} paused={match.bot.paused} size={17} roundedFull />
+        {'\u2060'}
+        <span>{match.bot.name}</span>
+      </>
+    )
+    const targetConvId = match.bot.homeConversationId
+    spans.push({
+      start: match.start,
+      end: match.end,
+      node: targetConvId && openConversation ? (
+        <button
+          key={`bot-${idx}-${match.start}`}
+          type="button"
+          className="chat-inline-entity"
+          data-entity-kind="bot"
+          data-bot-mention={match.bot.id}
+          style={style}
+          title={title}
+          onClick={() => openConversation(targetConvId)}
+        >
+          {inner}
+        </button>
+      ) : (
+        <span
+          key={`bot-${idx}-${match.start}`}
+          className="chat-inline-entity"
+          data-entity-kind="bot"
+          data-bot-mention={match.bot.id}
+          style={style}
+          title={title}
+        >
+          {inner}
+        </span>
+      ),
+    })
+  }
+
+  for (const [idx, match] of findPluginMentions(part, plugins).entries()) {
+    if (overlaps(match.start, match.end)) continue
+    const title = match.plugin.description ? `${match.plugin.name} — ${match.plugin.description}` : match.plugin.name
+    spans.push({
+      start: match.start,
+      end: match.end,
+      node: (
+        <span
+          key={`plugin-${idx}-${match.start}`}
+          className="chat-inline-entity"
+          data-entity-kind="plugin"
+          data-plugin-mention={match.plugin.id}
+          title={title}
+        >
+          <PluginEntityIcon plugin={match.plugin} size={15} />
+          {'\u2060'}
+          <span>{match.plugin.name}</span>
+        </span>
+      ),
+    })
+  }
+
+  for (const [idx, match] of findComposerFileMentions(part).entries()) {
+    if (overlaps(match.start, match.end)) continue
+    spans.push({
+      start: match.start,
+      end: match.end,
+      node: (
+        <button
+          key={`file-${idx}-${match.start}`}
+          type="button"
+          className="chat-inline-entity"
+          data-entity-kind="file"
+          data-file-mention={match.file.path}
+          title={match.file.path}
+          onClick={() => openUserInlineFile(match.file, conversationId, openLinkFailedPrefix)}
+        >
+          <FileIcon name={match.file.name} folder={match.file.folder} size="1em" className="inline-block" />
+          {'\u2060'}
+          <span>{match.file.displayName}</span>
+        </button>
+      ),
+    })
+  }
+
+  for (const [idx, match] of findInlineCommandOrSkillTokens(part).entries()) {
+    if (overlaps(match.start, match.end)) continue
+    spans.push({
+      start: match.start,
+      end: match.end,
+      node: (
+        <span
+          key={`cmd-${idx}-${match.start}`}
+          className="chat-inline-entity"
+          data-entity-kind={match.kind}
+          title={match.token}
+        >
+          {match.kind === 'skill'
+            ? <SkillIcon size={14} strokeWidth={1.85} className="inline-block h-[0.95em] w-[0.95em]" />
+            : <Terminal size="0.95em" strokeWidth={1.85} className="inline-block" aria-hidden="true" />}
+          {'\u2060'}
+          <span>{match.name}</span>
+        </span>
+      ),
+    })
+  }
+
+  if (spans.length === 0) return part
+  spans.sort((a, b) => a.start - b.start)
+  const out: ReactNode[] = []
+  let cursor = 0
+  for (const span of spans) {
+    if (span.start > cursor) out.push(part.slice(cursor, span.start))
+    out.push(span.node)
+    cursor = span.end
+  }
+  if (cursor < part.length) out.push(part.slice(cursor))
+  return out
+}
+
+function UserMessageText({ text, conversationId }: { text: string; conversationId?: string | null }) {
   const t = useT()
+  const { bots } = useBotsSnapshot()
+  const plugins = useComposerPlugins()
+  const currentBotId = useContext(BotDirectHistoryContext)?.botId
+  const openDelegatedConversation = useContext(OpenDelegatedConversation)
   const [expanded, setExpanded] = useState(false)
   const bodyId = useId()
   const displayText = asyncReplyDisplayText(text) ?? text
@@ -1570,7 +1740,9 @@ function UserMessageText({ text }: { text: string }) {
       <div id={bodyId} className={`chat-user-message-text whitespace-pre-wrap [overflow-wrap:anywhere] text-[15px] leading-relaxed${collapsible && !expanded ? ' is-collapsed' : ''}`}>
         {displayText.split(/(\[[^\]\n]+\]\(#[^\s)]+\))/g).map((part, index) => {
           const link = /^\[([^\]]+)\]\((#[^\s)]+)\)$/.exec(part)
-          return link ? <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)}>{link[1]}</a> : part
+          return link
+            ? <a key={index} href={link[2]} className="underline underline-offset-2" onFocus={() => setExpanded(true)}>{link[1]}</a>
+            : <Fragment key={index}>{renderUserTextEntities(part, bots, plugins, currentBotId, openDelegatedConversation, conversationId, t.chatMsgOpenLinkFailed)}</Fragment>
         })}
       </div>
       {collapsible && (
@@ -2044,7 +2216,7 @@ function MessageBubbleComponent({
             {zh ? '引用了私聊消息' : 'Quoted a private message'}
           </span>}
           {hasText && (
-            <UserMessageText key={message.id} text={message.content} />
+            <UserMessageText key={message.id} text={message.content} conversationId={conversationId} />
           )}
           {hasText && (
             <div

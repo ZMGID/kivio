@@ -568,7 +568,36 @@ async fn run_external_cli_reply_owned(
             || agent_id == "grok"
             || (agent_id == "antigravity" && !resume_ctx.is_resuming));
     let omit_daemon_from_prompt = system_prompt_file.is_some() || native_protocol_instructions;
-    let effective_user_message_cow: std::borrow::Cow<'_, str> = match prepared_bot_prompts
+    let mentioned_cli_plugin_note = if !is_slash
+        && def.stream_format != StreamFormat::CodexAppServer
+        && latest_user_message.contains('@')
+    {
+        let cache_key = format!("composer-plugins:{agent_id}:{}", cwd.display());
+        state
+            .external_discovery()
+            .get_cached_composer_plugins(
+                &cache_key,
+                super::composer_plugins::COMPOSER_PLUGINS_CACHE_TTL,
+                super::composer_plugins::COMPOSER_PLUGINS_EMPTY_TTL,
+            )
+            .and_then(|catalog: Vec<super::composer_plugins::ComposerPluginItem>| {
+                let names: Vec<String> =
+                    super::composer_plugins::find_mentioned_plugin_items(latest_user_message, &catalog)
+                        .into_iter()
+                        .filter(|item| item.status == "connected")
+                        .map(|item| format!("{} ({})", item.name, item.kind.to_uppercase()))
+                        .collect();
+                (!names.is_empty()).then(|| {
+                    format!(
+                        "[用户在本轮消息中显式指定使用以下已接入插件/MCP：{}，请优先调用其工具或能力完成任务]",
+                        names.join("、")
+                    )
+                })
+            })
+    } else {
+        None
+    };
+    let mut base_user_message: std::borrow::Cow<'_, str> = match prepared_bot_prompts
         .as_ref()
         .and_then(|p| p.dynamic_turn_context.as_deref())
     {
@@ -589,6 +618,11 @@ async fn run_external_cli_reply_owned(
         },
         _ => std::borrow::Cow::Borrowed(latest_user_message),
     };
+    if let Some(plugin_note) = mentioned_cli_plugin_note {
+        base_user_message =
+            std::borrow::Cow::Owned(format!("{plugin_note}\n\n{}", base_user_message.trim()));
+    }
+    let effective_user_message_cow = base_user_message;
     let composed = if is_slash {
         compose_external_prompt_passthrough(latest_user_message)
     } else {
@@ -2376,6 +2410,30 @@ where
             return Err("cancelled".into());
         }
         if protocol == StreamFormat::CodexAppServer {
+            let mentions = if prompt.contains('@') {
+                let cache_key = format!("composer-plugins:{agent_id}:{}", cwd.display());
+                state
+                    .external_discovery()
+                    .get_cached_composer_plugins(
+                        &cache_key,
+                        super::composer_plugins::COMPOSER_PLUGINS_CACHE_TTL,
+                        super::composer_plugins::COMPOSER_PLUGINS_EMPTY_TTL,
+                    )
+                    .map(
+                        |catalog: Vec<super::composer_plugins::ComposerPluginItem>| {
+                            super::composer_plugins::find_mentioned_plugin_items(&prompt, &catalog)
+                                .into_iter()
+                                .filter(|item| item.status == "connected")
+                                .filter_map(|item| {
+                                    Some((item.name.clone(), item.mention_uri.clone()?))
+                                })
+                                .collect()
+                        },
+                    )
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let _ = control
                 .send(
                     crate::external_agents::session::live::SessionCommand::StageCodexTurnOptions {
@@ -2385,6 +2443,7 @@ where
                                 conversation.agent_runtime.external_service_tier.as_deref(),
                             )
                             .map(str::to_string),
+                        mentions,
                     },
                 )
                 .await;

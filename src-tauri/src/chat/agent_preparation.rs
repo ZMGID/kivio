@@ -34,6 +34,28 @@ pub fn apply_assistant_mcp_preferences(
     }
 }
 
+/// Prioritize MCP tools whose server was explicitly `@`-mentioned in the user's message.
+pub fn apply_mentioned_mcp_preferences(
+    tools: &mut [ChatToolDefinition],
+    mentioned_server_ids: &std::collections::HashSet<String>,
+) {
+    if mentioned_server_ids.is_empty() {
+        return;
+    }
+    for tool in tools {
+        if tool.source == "mcp"
+            && tool
+                .server_id
+                .as_ref()
+                .is_some_and(|id| mentioned_server_ids.contains(id))
+        {
+            tool.description.push_str(
+                "\nPrefer this tool — the user explicitly @-mentioned its plugin/MCP server for this turn.",
+            );
+        }
+    }
+}
+
 pub fn apply_skill_fallback_when_tools_unavailable(
     chat_tools: &mut ChatToolsConfig,
     active_skill_id: Option<&str>,

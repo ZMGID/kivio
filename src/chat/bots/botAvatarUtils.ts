@@ -1,3 +1,4 @@
+import type { BotAvatar as BotAvatarType } from '../../api/botContracts'
 import { notifyError } from '../../components/appNoticeStore'
 import {
   CX,
@@ -9,7 +10,7 @@ import {
   type EyeSpec,
   type Pt,
 } from '../kivioBlobShapes'
-import type { BlobCharacterSpec } from '../kivioBlobSim'
+import { BLOB_EYE, type BlobCharacterSpec } from '../kivioBlobSim'
 import { createBlobProjector, type VolumePose } from '../kivioBlobVolume'
 
 export function readAvatarImageFile(
@@ -615,4 +616,73 @@ export function isVeryLightHex(hex: string): boolean {
   const b = parseInt(clean.slice(5, 7), 16) / 255
   const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
   return luminance > 0.72
+}
+
+export function createBotAvatarElement(
+  avatar: BotAvatarType,
+  inkColor: string,
+  size = 15,
+  paused = false,
+): HTMLSpanElement {
+  const wrap = document.createElement('span')
+  wrap.setAttribute('aria-hidden', 'true')
+  wrap.style.width = `${size}px`
+  wrap.style.height = `${size}px`
+  const pausedCls = paused ? ' opacity-55 grayscale' : ''
+
+  if (avatar.kind === 'mascot') {
+    wrap.className = `kv-bot-avatar-momo inline-flex shrink-0 select-none items-center justify-center${pausedCls}`
+    const { bodyD, eyes } = getMomoGeometry(avatar.id)
+    const lightBody = isVeryLightHex(inkColor)
+    const eyeFill = lightBody ? '#1e293b' : BLOB_EYE
+    const svgNs = 'http://www.w3.org/2000/svg'
+    const svg = document.createElementNS(svgNs, 'svg')
+    svg.setAttribute('viewBox', '16 16 208 208')
+    svg.setAttribute('class', 'kv-bot-momo-svg h-full w-full overflow-visible')
+    svg.setAttribute('aria-hidden', 'true')
+    const rig = document.createElementNS(svgNs, 'g')
+    rig.setAttribute('class', 'kv-bot-momo-rig')
+    const body = document.createElementNS(svgNs, 'path')
+    body.setAttribute('d', bodyD)
+    body.setAttribute('fill', inkColor)
+    if (lightBody) {
+      body.setAttribute('stroke', 'rgba(15, 23, 42, 0.14)')
+      body.setAttribute('stroke-width', '4')
+    }
+    rig.append(body)
+    const eyeGroup = document.createElementNS(svgNs, 'g')
+    eyeGroup.setAttribute('class', 'kv-bot-momo-eyes')
+    eyeGroup.setAttribute('fill', eyeFill)
+    for (const d of eyes) {
+      const p = document.createElementNS(svgNs, 'path')
+      p.setAttribute('d', d)
+      eyeGroup.append(p)
+    }
+    rig.append(eyeGroup)
+    svg.append(rig)
+    wrap.append(svg)
+    return wrap
+  }
+
+  wrap.style.borderRadius = '999px'
+  if (avatar.kind === 'emoji') {
+    wrap.className = `kv-bot-avatar-tile inline-flex shrink-0 select-none items-center justify-center overflow-hidden${pausedCls}`
+    wrap.style.backgroundColor = `color-mix(in srgb, ${inkColor} 12%, var(--theme-surface))`
+    wrap.style.boxShadow = `inset 0 0 0 1px color-mix(in srgb, ${inkColor} 22%, var(--theme-surface-border))`
+    const glyph = document.createElement('span')
+    glyph.style.fontSize = `${size <= 20 ? Math.max(10, Math.round(size * 0.58)) : Math.round(size * 0.56)}px`
+    glyph.style.lineHeight = '1'
+    glyph.textContent = avatar.emoji
+    wrap.append(glyph)
+    return wrap
+  }
+
+  wrap.className = `kv-bot-avatar-tile inline-flex shrink-0 select-none items-center justify-center overflow-hidden ring-1 ring-black/8 dark:ring-white/12${pausedCls}`
+  const img = document.createElement('img')
+  img.src = avatar.dataUrl
+  img.alt = ''
+  img.draggable = false
+  img.className = 'h-full w-full object-cover'
+  wrap.append(img)
+  return wrap
 }

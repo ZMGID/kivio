@@ -7,6 +7,7 @@ pub mod cc_switch;
 pub mod claude_todo;
 pub mod commands;
 pub mod compact;
+pub mod composer_plugins;
 pub mod context;
 pub(crate) mod delegation;
 pub mod detection;

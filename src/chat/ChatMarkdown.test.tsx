@@ -1,6 +1,10 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { ChatMarkdown } from './ChatMarkdown'
+import { setBotsSnapshotLocal } from './bots/botsStore'
+import { clearComposerPluginsLocal, setComposerPluginsLocal } from './composerPluginsStore'
+import { OpenDelegatedConversation } from './delegation'
+import { onDockPreviewRequest } from './dock/dockPreview'
 import { clearSettledMarkdownCache, settledMarkdownCacheSize } from './settledMarkdownCache'
 
 describe('ChatMarkdown settled cache', () => {
@@ -122,5 +126,117 @@ describe('ChatMarkdown 标题目录锚点', () => {
     })
     unmount()
     expect(onChange).toHaveBeenLastCalledWith({ ownerMessageId: 'answer-1', sourceId: 'answer-1', items: null })
+  })
+})
+
+describe('ChatMarkdown 行内统一对象（Bot、本地文件、命令与技能）', () => {
+  it('collapses redundant Bot name + @slug pairs and renders clickable avatar + name, file, skill, and command entities without breaking code identifiers', () => {
+    setBotsSnapshotLocal({
+      bots: [
+        {
+          id: 'bot_daily',
+          slug: 'daily-assistant-2',
+          name: '日常全能助理',
+          avatar: { kind: 'mascot', id: 'blob' },
+          color: '#2563eb',
+          homeConversationId: 'conv_daily',
+          runtime: { followDefault: true, agentRuntime: { kind: 'builtin' } },
+          inheritGlobalL1: true,
+          paused: false,
+          firstRun: false,
+          tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
+          itemsStaleDays: 7,
+          itemsSeenEventId: 0,
+          connector: null,
+          sortOrder: 0,
+          createdAt: 1,
+          updatedAt: 1,
+          homePath: '/tmp/daily',
+          soulSummary: '日常事务',
+          needsYouCount: 0,
+          workingCount: 0,
+          waitingCount: 0,
+          unseenItemActivity: false,
+        },
+        {
+          id: 'bot_xiaod',
+          slug: 'd',
+          name: '小D',
+          avatar: { kind: 'mascot', id: 'otter' },
+          color: '#1d8f65',
+          homeConversationId: 'conv_xiaod',
+          runtime: { followDefault: true, agentRuntime: { kind: 'builtin' } },
+          inheritGlobalL1: true,
+          paused: false,
+          firstRun: false,
+          tidyUp: { enabled: true, every: 'night', consecutiveFailures: 0 },
+          itemsStaleDays: 7,
+          itemsSeenEventId: 0,
+          connector: null,
+          sortOrder: 1,
+          createdAt: 1,
+          updatedAt: 1,
+          homePath: '/tmp/xiaod',
+          soulSummary: '文书管家',
+          needsYouCount: 0,
+          workingCount: 0,
+          waitingCount: 0,
+          unseenItemActivity: false,
+        },
+      ],
+    })
+    const openConversation = vi.fn()
+    const dockPreview = vi.fn(() => true)
+    const unsubscribe = onDockPreviewRequest(dockPreview)
+    setComposerPluginsLocal([
+      {
+        id: 'kivio-mcp:figma',
+        name: 'Figma',
+        kind: 'plugin',
+        status: 'connected',
+        settingsTarget: 'mcp',
+      },
+    ])
+    try {
+      const markdown = [
+        '- **日常全能助理**（`@daily-assistant-2`）：在线，可参考 `src/chat/InputBar.tsx#L42` 与 @Figma 插件',
+        '- **小D**（`@d`）：支持 `$caveman` 技能与 `/plan` 命令，保留 `console.log`、`process.env` 与 `$HOME` 代码样式',
+      ].join('\n')
+      const { container } = render(
+        <OpenDelegatedConversation.Provider value={openConversation}>
+          <ChatMarkdown content={markdown} conversationId="conv_main" />
+        </OpenDelegatedConversation.Provider>,
+      )
+
+      const dailyBtn = container.querySelector('button[data-bot-mention="bot_daily"]')!
+      const xiaodBtn = container.querySelector('button[data-bot-mention="bot_xiaod"]')!
+      expect(dailyBtn).toHaveTextContent('日常全能助理')
+      expect(xiaodBtn).toHaveTextContent('小D')
+      expect(container.textContent).not.toContain('daily-assistant-2')
+      expect(container.textContent).not.toContain('(@d)')
+      expect(container.querySelector('p div, li div')).toBeNull()
+
+      const figmaSpan = container.querySelector('[data-plugin-mention="kivio-mcp:figma"]')!
+      expect(figmaSpan).toHaveTextContent('Figma')
+      expect(figmaSpan).not.toHaveTextContent('@')
+
+      fireEvent.click(dailyBtn)
+      expect(openConversation).toHaveBeenCalledWith('conv_daily')
+
+      const fileBtn = container.querySelector('button[data-entity-kind="file"]')!
+      expect(fileBtn).toHaveTextContent('InputBar.tsx#L42')
+      fireEvent.click(fileBtn)
+      expect(dockPreview).toHaveBeenCalledWith('src/chat/InputBar.tsx', { line: 42, conversationId: 'conv_main' })
+
+      expect(container.querySelector('[data-entity-kind="skill"]')).toHaveTextContent('caveman')
+      expect(container.querySelector('[data-entity-kind="command"]')).toHaveTextContent('plan')
+
+      const inlineCodes = [...container.querySelectorAll('code[data-streamdown="inline-code"]')].map((el) => el.textContent)
+      expect(inlineCodes).toEqual(['console.log', 'process.env', '$HOME'])
+    } finally {
+      unsubscribe()
+      clearComposerPluginsLocal()
+      setBotsSnapshotLocal({ bots: [] })
+    }
   })
 })

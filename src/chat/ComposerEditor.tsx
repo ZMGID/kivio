@@ -6,8 +6,13 @@ import { history, undo, redo, undoDepth, redoDepth, closeHistory } from '@milkdo
 import { keymap } from '@milkdown/prose/keymap'
 import { deleteSelection, selectAll } from '@milkdown/prose/commands'
 import { composerCaret } from './composerCaret'
-import { findComposerCommands, type SlashCommandDefinition } from './slashCommands'
+import { findComposerCommands, findComposerFileMentions, type SlashCommandDefinition } from './slashCommands'
+import { createBotAvatarElement, isVeryLightHex } from './bots/botAvatarUtils'
+import { findBotMentions, resolveBotInkColor } from './bots/botsStore'
+import { createPluginIconElement, findPluginMentions, type ComposerPluginItem } from './composerPluginsStore'
+import { createCommandGlyphElement, createFileIconElement } from '../components/fileIconVisual'
 import { formatBytes } from '../utils/formatBytes'
+import type { BotSummary } from '../api/botContracts'
 import type { ComposerAttachment } from './composerDraft'
 import type { PendingAttachment } from './types'
 
@@ -16,9 +21,27 @@ const schema = new Schema({ nodes: {
   text: { group: 'inline' },
   command: {
     inline: true, group: 'inline', atom: true, selectable: true,
-    attrs: { token: {}, id: {} },
+    attrs: { token: {}, id: {}, kind: { default: 'command' } },
     leafText: node => node.attrs.token,
-    toDOM: node => ['span', { 'data-command': node.attrs.id }, node.attrs.token],
+    toDOM: node => ['span', { 'data-command': node.attrs.id, 'data-command-kind': node.attrs.kind }, node.attrs.token],
+  },
+  botMention: {
+    inline: true, group: 'inline', atom: true, selectable: true,
+    attrs: { token: {}, id: {}, avatarKey: { default: '' } },
+    leafText: node => node.attrs.token,
+    toDOM: node => ['span', { 'data-bot-mention': node.attrs.id }, node.attrs.token],
+  },
+  pluginMention: {
+    inline: true, group: 'inline', atom: true, selectable: true,
+    attrs: { token: {}, id: {}, name: {}, kind: { default: 'plugin' }, iconUrl: { default: '' } },
+    leafText: node => node.attrs.token,
+    toDOM: node => ['span', { 'data-plugin-mention': node.attrs.id }, node.attrs.token],
+  },
+  fileMention: {
+    inline: true, group: 'inline', atom: true, selectable: true,
+    attrs: { token: {}, path: {}, name: {}, folder: { default: false } },
+    leafText: node => node.attrs.token,
+    toDOM: node => ['span', { 'data-file-mention': node.attrs.path }, node.attrs.token],
   },
   attachment: {
     inline: true, group: 'inline', atom: true, selectable: true, draggable: false,
@@ -56,6 +79,7 @@ function documentAttachments(doc: ProseNode): ComposerAttachment[] {
 function documentFromText(
   value: string, commands: readonly SlashCommandDefinition[],
   attachments: readonly ComposerAttachment[] = [], editingAt?: number, existing?: ProseNode,
+  bots: readonly BotSummary[] = [], plugins: readonly ComposerPluginItem[] = [],
 ) {
   const nodes: ProseNode[] = []
   const placements = attachments.map(({ offset, ...attachment }) => ({
@@ -64,10 +88,10 @@ function documentFromText(
   // A space at each chip boundary keeps a command from spanning an attachment.
   let source = ''
   let from = 0
-  const slots = placements.map(({ offset, attachment }) => {
+  const slots: Array<{ start: number; end: number; node: ProseNode }> = placements.map(({ offset, attachment }) => {
     source += value.slice(from, offset) + ' '
     from = offset
-    return { start: source.length - 1, node: schema.nodes.attachment.create({ attachment }) }
+    return { start: source.length - 1, end: source.length, node: schema.nodes.attachment.create({ attachment }) }
   })
   source += value.slice(from)
   from = 0
@@ -76,15 +100,72 @@ function documentFromText(
     let offset = 0
     existing.forEach(node => {
       offset += textLength(node, true)
-      if (node.type === schema.nodes.command) existingEnds.add(offset)
+      if (
+        node.type === schema.nodes.command
+        || node.type === schema.nodes.botMention
+        || node.type === schema.nodes.pluginMention
+        || node.type === schema.nodes.fileMention
+      ) {
+        existingEnds.add(offset)
+      }
     })
   }
   for (const match of findComposerCommands(source, commands)) {
     // Keep an unfinished query editable, even if it already equals a short command.
     if (match.end === editingAt && !existingEnds.has(match.end)) continue
-    slots.push({ start: match.start, node: schema.nodes.command.create({
-      id: match.command.id, token: source.slice(match.start, match.end),
+    const token = source.slice(match.start, match.end)
+    const kind = token.startsWith('$') || match.command.kind === 'skill' ? 'skill' : 'command'
+    slots.push({ start: match.start, end: match.end, node: schema.nodes.command.create({
+      id: match.command.id, token, kind,
     }) })
+  }
+  if (bots.length > 0 && source.includes('@')) {
+    for (const match of findBotMentions(source, bots)) {
+      if (match.end === editingAt && !existingEnds.has(match.end)) continue
+      if (slots.some(slot => match.start < slot.end && match.end > slot.start)) continue
+      slots.push({
+        start: match.start,
+        end: match.end,
+        node: schema.nodes.botMention.create({
+          id: match.bot.id,
+          token: match.token,
+          avatarKey: JSON.stringify([match.bot.avatar, match.bot.color, match.bot.paused]),
+        }),
+      })
+    }
+  }
+  if (plugins.length > 0 && source.includes('@')) {
+    for (const match of findPluginMentions(source, plugins)) {
+      if (match.end === editingAt && !existingEnds.has(match.end)) continue
+      if (slots.some(slot => match.start < slot.end && match.end > slot.start)) continue
+      slots.push({
+        start: match.start,
+        end: match.end,
+        node: schema.nodes.pluginMention.create({
+          id: match.plugin.id,
+          token: match.token,
+          name: match.plugin.name,
+          kind: match.plugin.kind,
+          iconUrl: match.plugin.iconUrl ?? '',
+        }),
+      })
+    }
+  }
+  if (source.includes('@')) {
+    for (const match of findComposerFileMentions(source)) {
+      if (match.end === editingAt && !existingEnds.has(match.end)) continue
+      if (slots.some(slot => match.start < slot.end && match.end > slot.start)) continue
+      slots.push({
+        start: match.start,
+        end: match.end,
+        node: schema.nodes.fileMention.create({
+          token: match.token,
+          path: match.file.path,
+          name: match.file.displayName,
+          folder: match.file.folder,
+        }),
+      })
+    }
   }
   for (const { start, node } of slots.sort((a, b) => a.start - b.start)) {
     if (start > from) nodes.push(schema.text(source.slice(from, start)))
@@ -192,6 +273,8 @@ type Props = {
   value: string
   scopeKey: string
   commands: readonly SlashCommandDefinition[]
+  bots?: readonly BotSummary[]
+  plugins?: readonly ComposerPluginItem[]
   attachments?: readonly ComposerAttachment[]
   imageThumbnails?: ReadonlyMap<string, string>
   readOnly?: boolean
@@ -246,7 +329,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
         const matchesSelection = start === textOffset(doc, selection.from) && end === textOffset(doc, selection.to)
         const from = matchesSelection ? selection.from : documentPosition(doc, start, { bias: -1, attachmentBias: 1 })
         const to = matchesSelection ? selection.to : start === end ? from : documentPosition(doc, end, { attachmentBias: -1 })
-        const content = documentFromText(text, current.current.commands).content
+        const content = documentFromText(text, current.current.commands, [], undefined, undefined, current.current.bots, current.current.plugins).content
         const tr = view.state.tr.replaceWith(from, to, content)
         tr.setSelection(TextSelection.create(tr.doc, from + content.size))
         view.dispatch(closeHistory(tr).scrollIntoView())
@@ -322,7 +405,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
         if (viewRef.current?.composing || !transactions.some(tr => tr.docChanged || tr.getMeta('normalize'))) return null
         const anchor = textOffset(state.doc, state.selection.anchor, true)
         const head = textOffset(state.doc, state.selection.head, true)
-        const doc = documentFromText(plainText(state.doc), current.current.commands, documentAttachments(state.doc), head, state.doc)
+        const doc = documentFromText(plainText(state.doc), current.current.commands, documentAttachments(state.doc), head, state.doc, current.current.bots, current.current.plugins)
         const tr = updateDocument(state.tr, doc)
         if (!tr) return null
         const from = documentPosition(tr.doc, anchor, { countAttachments: true })
@@ -331,7 +414,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
       },
     })
     const createState = (value: string) => EditorState.create({
-      doc: documentFromText(value, current.current.commands, current.current.attachments),
+      doc: documentFromText(value, current.current.commands, current.current.attachments, undefined, undefined, current.current.bots, current.current.plugins),
       plugins: [history(), normalize, composerCaret, keymap({
         'Mod-z': undo, 'Mod-Shift-z': redo, 'Mod-y': redo, 'Mod-a': selectAll,
         // AllSelection cannot use the browser's native deletion fallback.
@@ -450,9 +533,56 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
           dom.className = 'chat-composer-command'
           dom.contentEditable = 'false'
           dom.dataset.command = node.attrs.id
+          const kind = node.attrs.kind === 'skill' ? 'skill' : 'command'
+          dom.dataset.commandKind = kind
           const command = current.current.commands.find(item => item.id === node.attrs.id)
-          dom.title = command?.description ?? node.attrs.token
-          dom.textContent = node.attrs.token
+          dom.title = command?.description ? `${node.attrs.token} — ${command.description}` : node.attrs.token
+          dom.append(createCommandGlyphElement(kind, 14))
+          const label = document.createElement('span')
+          label.textContent = String(node.attrs.token).replace(/^[/$]+/, '')
+          dom.append(label)
+          return { dom }
+        },
+        botMention(node) {
+          const dom = document.createElement('span')
+          dom.className = 'chat-bot-mention'
+          dom.contentEditable = 'false'
+          dom.dataset.botMention = node.attrs.id
+          const bot = current.current.bots?.find(item => item.id === node.attrs.id)
+          if (bot) {
+            const ink = resolveBotInkColor(bot.color, bot.avatar.kind === 'mascot' ? bot.avatar.id : null)
+            dom.style.setProperty('--bot-mention-color', isVeryLightHex(ink) ? 'var(--text)' : ink)
+            dom.title = bot.soulSummary ? `${bot.name} — ${bot.soulSummary}` : bot.name
+            dom.append(createBotAvatarElement(bot.avatar, ink, 17, bot.paused))
+          }
+          const label = document.createElement('span')
+          label.textContent = bot?.name ?? String(node.attrs.token).replace(/^@+/, '')
+          dom.append(label)
+          return { dom }
+        },
+        pluginMention(node) {
+          const dom = document.createElement('span')
+          dom.className = 'chat-plugin-mention'
+          dom.contentEditable = 'false'
+          dom.dataset.pluginMention = node.attrs.id
+          const plugin = current.current.plugins?.find(item => item.id === node.attrs.id)
+          dom.title = plugin?.description ? `${plugin.name} — ${plugin.description}` : String(node.attrs.name)
+          dom.append(createPluginIconElement(plugin ?? { name: String(node.attrs.name), kind: node.attrs.kind, iconUrl: node.attrs.iconUrl }, 15))
+          const label = document.createElement('span')
+          label.textContent = plugin?.name ?? String(node.attrs.name)
+          dom.append(label)
+          return { dom }
+        },
+        fileMention(node) {
+          const dom = document.createElement('span')
+          dom.className = 'chat-file-mention'
+          dom.contentEditable = 'false'
+          dom.dataset.fileMention = node.attrs.path
+          dom.title = node.attrs.path
+          dom.append(createFileIconElement(String(node.attrs.name), Boolean(node.attrs.folder), 15))
+          const label = document.createElement('span')
+          label.textContent = String(node.attrs.name)
+          dom.append(label)
           return { dom }
         },
       },
@@ -490,19 +620,19 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function C
       scope.current = props.scopeKey
       pendingInsertions.current.clear()
       view.updateState(EditorState.create({
-        doc: documentFromText(props.value, props.commands, props.attachments), plugins: view.state.plugins,
+        doc: documentFromText(props.value, props.commands, props.attachments, undefined, undefined, props.bots, props.plugins), plugins: view.state.plugins,
       }))
     } else if (props.value !== plainText(view.state.doc)
       || (!props.value && !props.attachments?.length && view.state.doc.content.size > 0)) {
       pendingInsertions.current.clear()
-      const doc = documentFromText(props.value, props.commands, props.attachments)
+      const doc = documentFromText(props.value, props.commands, props.attachments, undefined, undefined, props.bots, props.plugins)
       // Programmatic draft replacement (send, navigation, history recall) starts
       // a fresh undo scope, so undo cannot resurrect a sent/other-chat message.
       view.updateState(EditorState.create({ doc, plugins: view.state.plugins,
         selection: TextSelection.create(doc, doc.content.size) }))
     } else if (!view.composing) {
       const end = textOffset(view.state.doc, view.state.selection.to, true)
-      const doc = documentFromText(props.value, props.commands, props.attachments, end, view.state.doc)
+      const doc = documentFromText(props.value, props.commands, props.attachments, end, view.state.doc, props.bots, props.plugins)
       const tr = updateDocument(view.state.tr, doc)
       if (tr) {
         tr.setMeta('addToHistory', false)

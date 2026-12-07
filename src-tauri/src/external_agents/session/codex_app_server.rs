@@ -2163,6 +2163,7 @@ pub struct CodexAppServerSession {
     mcp_config: Value,
     developer_instructions: String,
     pending_developer_instructions: Option<String>,
+    pending_mentions: Vec<(String, String)>,
 }
 
 /// Handshake timeouts (缺陷 4 / R3): 30s each, up from 15/20s.
@@ -2417,6 +2418,7 @@ impl CodexAppServerSession {
                     mcp_config,
                     developer_instructions: initial_instructions,
                     pending_developer_instructions: None,
+                    pending_mentions: Vec::new(),
                 })
             }
             Err(msg) => {
@@ -2850,6 +2852,12 @@ impl CodexAppServerSession {
         } else {
             vec![json!({"type":"text", "text":prompt})]
         };
+        let staged_mentions = std::mem::take(&mut self.pending_mentions);
+        if !goal.activate_on_start && !is_compact_slash(prompt) {
+            for (name, path) in staged_mentions {
+                input.push(json!({"type": "mention", "name": name, "path": path}));
+            }
+        }
         if turn_cancelled.is_some_and(|token| token.is_cancelled()) {
             return Err("cancelled".into());
         }
@@ -2992,11 +3000,13 @@ impl CodexAppServerSession {
                 Ok(SessionCommand::StageCodexTurnOptions {
                     developer_instructions,
                     service_tier,
+                    mentions,
                 }) => {
                     if let Some(instructions) = developer_instructions {
                         self.pending_developer_instructions = Some(instructions);
                     }
                     self.pending_service_tier = Some(service_tier);
+                    self.pending_mentions = mentions;
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -4622,6 +4632,381 @@ pub async fn detect_codex_commands(
     Some(out)
 }
 
+/// Probe Codex `app-server` for installed plugins, connectors/apps, and MCP server statuses.
+pub(crate) async fn detect_codex_composer_plugins(
+    resolved_bin: &Path,
+    cwd: &Path,
+    timeout_secs: u64,
+) -> Option<Vec<crate::external_agents::composer_plugins::ComposerPluginItem>> {
+    use crate::external_agents::composer_plugins::{
+        resolve_icon_candidate, resolve_plugin_dir_icons, ComposerPluginItem,
+    };
+
+    let codex_home = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".codex")));
+
+    let safe_cwd = if cwd.is_dir() {
+        cwd.to_path_buf()
+    } else {
+        directories::BaseDirs::new()
+            .map(|b| b.home_dir().to_path_buf())
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+    };
+
+    let mut child = crate::external_agents::spawn::AgentChild::spawn(
+        codex_cli_command(resolved_bin)
+            .arg("app-server")
+            .current_dir(&safe_cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .no_console_window()
+            .kill_on_drop(true),
+    )
+    .ok()?;
+
+    let mut out = Vec::new();
+    let mut ok_probed = false;
+    if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) {
+        let mut reader = BufReader::new(stdout).lines();
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+        let cli_cwd = crate::external_agents::wsl::path_for_cli(resolved_bin, &safe_cwd);
+        let init_ok = write_rpc(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({
+                "clientInfo": { "name": "kivio", "title": "kivio", "version": "0" },
+                "capabilities": { "experimentalApi": true }
+            }),
+        )
+        .await
+        .is_ok()
+            && read_until_response(&mut reader, &mut stdin, 1, remaining())
+                .await
+                .is_ok()
+            && write_rpc_notification(&mut stdin, "initialized", json!({}))
+                .await
+                .is_ok();
+
+        if init_ok {
+            // Read each RPC sequentially: `read_until_response` discards intermediate frames
+            // whose id != target_id, and `config/read` avoids spawning heavy stdio MCP servers
+            // (unlike `mcpServerStatus/list`, which blocks booting `node_repl`).
+            let plugins_res = if write_rpc(
+                &mut stdin,
+                2,
+                "plugin/installed",
+                json!({ "cwds": [cli_cwd] }),
+            )
+            .await
+            .is_ok()
+            {
+                read_until_response(&mut reader, &mut stdin, 2, remaining())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let apps_res = if write_rpc(&mut stdin, 3, "app/installed", json!({}))
+                .await
+                .is_ok()
+            {
+                read_until_response(&mut reader, &mut stdin, 3, remaining())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let cfg_res = if write_rpc(&mut stdin, 4, "config/read", json!({}))
+                .await
+                .is_ok()
+            {
+                read_until_response(&mut reader, &mut stdin, 4, remaining())
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+
+            if plugins_res.is_some() || apps_res.is_some() || cfg_res.is_some() {
+                ok_probed = true;
+            }
+
+            let mut installed_apps: HashMap<String, (String, String, bool, bool)> = HashMap::new();
+            if let Some(apps_val) = apps_res {
+                if let Some(apps) = apps_val.get("apps").and_then(Value::as_array) {
+                    for app in apps {
+                        let Some(app_id) = app.get("id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let name = app
+                            .get("runtimeName")
+                            .and_then(Value::as_str)
+                            .unwrap_or(app_id)
+                            .trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let enabled = app.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        let callable = app.get("callable").and_then(Value::as_bool).unwrap_or(true);
+                        installed_apps.insert(
+                            name.to_lowercase(),
+                            (app_id.to_string(), name.to_string(), enabled, callable),
+                        );
+                        installed_apps.insert(
+                            app_id.to_lowercase(),
+                            (app_id.to_string(), name.to_string(), enabled, callable),
+                        );
+                    }
+                }
+            }
+
+            let mut seen_names = HashSet::new();
+            let mut matched_app_ids = HashSet::new();
+
+            if let Some(plugins_val) = plugins_res {
+                if let Some(markets) = plugins_val.get("marketplaces").and_then(Value::as_array) {
+                    for market in markets {
+                        let Some(plugins) = market.get("plugins").and_then(Value::as_array) else {
+                            continue;
+                        };
+                        for plugin in plugins {
+                            if plugin.get("installed").and_then(Value::as_bool) == Some(false) {
+                                continue;
+                            }
+                            let Some(plugin_id) = plugin.get("id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let raw_name = plugin
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(plugin_id)
+                                .trim();
+                            let iface = plugin.get("interface").filter(|v| !v.is_null());
+                            // Skip internal headless plumbing bundles without display metadata
+                            if iface.is_none()
+                                && matches!(raw_name, "codex-app-tools" | "unified-computer-use")
+                            {
+                                continue;
+                            }
+                            let display_name = iface
+                                .and_then(|i| i.get("displayName"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(raw_name);
+                            if !seen_names.insert(display_name.to_lowercase()) {
+                                continue;
+                            }
+
+                            let enabled = plugin
+                                .get("enabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            let app_match = installed_apps
+                                .get(&display_name.to_lowercase())
+                                .or_else(|| {
+                                    raw_name.strip_prefix("app-").and_then(|hex| {
+                                        installed_apps.get(&format!("asdk_app_{hex}"))
+                                    })
+                                })
+                                .or_else(|| {
+                                    (raw_name == "openai-developers")
+                                        .then(|| installed_apps.get("openai platform"))
+                                        .flatten()
+                                });
+                            if let Some((aid, _, _, _)) = app_match {
+                                matched_app_ids.insert(aid.clone());
+                            }
+                            let status = if !enabled || app_match.is_some_and(|(_, _, en, _)| !*en)
+                            {
+                                "disabled"
+                            } else if app_match.is_some_and(|(_, _, _, callable)| !*callable)
+                                || (raw_name.starts_with("app-") && app_match.is_none())
+                            {
+                                "needs_auth"
+                            } else {
+                                "connected"
+                            };
+
+                            let local_pkg_dir = plugin
+                                .get("source")
+                                .and_then(|s| s.get("path"))
+                                .and_then(Value::as_str)
+                                .map(PathBuf::from)
+                                .or_else(|| {
+                                    let ver = plugin.get("localVersion").and_then(Value::as_str)?;
+                                    let (pkg_name, mkt_name) = plugin_id.split_once('@')?;
+                                    Some(
+                                        codex_home
+                                            .as_ref()?
+                                            .join("plugins")
+                                            .join("cache")
+                                            .join(mkt_name)
+                                            .join(pkg_name)
+                                            .join(ver),
+                                    )
+                                });
+                            let (cached_light, cached_dark) = local_pkg_dir
+                                .as_deref()
+                                .map(resolve_plugin_dir_icons)
+                                .unwrap_or((None, None));
+
+                            let icon_url = iface
+                                .and_then(|i| {
+                                    resolve_icon_candidate(
+                                        i.get("composerIcon").and_then(Value::as_str),
+                                    )
+                                    .or_else(|| {
+                                        resolve_icon_candidate(
+                                            i.get("logo").and_then(Value::as_str),
+                                        )
+                                    })
+                                })
+                                .or(cached_light)
+                                .or_else(|| {
+                                    iface.and_then(|i| {
+                                        resolve_icon_candidate(
+                                            i.get("composerIconUrl").and_then(Value::as_str),
+                                        )
+                                        .or_else(|| {
+                                            resolve_icon_candidate(
+                                                i.get("logoUrl").and_then(Value::as_str),
+                                            )
+                                        })
+                                    })
+                                });
+                            let icon_dark_url = iface
+                                .and_then(|i| {
+                                    resolve_icon_candidate(
+                                        i.get("logoDark").and_then(Value::as_str),
+                                    )
+                                })
+                                .or(cached_dark)
+                                .or_else(|| {
+                                    iface.and_then(|i| {
+                                        resolve_icon_candidate(
+                                            i.get("logoUrlDark").and_then(Value::as_str),
+                                        )
+                                    })
+                                });
+                            let desc = iface
+                                .and_then(|i| {
+                                    i.get("shortDescription")
+                                        .or_else(|| i.get("longDescription"))
+                                })
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let slug = (!raw_name.starts_with("app-")
+                                && !raw_name.eq_ignore_ascii_case(display_name))
+                            .then(|| raw_name.to_string());
+
+                            out.push(ComposerPluginItem {
+                                id: format!("codex-plugin:{plugin_id}"),
+                                name: display_name.to_string(),
+                                slug,
+                                kind: "plugin".into(),
+                                status: status.into(),
+                                description: desc,
+                                icon_url,
+                                icon_dark_url,
+                                mention_uri: Some(format!("plugin://{plugin_id}")),
+                                settings_target: "cli".into(),
+                                settings_plugin_id: None,
+                                runtime_ref_id: Some(plugin_id.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Include user-facing standalone connectors/apps not already represented by a plugin
+            for (key, (app_id, orig_name, enabled, callable)) in &installed_apps {
+                if key == &app_id.to_lowercase()
+                    || app_id.starts_with("connector_openai_")
+                    || matched_app_ids.contains(app_id)
+                {
+                    continue;
+                }
+                if !seen_names.insert(key.clone()) {
+                    continue;
+                }
+                matched_app_ids.insert(app_id.clone());
+                let status = if !*enabled {
+                    "disabled"
+                } else if !*callable {
+                    "needs_auth"
+                } else {
+                    "connected"
+                };
+                out.push(ComposerPluginItem {
+                    id: format!("codex-app:{app_id}"),
+                    name: orig_name.clone(),
+                    slug: None,
+                    kind: "plugin".into(),
+                    status: status.into(),
+                    description: None,
+                    icon_url: None,
+                    icon_dark_url: None,
+                    mention_uri: Some(format!("app://{app_id}")),
+                    settings_target: "cli".into(),
+                    settings_plugin_id: None,
+                    runtime_ref_id: Some(app_id.clone()),
+                });
+            }
+
+            if let Some(cfg_val) = cfg_res {
+                if let Some(servers) = cfg_val
+                    .get("config")
+                    .and_then(|c| c.get("mcp_servers"))
+                    .and_then(Value::as_object)
+                {
+                    for (raw_name, srv) in servers {
+                        let name = raw_name.trim();
+                        if name.is_empty()
+                            || name.eq_ignore_ascii_case(crate::app_mcp::SERVER_NAME)
+                            || matches!(name, "codex_app" | "codex_apps" | "cua_repl" | "node_repl")
+                            || !seen_names.insert(name.to_lowercase())
+                        {
+                            continue;
+                        }
+                        let enabled = srv.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        let desc = srv
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .or_else(|| srv.get("command").and_then(Value::as_str))
+                            .map(str::to_string);
+                        out.push(ComposerPluginItem {
+                            id: format!("codex-mcp:{name}"),
+                            name: name.to_string(),
+                            slug: None,
+                            kind: "mcp".into(),
+                            status: if enabled { "connected" } else { "disabled" }.into(),
+                            description: desc,
+                            icon_url: None,
+                            icon_dark_url: None,
+                            mention_uri: None,
+                            settings_target: "cli".into(),
+                            settings_plugin_id: None,
+                            runtime_ref_id: Some(name.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    ok_probed.then_some(out)
+}
+
 /// Spawn the actor task that owns a connected session and serves `SessionCommand`s.
 pub fn spawn_codex_session_actor(
     mut session: CodexAppServerSession,
@@ -4693,11 +5078,13 @@ pub fn spawn_codex_session_actor(
                 SessionCommand::StageCodexTurnOptions {
                     developer_instructions,
                     service_tier,
+                    mentions,
                 } => {
                     if let Some(instructions) = developer_instructions {
                         session.pending_developer_instructions = Some(instructions);
                     }
                     session.pending_service_tier = Some(service_tier);
+                    session.pending_mentions = mentions;
                 }
                 SessionCommand::Close => {
                     session.close().await;
@@ -5010,6 +5397,7 @@ mod tests {
                 thread_model: None, service_tier: None,
                 workspace_write_policy: None, pending_sandbox: None, pending_service_tier: None,
                 mcp_config: json!({}), developer_instructions: String::new(), pending_developer_instructions: None,
+                pending_mentions: Vec::new(),
             };
             session.request("initialize", json!({"SECRET-key":"SECRET-handshake"})).await.unwrap();
             spawn_codex_session_actor(session)
@@ -5119,6 +5507,7 @@ mod tests {
                 mcp_config: json!({}),
                 developer_instructions: String::new(),
                 pending_developer_instructions: None,
+                pending_mentions: Vec::new(),
             };
             session.request("initialize", json!({})).await.unwrap();
             let (events, mut output) = mpsc::channel(32);
@@ -5302,6 +5691,7 @@ mod tests {
                 mcp_config: json!({}),
                 developer_instructions: String::new(),
                 pending_developer_instructions: None,
+                pending_mentions: Vec::new(),
             };
             let (events, mut event_rx) = mpsc::channel(32);
             let (_control_tx, mut control) = mpsc::channel(8);
@@ -5634,6 +6024,7 @@ mod tests {
                 mcp_config: json!({}),
                 developer_instructions: String::new(),
                 pending_developer_instructions: None,
+                pending_mentions: Vec::new(),
             };
             let (events, mut event_rx) = mpsc::channel(32);
             let (_control_tx, mut control) = mpsc::channel(8);
@@ -8502,6 +8893,7 @@ mod tests {
             mcp_config: json!({"tools.update_plan.enabled": true}),
             developer_instructions: "v1 instructions".into(),
             pending_developer_instructions: None,
+            pending_mentions: Vec::new(),
         };
 
         let (commands, mut control) = mpsc::channel(8);
