@@ -36,13 +36,23 @@ pub struct ToolExecutionContext {
 #[derive(Clone)]
 pub struct ToolProgress {
     pub control: AgentRunHandle,
-    updates: tokio::sync::mpsc::Sender<AgentToolCall>,
+    updates: tokio::sync::mpsc::Sender<ToolUpdate>,
 }
 impl ToolProgress {
+    /// Publish a transient preview without blocking protocol deadlines on a slow tool card.
+    pub fn report_output(&self, output: String) {
+        let _ = self.updates.try_send(ToolUpdate::Output(output));
+    }
+
     /// Applies bounded backpressure; updates stop when the owning call is dropped.
     pub async fn updated(&self, record: &AgentToolCall) {
-        let _ = self.updates.send(record.clone()).await;
+        let _ = self.updates.send(ToolUpdate::Record(record.clone())).await;
     }
+}
+
+enum ToolUpdate {
+    Record(AgentToolCall),
+    Output(String),
 }
 
 pub struct ToolInvocation {
@@ -54,18 +64,30 @@ pub struct ToolInvocation {
 
 async fn forward_progress<T>(
     events: &AgentEvents<'_>,
-    updates: &mut tokio::sync::mpsc::Receiver<AgentToolCall>,
+    record: &AgentToolCall,
+    updates: &mut tokio::sync::mpsc::Receiver<ToolUpdate>,
     future: impl Future<Output = T>,
 ) -> T {
+    let emit = |update| {
+        let current = match update {
+            ToolUpdate::Record(current) => current,
+            ToolUpdate::Output(output) => {
+                let mut current = record.clone();
+                current.output = Some(output);
+                current
+            }
+        };
+        events.emit(super::events::AgentEventKind::ToolUpdated(&current));
+    };
     tokio::pin!(future);
     let output = loop {
         tokio::select! {
             output = &mut future => break output,
-            Some(record) = updates.recv() => events.emit(super::events::AgentEventKind::ToolUpdated(&record)),
+            Some(update) = updates.recv() => emit(update),
         }
     };
-    while let Ok(record) = updates.try_recv() {
-        events.emit(super::events::AgentEventKind::ToolUpdated(&record));
+    while let Ok(update) = updates.try_recv() {
+        emit(update);
     }
     output
 }
@@ -316,7 +338,7 @@ async fn execute_resolved_tool_call(
             .await
     })
     .catch_unwind();
-    let prepared = forward_progress(&host.events, &mut receiver, async { tokio::select! {
+    let prepared = forward_progress(&host.events, &record, &mut receiver, async { tokio::select! {
         biased;
         _ = host.control.wait_inactive() => Err("Tool call cancelled".into()),
         prepared = before => prepared.unwrap_or_else(|_| Err("before_tool_call hook panicked".into())),
@@ -362,12 +384,12 @@ async fn execute_resolved_tool_call(
     tasks.spawn(async move { executor_task.call(invocation).await });
     let result = if prepared.drain_on_cancel {
         Ok(
-            forward_progress(&host.events, &mut receiver, tasks.join_next())
+            forward_progress(&host.events, &record, &mut receiver, tasks.join_next())
                 .await
                 .unwrap(),
         )
     } else {
-        let joined = forward_progress(&host.events, &mut receiver, async {
+        let joined = forward_progress(&host.events, &record, &mut receiver, async {
             tokio::select! {
                 biased;
                 result = async {
@@ -383,7 +405,7 @@ async fn execute_resolved_tool_call(
             Some(Ok(result)) => Ok(result.unwrap()),
             interrupted => {
                 tasks.abort_all();
-                forward_progress(&host.events, &mut receiver, tasks.join_next()).await;
+                forward_progress(&host.events, &record, &mut receiver, tasks.join_next()).await;
                 match interrupted {
                     Some(Err(error)) => Err(error),
                     None => {
@@ -466,7 +488,7 @@ async fn execute_resolved_tool_call(
                 .await
         })
         .catch_unwind();
-        let update = forward_progress(&host.events, &mut receiver, async { tokio::select! {
+        let update = forward_progress(&host.events, &record, &mut receiver, async { tokio::select! {
             biased;
             _ = host.control.wait_inactive() => None,
             update = after => Some(update.unwrap_or_else(|_| Err("after_tool_call hook panicked".into()))),

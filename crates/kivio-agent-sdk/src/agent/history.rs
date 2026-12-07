@@ -92,6 +92,7 @@ impl RuntimeMessage {
             "tool_call_id",
             "anthropic_content",
             "gemini_content",
+            "responses_messages",
             "xai_output",
             "reasoning_items",
             "is_error",

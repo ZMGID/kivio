@@ -254,6 +254,22 @@ impl ChatToolDefinition {
     }
 }
 
+/// Only images verified by the host vision adapter can accompany an error. Wire messages
+/// always deserialize as ordinary follow-ups, even when they contain inline images.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolFollowUp {
+    #[serde(skip_deserializing)]
+    ValidatedImages(serde_json::Value),
+    User(serde_json::Value),
+}
+
+impl From<serde_json::Value> for ToolFollowUp {
+    fn from(value: serde_json::Value) -> Self {
+        Self::User(value)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolCallResult {
@@ -269,7 +285,7 @@ pub struct McpToolCallResult {
     /// feed an image to a vision-capable model: a tool result can only carry
     /// text, so the actual image rides here as a follow-up user message.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub follow_up_user_messages: Vec<serde_json::Value>,
+    pub follow_up_user_messages: Vec<ToolFollowUp>,
 }
 
 pub use kivio_agent_sdk::mcp::McpTool;

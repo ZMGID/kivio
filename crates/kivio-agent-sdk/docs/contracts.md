@@ -92,7 +92,7 @@ A handle starts at most one core invocation. Reusing a running or finished handl
 
 `steer` and `follow_up` return `InputAdmission::Accepted`, `Inactive`, `Unsupported`, or `Duplicate`. Accepted means the host queued the input. It does not mean the core consumed or persisted it. Input admitted near completion may remain unconsumed. Finished handles reject new input and stop requests.
 
-Steer is consumed at step boundaries after prior tool work and before the next model step. If the first poll consumes nothing, the core polls again after the asynchronous checkpoint and injection sources. This includes input that arrived during those waits while retaining the one-message-per-boundary rule. Follow-up is consumed at an answer boundary after the current answer. These boundaries also apply when no tools are registered or the provider rejects tools. Both inject one message per applicable boundary. The host-supplied message ID survives in `ContentKind::Input`. A consumed input appears once in the ordered content blocks and replay history. The constructor `SteeringMessage::new` trims text, rejects empty input, and retains at most 4,000 Unicode characters.
+Steer is consumed at step boundaries after prior tool work and before the next model step. If the first poll consumes nothing, the core polls again after the asynchronous checkpoint, injection sources, and context preparation. This includes input that arrived during those waits while retaining the one-message-per-boundary rule. Follow-up is consumed at an answer boundary after the current answer. These boundaries also apply when no tools are registered or the provider rejects tools. Both inject one message per applicable boundary. The host-supplied message ID survives in `ContentKind::Input`. A consumed input appears once in the ordered content blocks and replay history. The constructor `SteeringMessage::new` trims text, rejects empty input, and retains the full trimmed message, including inline text attachments.
 
 The SDK does not reserve application-wide run capacity. The host prevents conflicting concurrent runs against its session store. `AgentRunHandle::active()` becoming false does not authorize a new run before the host finishes persistence and cleanup.
 
@@ -126,7 +126,7 @@ The standalone provider cancels an HTTP read when its generation future is dropp
 
 `AgentHost::checkpoint_runtime` persists a checkpoint and returns no inputs. Injection sources admit `SessionInput` through the common admission path. `InputPersistence::Append` includes the new message in both working history and the generated append set. `AlreadyPersisted` includes the message in working history while excluding it from that append set. The host chooses the variant according to its durable write, rather than source metadata or a later guess.
 
-`SessionPolicy` owns optional context and product decisions. `NoSessionPolicy` enables none. Before adopting a compacted history, the core checkpoints the original history. A checkpoint error prevents that replacement. The host still owns durable commits, version checks, conflict handling, draft persistence, and attachment storage. A successful core return is not a transaction against the host store.
+`SessionPolicy` owns optional context and product decisions. `NoSessionPolicy` enables none. Before adopting a compacted history, the core checkpoints the original facts and asks `SessionPolicy::checkpoint_compaction` to persist the candidate tree. Its default uses the host runtime checkpoint. Completion is published after both saves succeed. The host still owns durable commits, version checks, conflict handling, draft persistence, and attachment storage. A successful core return is not a transaction against the host store.
 
 Continuation rebuilds model context from saved messages and completed tool results, then starts new model work under current authorization. It does not replay tool records as an execution queue. A crash between an external effect and its durable result leaves an uncertain outcome. The SDK provides no exactly-once guarantee for files, commands, or remote operations. Hosts and tools reconcile target state or use their own idempotency keys before retrying uncertain work.
 
@@ -138,9 +138,9 @@ Continuation rebuilds model context from saved messages and completed tool resul
 
 Compaction records retain original entries, the replaced origins and the first retained origin. Repeated compaction can cover an earlier summary, but cannot split its replacement or a tool call/result round. `ContextUpdate::SendView` records an explicit context reset. `transform_context` is temporary request shaping and creates no history entry. Run-specific system prompt changes affect the projection without rewriting its source entry.
 
-The core checkpoints before installing a plan. Failed or cancelled checkpoints preserve the prior context; admitted checkpoint inputs retain their append/persisted distinction. The budget policy checks the resulting context again after those inputs arrive. Summary reminders precede the unchanged retained tail, so retained message identity stays intact. Skill instructions removed by compaction must be loaded again through the authorized Skill tool.
+The core checkpoints the original history, then passes the compacted candidate to `SessionPolicy::checkpoint_compaction` before installing it and reporting completion. A failed checkpoint leaves the prior context in place. Admitted checkpoint inputs retain their append/persisted distinction. The budget policy checks the resulting context again after those inputs arrive. Summary reminders precede the unchanged retained tail, so retained message identity stays intact. Skill instructions removed by compaction must be loaded again through the authorized Skill tool.
 
-The desktop uses the shared algorithms but retains its existing full replacement replay and UI cutoffs. Exact SDK entry coverage is separate from those legacy cutoffs. This stage introduces neither disk snapshots nor mid-run recovery.
+The desktop journals the compacted branch and its summary metadata for the active run. If the process exits before the reply is saved, recovery can use that checkpoint to continue from the same compacted history.
 
 ## Skill resources
 
@@ -160,9 +160,9 @@ The `mcp` feature adds the pinned rmcp transport and process dependencies. Defau
 
 Connection setup completes initial discovery. `list_tools` serializes refreshes, follows bounded pagination and captures the revision before listing. A notification received during listing invalidates that snapshot for the next refresh. A failed refresh does not publish a partial catalog. `register_tools` stages a complete registry update and rejects name collisions atomically. Each executor retains the exact remote name; it never reconstructs identity from a sanitized model name. Tool annotations do not grant permission or enable parallel execution by default.
 
-The same frozen schema validates arguments before host authorization and before dispatch. The application retains its existing input normalization, approval hooks and final validation. MCP results preserve text, images, structured content, error status and raw wire data. Application-specific follow-up messages, attachments and previews remain in the host adapter.
+The same frozen schema validates arguments before host authorization and before dispatch. The application retains its existing input normalization, approval hooks and final validation. MCP results preserve text, resource-link URIs, images, structured content, error status and raw wire data. Application-specific follow-up messages, attachments and previews remain in the host adapter.
 
-`ToolExecutor::call` now receives `ToolProgress`, matching the preparation and completion hooks. The MCP adapter uses its admitted run control and requests draining on cancellation. It owns its deadline, sends cancellation notifications and settles local request tracking before returning. Cancelling one call does not close the shared client. Direct `call_tool` consumers must keep polling the future through completion to obtain this cleanup guarantee. Dropping it abandons the response; use its cancellation future and await the result instead.
+`ToolExecutor::call` now receives `ToolProgress`, matching the preparation and completion hooks. The MCP adapter uses its admitted run control and requests draining on cancellation. It forwards progress notifications for the matching call, keeps the deadline fixed from dispatch, sends cancellation notifications and settles local request tracking before returning. Cancelling one call does not close the shared client. Direct `call_tool` consumers must keep polling the future through completion to obtain this cleanup guarantee. Dropping it abandons the response; use its cancellation future and await the result instead.
 
 `close()` rejects new calls, notifies active requests, waits for local draining and closes the transport, including HTTP session deletion or managed stdio process cleanup. Cleanup has bounded waits and reports failure. Last-owner drop is a fallback; it does not offer the same awaited completion guarantee. The desktop retains its existing emergency process-exit fallback.
 
@@ -173,7 +173,8 @@ The same frozen schema validates arguments before host authorization and before 
 | MCP surface | SDK support |
 |---|---|
 | tools over stdio and Streamable HTTP | Discovery, pagination, list-change refresh, registered authorized calls and explicit close |
-| resources and resource templates | No discovery/read API |
+| resources | List, read by URI and subscribe to updates |
+| resource templates | No discovery API |
 | prompts | No API |
 | sampling and elicitation | No host callback API or advertised capability |
 | OAuth login and token refresh | Host-owned |
@@ -192,7 +193,7 @@ The standalone Chat, Responses and Gemini providers call the supplied client's `
 
 `OpenAiResponsesConfig` uses the same explicit transport fields and a complete Responses URL. Its `options` selects OpenAI or xAI wire format, encrypted reasoning replay, cache fields, resolved temperature and default extra body fields. Video input is rejected before sending; unsupported content is not silently substituted. Both providers apply host defaults before encoded call options, then explicit `provider_options`, with tool prohibition last.
 
-Responses JSON summaries and encrypted replay items are separate outputs and both survive decoding. A complete JSON response may omit `status`, as in the [official Response type](https://github.com/openai/openai-node/blob/master/src/resources/responses/responses.ts); the SDK retains that compatibility. Streamed responses still require their terminal event, including when SSE is returned to buffered generation.
+Responses retains assistant message IDs and phases for replay on a matching endpoint, provider and model. Edited text and requests to a different provider use the portable content. Responses JSON summaries and encrypted replay items are separate outputs and both survive decoding. A complete JSON response may omit `status`, as in the [official Response type](https://github.com/openai/openai-node/blob/master/src/resources/responses/responses.ts); the SDK retains that compatibility. Streamed responses still require their terminal event, including when SSE is returned to buffered generation.
 
 `AnthropicMessagesConfig` takes a complete Messages URL and the same explicit client, headers, credential and buffered timeout inputs. It uses `x-api-key` authentication. `AnthropicMessagesOptions` selects resolved thinking mode, default token limit, cache TTL and compatibility fields without a model catalogue. Video input is rejected before HTTP. Tool prohibition remains the final request override.
 
@@ -205,6 +206,8 @@ Anthropic native output records its model and optional opaque `provider_id`. Rep
 Gemini tool signatures use `ProviderSignature`, which keeps opaque data and its origin together. A different model or explicitly different provider omits the signature while preserving the tool call and result. Typed history and the legacy storage bridge retain scoped signatures; old strings deserialize as `Legacy`. Chat wire requests omit this metadata. Rust callers constructing a legacy signature use `Some(value.into())`; callers reading its opaque value use `signature.value()`.
 
 Gemini's standalone provider validates the serialized body against the existing 20,000,000-byte inline-video request budget before sending. The desktop shares that check on its final body, including any wrapper. Filesystem reads, attachment restoration and model capability decisions remain host-owned.
+
+Chat Completions requires a recognized finish reason. A bare `[DONE]` after a text delta produces an incomplete-stream error. Gemini treats `CONTINUATION` as output truncation. Both adapters allow up to 250 ms for trailing usage metadata after the finish reason.
 
 The host supplies `reqwest::Client` and selects proxy behavior, TLS, connection limits, and stream timeouts. `OpenAiChatConfig.request_timeout` applies only to buffered generation. The agent runtime uses streaming generation, including collected delivery, so it relies on the client configuration for its timeout.
 
@@ -256,7 +259,7 @@ The snapshot owns validated private history. `into_history()` is infallible and 
 
 `AgentSessionConfig::from_snapshot(runtime, snapshot)` requires saved session configuration. A history-only snapshot is restored by assigning `snapshot.into_history()` to a host-built configuration. Restoration starts with empty tools, an in-memory host, default limits and no policy. Hosts reinstall authorization, tools, hooks, persistence and vendor options. Standard options have a separate typed snapshot representation; arbitrary `provider_options` are excluded and rejected on import. Runtime clients, credentials, pending input queues, subscriptions, active futures, cancellation state and execution cursors are not serialized. Transcript text and source metadata can still contain sensitive data and remain subject to host storage policy.
 
-`AgentHost::checkpoint_runtime` receives `&SessionHistory`. Hosts can read the projected messages with `.context()`. Before compaction, the checkpoint includes the original facts. A checkpoint error stops the compaction.
+`AgentHost::checkpoint_runtime` receives `&SessionHistory`. Hosts can read the projected messages with `.context()`. The pre-compaction checkpoint includes the original facts. The default compaction policy then checkpoints the tree with its new compaction entry. Either write can reject the replacement.
 
 `persist_partial_assistant` saves a best-effort draft after a completed tool round. If a tool sets `checkpoint_before_dispatch`, the SDK first calls `AgentHost::checkpoint_tool_dispatch`. The dispatch checkpoint includes the pending tool call and the completed messages. The host must save the pending intent before returning success and select a complete round when restoring the history. The default host returns an error for this checkpoint. On error, the SDK records the rejected calls, ends the run, and starts no tools in that round. Recovery does not replay a pending tool call automatically.
 

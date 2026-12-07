@@ -2543,16 +2543,19 @@ pub(crate) async fn chat_reply_with_model(
                 &model,
                 Some(&group_id_for_apply),
             )?;
-            if let Some(history) = history {
+            let compaction = if let Some(history) = history {
                 super::messages::commit_reply_history(
                     app_ref,
                     latest,
                     &produced.id,
                     history,
                     false,
-                )?;
-            }
+                )?
+            } else {
+                Default::default()
+            };
             apply_reply_with_model_result(latest, &prep, produced)?;
+            compaction.apply(latest);
             if !latest.agent_runtime.is_external() {
                 super::context::invalidate_context_measurement(state_ref, latest);
             }

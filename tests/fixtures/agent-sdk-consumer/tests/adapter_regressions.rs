@@ -20,6 +20,162 @@ fn request() -> GenerateRequest {
 }
 
 #[tokio::test]
+async fn chat_failed_and_missing_finish_reasons_never_complete_partial_answers() {
+    for (reason, kind, retry) in [
+        (
+            Some("content_filter"),
+            ModelErrorKind::ContentModeration,
+            false,
+        ),
+        (Some("network_error"), ModelErrorKind::Transport, true),
+        (Some("upstream_failure"), ModelErrorKind::Other, false),
+        (None, ModelErrorKind::Transport, true),
+    ] {
+        let chunk = json!({"choices":[{"delta":{"content":"partial"},"finish_reason":reason}]});
+        let body = json!({"choices":[{"message":{"content":"partial"},"finish_reason":reason}]});
+        let server = Server::start(vec![
+            Response::Json(body),
+            Response::Sse(event(chunk) + "data: [DONE]\n\n"),
+        ])
+        .await;
+        let provider = server.provider();
+        let mut events = Vec::new();
+        for result in [
+            provider.generate(request()).await,
+            provider
+                .stream(request(), &mut |part| {
+                    events.push(part);
+                    Ok(())
+                })
+                .await,
+        ] {
+            let error = result.expect_err("partial answer was reported as complete");
+            assert_eq!(error.partial_text.as_deref(), Some("partial"));
+            assert_eq!(error.kind, kind);
+            assert_eq!(error.is_retryable_stream_error(), retry);
+            assert_eq!(error.provider_code.as_deref(), reason);
+        }
+        assert!(events
+            .iter()
+            .any(|p| matches!(p, StreamPart::TextDelta { delta } if delta == "partial")));
+        assert!(!events
+            .iter()
+            .any(|p| matches!(p, StreamPart::Finish { .. })));
+    }
+}
+
+#[tokio::test]
+async fn chat_commits_the_finished_choice_while_the_usage_connection_stays_open() {
+    let wire = event(json!({"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}))
+        + &event(json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}))
+        + &event(json!({"choices":[{"delta":{"content":"after finish"}}]}));
+    let server = Server::start(vec![Response::Hold(wire)]).await;
+    let provider = server.provider();
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        provider.stream(request(), &mut |_| Ok(())),
+    )
+    .await
+    .expect("a finished choice must not wait for the proxy to close")
+    .unwrap();
+    assert_eq!(output.text, "answer");
+    assert_eq!(output.usage.unwrap().output_tokens, Some(4));
+}
+
+#[tokio::test]
+async fn responses_message_ids_and_phases_survive_history_for_the_original_provider() {
+    use kivio_agent_sdk::{
+        agent::history::RuntimeMessage,
+        model::responses::{
+            decode_responses_body_at_endpoint, request_body, OpenAiResponsesOptions,
+        },
+    };
+    let items = [
+        json!({"type":"message","role":"assistant","status":"completed","id":"msg_a","phase":"commentary","content":[{"type":"output_text","text":"Checking.","annotations":[]}]}),
+        json!({"type":"message","role":"assistant","status":"completed","id":"msg_b","phase":"final_answer","content":[{"type":"output_text","text":"Done.","annotations":[]}]}),
+    ];
+    let response = json!({"status":"completed","output":items});
+    let mut added = items[0].clone();
+    added["content"] = json!([]);
+    let wire = event(json!({"type":"response.output_item.added","output_index":0,"item":added}))
+        + &event(
+            json!({"type":"response.output_text.delta","item_id":"msg_a","content_index":0,"delta":"Checking."}),
+        )
+        + &event(
+            json!({"type":"response.output_text.done","item_id":"msg_a","content_index":0,"text":"Checking."}),
+        )
+        + &event(json!({"type":"response.output_item.done","output_index":1,"item":items[1]}))
+        + &event(
+            json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+        );
+    let official: reqwest::Url = "https://api.openai.com/v1/responses".parse().unwrap();
+    let collected = decode_responses_body_at_endpoint(
+        &response.to_string(),
+        "official fixture",
+        "test-model",
+        Some(&official),
+    )
+    .unwrap();
+    let server = Server::start_at(
+        "/responses",
+        vec![Response::Json(response), Response::Sse(wire)],
+    )
+    .await;
+    let provider = OpenAiResponsesProvider::new(
+        reqwest::Client::new(),
+        OpenAiResponsesConfig::new(server.endpoint.clone()),
+    );
+    for (origin, output) in [
+        (official.clone(), collected),
+        (
+            server.endpoint.clone(),
+            provider.generate(request()).await.unwrap(),
+        ),
+        (
+            server.endpoint.clone(),
+            provider.stream(request(), &mut |_| Ok(())).await.unwrap(),
+        ),
+    ] {
+        assert_eq!(output.text, "Checking.Done.");
+        let legacy = RuntimeMessage::model(output.replay_message())
+            .to_legacy()
+            .remove(0);
+        let restored = RuntimeMessage::from_legacy(legacy).unwrap();
+        let mut next = request();
+        next.messages = vec![restored.model_message().unwrap().clone()];
+        for (endpoint, same) in [
+            (origin, true),
+            ("https://other.example/v1/responses".parse().unwrap(), false),
+        ] {
+            let input = request_body(
+                &next,
+                false,
+                &OpenAiResponsesOptions {
+                    endpoint: Some(endpoint),
+                    ..Default::default()
+                },
+            )["input"]
+                .clone();
+            if same {
+                let input = input.as_array().unwrap();
+                assert_eq!(input.len(), items.len());
+                for (actual, expected) in input.iter().zip(&items) {
+                    for field in ["type", "role", "id", "phase"] {
+                        assert_eq!(actual[field], expected[field]);
+                    }
+                    assert_eq!(actual["content"][0]["text"], expected["content"][0]["text"]);
+                }
+            } else {
+                assert_eq!(input.as_array().unwrap().len(), 1);
+                assert_eq!(input[0]["content"][0]["text"], "Checking.Done.");
+                assert_ne!(input[0]["id"], "msg_a");
+                assert!(input[0].get("phase").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn responses_only_delivers_confirmed_tool_calls() {
     let item = json!({"id":"fc_a","call_id":"call_a","type":"function_call",
         "name":"lookup","arguments":"{}","status":"completed"});
@@ -172,16 +328,22 @@ async fn gemini_blocked_responses_are_errors_in_both_delivery_modes() {
 }
 
 #[tokio::test]
-async fn gemini_generated_usage_includes_thoughts() {
-    let value = json!({"candidates":[{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}],
-        "usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":5,"thoughtsTokenCount":70,"totalTokenCount":175}});
+async fn gemini_continuation_keeps_partial_text_and_trailing_usage() {
+    let candidate = json!({"content":{"parts":[{"text":"partial"}]},"finishReason":"CONTINUATION"});
+    let usage = json!({"promptTokenCount":100,"candidatesTokenCount":5,"thoughtsTokenCount":70,"totalTokenCount":175});
+    let value = json!({"candidates":[candidate],"usageMetadata":usage});
+    let wire = event(json!({"usageMetadata":{"promptTokenCount":100}}))
+        + &event(json!({"candidates":[candidate],"usageMetadata":{"candidatesTokenCount":2}}))
+        + &event(
+            json!({"usageMetadata":{"candidatesTokenCount":5,"thoughtsTokenCount":70,"totalTokenCount":175}}),
+        );
     let server = Server::start_paths(
         "/gemini",
         vec![
             "/gemini/models/test-model:generateContent".into(),
             "/gemini/models/test-model:streamGenerateContent?alt=sse".into(),
         ],
-        vec![Response::Json(value.clone()), Response::Sse(event(value))],
+        vec![Response::Json(value), Response::Hold(wire)],
     )
     .await;
     let provider = GeminiProvider::new(
@@ -192,7 +354,13 @@ async fn gemini_generated_usage_includes_thoughts() {
         provider.generate(request()).await.unwrap(),
         provider.stream(request(), &mut |_| Ok(())).await.unwrap(),
     ] {
+        assert_eq!(output.text, "partial");
+        assert_eq!(
+            output.finish_reason.unwrap().kind,
+            kivio_agent_sdk::model::FinishKind::Length
+        );
         let usage = output.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(100));
         assert_eq!(usage.output_tokens, Some(75));
         assert_eq!(usage.reasoning_tokens, Some(70));
     }

@@ -86,8 +86,7 @@ fn live_on_demand_catalog_then_automation_list() {
                     arguments,
                     None,
                     Some(crate::mcp::registry::NativeToolContext::from_execution(
-                        ctx,
-                        progress.control.clone(),
+                        ctx, progress,
                     )),
                 )
                 .await?;

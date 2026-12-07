@@ -967,7 +967,7 @@ mod tests {
     #[tokio::test]
     async fn title_summary_matches_normal_reply_request() {
         let (base_url, captured) = start_sse_mock(vec![
-            r#"{"choices":[{"delta":{"content":"吉林天气查询"}}]}"#.to_string(),
+            r#"{"choices":[{"delta":{"content":"吉林天气查询"},"finish_reason":"stop"}]}"#.to_string(),
             "[DONE]".to_string(),
         ]);
 

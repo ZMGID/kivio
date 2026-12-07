@@ -4,8 +4,10 @@ mod support;
 
 use kivio_agent_sdk::{
     agent::{
-        content::AgentToolStatus, execute::ToolProgress, AgentSession, AgentSessionConfig,
-        ToolExecutionContext,
+        content::AgentToolStatus,
+        events::{AgentEvent, AgentEventKind, EventDelivery},
+        execute::ToolProgress,
+        AgentSession, AgentSessionConfig, ToolExecutionContext,
     },
     mcp::{McpClient, McpClientConfig, McpTransport},
     tools::{ToolAuthorization, ToolDefinition, ToolError, ToolFuture, ToolRegistry},
@@ -116,6 +118,12 @@ async fn serve_http(
                 return;
             }
             if held {
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: consumer-session\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(header.as_bytes()).await;
+                for response in responses {
+                    let event = format!("event: message\ndata: {response}\n\n");
+                    let _ = socket.write_all(event.as_bytes()).await;
+                }
                 let mut byte = [0];
                 let _ = tokio::time::timeout(LIMIT, socket.read(&mut byte)).await;
                 return;
@@ -514,22 +522,24 @@ async fn session_abort_waits_for_mcp_cancellation_and_can_continue() {
         ])
         .await;
         let session = session(&model, tools);
-        let run = session.prompt("wait for cancellation");
-        tokio::time::timeout(LIMIT, async {
-            loop {
-                if stats(&fixture.client).await["calls"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|call| call["name"] == "wait")
-                {
-                    break;
+        let (send, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        let _subscription = session.subscribe(Arc::new(move |event: &AgentEvent<'_>| {
+            if let AgentEventKind::ToolUpdated(call) = &event.kind {
+                if call.status == AgentToolStatus::Running {
+                    if let Some(output) = &call.output {
+                        send.send((call.id.clone(), output.clone())).unwrap();
+                    }
                 }
-                tokio::task::yield_now().await;
             }
-        })
-        .await
-        .unwrap();
+            EventDelivery::Accepted
+        }));
+        let run = session.prompt("wait for cancellation");
+        let (id, progress) = tokio::time::timeout(LIMIT, updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, "call-42");
+        assert_eq!(progress, "1 · waiting");
         session.abort();
         tokio::time::timeout(LIMIT, session.wait_inactive())
             .await

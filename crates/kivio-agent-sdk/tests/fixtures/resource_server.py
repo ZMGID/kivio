@@ -2,18 +2,33 @@
 import json
 import os
 import sys
+import threading
+import time
 
 modern = os.environ.get("MCP_RESOURCE_PROTOCOL") == "2026"
 resource_only = os.environ.get("MCP_RESOURCE_ONLY") == "1"
 marker = os.environ.get("MCP_RESOURCE_MARKER")
 subscriptions = {}
 reads = 0
+progress_calls = 0
+cancelled = set()
+write_lock = threading.Lock()
 uri = "test://resource/current"
 
 
 def send(message):
-    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
-    sys.stdout.flush()
+    with write_lock:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        sys.stdout.flush()
+
+
+def slow_progress(request_id, token):
+    for step in range(1, 51):
+        if request_id in cancelled:
+            return
+        send({"method": "notifications/progress", "params": {"progressToken": token, "progress": step, "total": 50, "message": "working"}})
+        time.sleep(.025)
+    send({"id": request_id, "result": {"content": [{"type": "text", "text": "done"}]}})
 
 
 def updated(count=1):
@@ -34,6 +49,8 @@ for line in sys.stdin:
         with open(marker, "a", encoding="utf-8") as file:
             file.write(method + "\n")
     if request_id is None:
+        if method == "notifications/cancelled":
+            cancelled.add(params["requestId"])
         continue
     if method == "initialize":
         if modern:
@@ -71,6 +88,16 @@ for line in sys.stdin:
         result = {"contents": [{"uri": params["uri"], "mimeType": "text/plain", "text": "resource-body-" + str(reads)}]}
     elif method == "tools/call":
         arguments = params.get("arguments", {})
+        if arguments.get("progress"):
+            progress_calls += 1
+            threading.Thread(target=slow_progress, args=(request_id, params["_meta"]["progressToken"]), daemon=True).start()
+            continue
+        if arguments.get("receipt"):
+            token = params["_meta"]["progressToken"]
+            send({"method": "notifications/progress", "params": {"progressToken": token, "progress": 1, "message": "receipt"}})
+            result = {"content": [{"type": "text", "text": f"calls={progress_calls} cancellations={len(cancelled)}"}, {"type": "resource_link", "name": "Report", "uri": uri}]}
+            send({"id": request_id, "result": result})
+            continue
         if arguments.get("disconnect"):
             break
         updated(arguments.get("count", 1))

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 
 use super::{protocol, ChatRunEvent, ChatRunSnapshot, Header, Record, RecordRef, RecoveredStream};
 
@@ -36,6 +36,8 @@ impl Store {
                  CREATE TABLE run_projection(id INTEGER PRIMARY KEY CHECK(id=1), header TEXT NOT NULL, metadata TEXT NOT NULL);
                  CREATE TABLE text_parts(sequence INTEGER NOT NULL, lane INTEGER NOT NULL, segment TEXT NOT NULL, body TEXT NOT NULL,
                      PRIMARY KEY(sequence,lane,segment)) WITHOUT ROWID;
+                 CREATE TABLE compacted_history(id INTEGER PRIMARY KEY CHECK(id=1), checkpoint TEXT NOT NULL);
+                 CREATE TABLE compaction_boundaries(id TEXT PRIMARY KEY, boundary TEXT NOT NULL);
                  CREATE TABLE deliveries(sequence INTEGER PRIMARY KEY REFERENCES events(sequence));
                  CREATE TABLE projection_cursor(id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL REFERENCES events(sequence));",
             )?;
@@ -80,6 +82,25 @@ impl Store {
             |row| row.get::<_, i64>(0),
         )?;
         Ok(TextReader(db))
+    }
+
+    pub(super) fn checkpoint_compaction(
+        &mut self,
+        checkpoint: &super::CompactionCheckpoint,
+    ) -> StoreResult<()> {
+        let tx = self.connection.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO compacted_history VALUES(1,?1)",
+            [serde_json::to_string(checkpoint)?],
+        )?;
+        if let Some((boundary, _)) = &checkpoint.records {
+            tx.execute(
+                "INSERT OR IGNORE INTO compaction_boundaries VALUES(?1,?2)",
+                params![boundary.id, serde_json::to_string(boundary)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub(super) fn append(&mut self, record: RecordRef<'_>) -> StoreResult<()> {
@@ -256,7 +277,30 @@ pub(super) fn read(path: &Path) -> StoreResult<RecoveredStream> {
         snapshot: serde_json::from_str(&state)?,
         artifacts: Vec::new(),
         host_messages: Vec::new(),
+        checkpoint: None,
+        boundaries: Vec::new(),
     };
+    // Journals created before canonical compaction checkpoints remain readable.
+    if tx.table_exists(None, "compacted_history")? {
+        let record: Option<String> = tx
+            .query_row(
+                "SELECT checkpoint FROM compacted_history WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(record) = record {
+            stream.checkpoint = Some(serde_json::from_str(&record)?);
+            let mut query =
+                tx.prepare("SELECT boundary FROM compaction_boundaries ORDER BY rowid")?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                stream
+                    .boundaries
+                    .push(serde_json::from_str(row.get_ref(0)?.as_str()?)?);
+            }
+        }
+    }
     stream.snapshot.last_seq = tx
         .query_row(
             "SELECT sequence FROM projection_cursor WHERE id=1",

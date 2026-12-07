@@ -430,7 +430,7 @@ pub(crate) async fn push_assistant_message(
             }
             upsert_assistant_message(latest, message);
             if let Some(commit) = history_commit {
-                commit_reply_history(app, latest, &message_id, commit, true)?;
+                commit_reply_history(app, latest, &message_id, commit, true)?.apply(latest);
             }
             if let Some(title) = generated_title {
                 let title_is_still_auto = is_auto_title(&latest.title, first_user.as_deref());
@@ -507,7 +507,7 @@ pub(super) fn commit_reply_history(
     message_id: &str,
     mut commit: ReplyHistoryCommit,
     select: bool,
-) -> Result<(), String> {
+) -> Result<super::reply_runtime::RunCompaction, String> {
     validate_reply_history_branch(conversation, &commit.branch_id)?;
     commit.history =
         crate::chat::draft_journal::interrupted_snapshot(&commit.history)?.into_history();
@@ -522,7 +522,12 @@ pub(super) fn commit_reply_history(
         &commit.history,
         commit.source_anchor,
         select,
-    )
+    )?;
+    // Canonical history contains the exact retained tail; legacy replay is only for pre-migration storage.
+    if let Some(summary) = &mut commit.compaction.summary {
+        summary.replay = None;
+    }
+    Ok(commit.compaction)
 }
 
 /// Insert an assistant message, replacing any existing message that already

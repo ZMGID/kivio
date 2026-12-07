@@ -124,6 +124,7 @@ impl OwnedContext {
         NativeToolContext {
             run_tools: &self.run_tools,
             control: None,
+            progress: None,
             conversation_id: self.conversation_id.clone(),
             message_id: self.message_id.clone(),
             provider: &self.provider,

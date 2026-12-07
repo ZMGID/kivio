@@ -305,10 +305,8 @@ impl ToolExecutor for WorkflowToolExecutor {
         Box::pin(async move {
             let result_arguments = arguments.clone();
             let output: crate::mcp::types::McpToolCallResult = async {
-                let native_ctx = crate::mcp::registry::NativeToolContext::from_execution(
-                    ctx,
-                    progress.control.clone(),
-                );
+                let native_ctx =
+                    crate::mcp::registry::NativeToolContext::from_execution(ctx, progress);
                 crate::mcp::registry::call_tool(
                     &self.app,
                     &self.app.state::<AppState>(),

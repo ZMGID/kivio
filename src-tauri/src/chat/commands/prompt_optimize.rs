@@ -485,7 +485,7 @@ mod tests {
     #[tokio::test]
     async fn prompt_optimize_streams_and_keeps_thinking_on() {
         let (base_url, captured) = start_sse_mock(vec![
-            r#"{"choices":[{"delta":{"content":"请根据模块边界拆分这段代码，并说明每处改动的原因。"}}]}"#.to_string(),
+            r#"{"choices":[{"delta":{"content":"请根据模块边界拆分这段代码，并说明每处改动的原因。"},"finish_reason":"stop"}]}"#.to_string(),
             "[DONE]".to_string(),
         ]);
 

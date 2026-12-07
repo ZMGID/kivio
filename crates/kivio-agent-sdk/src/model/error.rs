@@ -25,6 +25,8 @@ pub struct ModelError {
     pub status: Option<u16>,
     pub provider_code: Option<String>,
     pub retry_after: Option<std::time::Duration>,
+    /// Assistant text received before the failed attempt ended. Never a completed model turn.
+    pub partial_text: Option<String>,
     retryable_stream: bool,
 }
 
@@ -46,6 +48,7 @@ impl ModelError {
             status: None,
             provider_code: None,
             retry_after: None,
+            partial_text: None,
             retryable_stream: false,
         }
     }
@@ -68,6 +71,7 @@ impl ModelError {
             status: Some(status),
             provider_code,
             retry_after: None,
+            partial_text: None,
             retryable_stream: false,
         }
     }
@@ -80,6 +84,7 @@ impl ModelError {
             status,
             provider_code: code.map(str::to_string),
             retry_after: None,
+            partial_text: None,
             retryable_stream: false,
         }
     }
@@ -114,6 +119,7 @@ impl ModelError {
                     "upstream_request_failed",
                     "upstream request failed",
                     "upstream_stream_read_error",
+                    "network_error",
                     "stream was interrupted",
                     "stream disconnected before completion",
                     "resource_exhausted",
@@ -204,6 +210,9 @@ fn plan_diagnostic(message: String, code: Option<&str>) -> String {
 
 fn classify_provider(status: Option<u16>, body: &str, code: Option<&str>) -> ModelErrorKind {
     match code {
+        Some("content_filter") => return ModelErrorKind::ContentModeration,
+        Some("network_error") => return ModelErrorKind::Transport,
+        Some("cancelled") => return ModelErrorKind::Cancelled,
         Some("subscription_sharing_usage_limit_exceeded") => return ModelErrorKind::RateLimited,
         Some(
             "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable",

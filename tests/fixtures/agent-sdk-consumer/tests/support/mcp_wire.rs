@@ -56,7 +56,11 @@ impl WireState {
             "tools/call" => {
                 self.calls.push(params.clone());
                 match params["name"].as_str().unwrap_or_default() {
-                    "wait" | "lost" => return vec![],
+                    "wait" => {
+                        return vec![json!({"jsonrpc":"2.0","method":"notifications/progress",
+                        "params":{"progressToken":params["_meta"]["progressToken"],"progress":1,"message":"waiting"}})]
+                    }
+                    "lost" => return vec![],
                     "refresh" => {
                         self.changed = true;
                         self.notify_on_page = params["arguments"]["during_page"] == true;

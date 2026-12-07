@@ -3,7 +3,7 @@ use super::{
     SummaryProjection,
 };
 use crate::agent::{
-    history::{export_history, import_history, RuntimeBody, RuntimeMessage},
+    history::{import_history, RuntimeBody, RuntimeMessage},
     provider_runtime::{DiscardModelSink, ModelCall, ModelDelivery, ModelRuntime},
     session::{CompactionPlan, PolicyFuture, PolicyProgress},
 };
@@ -65,24 +65,46 @@ pub fn fit_output_tokens(window: usize, prompt_tokens: usize, max_output_tokens:
     (room as u32).max(MIN_REQUEST_OUTPUT_TOKENS.min(max_output_tokens))
 }
 
-/// Groups begin at assistant messages, keeping every tool call beside its results.
+/// A completed tool round may end at the next user turn. Keep adjacent user inputs together.
 /// A synthetic previous summary belongs to the history, never to the immutable prefix
 /// (replayed summaries are user messages; the system-role check stays defensive).
 pub fn group_starts(messages: &[Value]) -> (usize, Vec<usize>) {
-    let prefix = messages
-        .iter()
-        .take_while(|m| {
-            m["role"] == "system"
-                && !m["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .starts_with(PERSISTED_SUMMARY_PREFIX)
-        })
-        .count();
+    message_groups(messages.iter().enumerate())
+}
+
+fn message_groups<'a>(messages: impl Iterator<Item = (usize, &'a Value)>) -> (usize, Vec<usize>) {
+    let mut prefix = 0;
     let mut groups = Vec::new();
-    for (i, message) in messages.iter().enumerate().skip(prefix) {
-        if groups.is_empty() || message["role"] == "assistant" {
-            groups.push(i);
+    let mut after_tool = false;
+    let mut tool_owner = None;
+    for (index, message) in messages {
+        let role = message["role"].as_str();
+        if groups.is_empty()
+            && role == Some("system")
+            && !message["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with(PERSISTED_SUMMARY_PREFIX)
+        {
+            prefix = index + 1;
+            continue;
+        }
+        let owner = message["_ui_message_id"].as_str();
+        // Older desktop sessions bound each tool follow-up to its assistant UI message.
+        let tool_follow_up =
+            message["_tool_follow_up"] == true || (tool_owner.is_some() && owner == tool_owner);
+        if groups.is_empty()
+            || role == Some("assistant")
+            || (after_tool && role == Some("user") && !tool_follow_up)
+        {
+            groups.push(index);
+        }
+        if role == Some("tool") {
+            after_tool = true;
+            tool_owner = owner;
+        } else if role == Some("assistant") || !tool_follow_up {
+            after_tool = false;
+            tool_owner = None;
         }
     }
     (prefix, groups)
@@ -197,14 +219,20 @@ pub fn initial_kept_groups(messages: &[Value], groups: &[usize], budget: usize) 
 
 /// Whether automatic compaction has anything to summarize.
 pub fn has_compactable_history(messages: &[RuntimeMessage]) -> bool {
-    messages
-        .iter()
-        .skip_while(|message| {
-            matches!(&message.body, RuntimeBody::System(text)
-                if !text.starts_with(PERSISTED_SUMMARY_PREFIX))
-        })
-        .skip(1)
-        .any(|message| message.role() == Some(ModelRole::Assistant))
+    let mut body = messages.iter().skip_while(|message| {
+        matches!(&message.body, RuntimeBody::System(text) if !text.starts_with(PERSISTED_SUMMARY_PREFIX))
+    });
+    let mut previous = body.next().and_then(RuntimeMessage::role);
+    for message in body {
+        let role = message.role();
+        if role == Some(ModelRole::Assistant)
+            || (previous == Some(ModelRole::Tool) && role == Some(ModelRole::User))
+        {
+            return true;
+        }
+        previous = role;
+    }
+    false
 }
 
 /// Summary requests keep the run's tool definitions, as ZCode does below this count, so
@@ -220,8 +248,13 @@ pub async fn summarize_history(
     host: Option<&dyn PolicyProgress>,
     projection: Option<&dyn SummaryProjection>,
 ) -> CompactOutcome {
-    let messages_owned = export_history(history);
-    let messages = &messages_owned;
+    let mut messages = Vec::new();
+    let mut offsets = vec![0];
+    for message in history {
+        messages.extend(message.to_legacy());
+        offsets.push(messages.len());
+    }
+    let messages = &messages;
     let model = &options.model;
     let automatic = options.automatic;
     let max_output = options.options.max_tokens;
@@ -231,17 +264,14 @@ pub async fn summarize_history(
             |p| p.estimate_request_tokens(messages, model),
         )
     };
-    let mut offsets = vec![0];
-    for message in history {
-        offsets.push(offsets.last().unwrap() + message.to_legacy().len());
-    }
-    let runtime_prefix = history.iter().take_while(|m| matches!(&m.body, RuntimeBody::System(text) if !text.starts_with(PERSISTED_SUMMARY_PREFIX))).count();
-    let mut runtime_groups = Vec::new();
-    for (index, message) in history.iter().enumerate().skip(runtime_prefix) {
-        if runtime_groups.is_empty() || message.role() == Some(ModelRole::Assistant) {
-            runtime_groups.push(index);
-        }
-    }
+    // A single runtime entry can project to multiple wire messages (parallel tool results).
+    // Pick cuts in runtime-entry coordinates; only token accounting uses the expanded sequence.
+    let (runtime_prefix, runtime_groups) = message_groups(
+        offsets
+            .windows(2)
+            .enumerate()
+            .filter_map(|(index, span)| (span[0] < span[1]).then(|| (index, &messages[span[0]]))),
+    );
     let prefix = offsets[runtime_prefix];
     let groups: Vec<_> = runtime_groups.iter().map(|index| offsets[*index]).collect();
     let group_end = |kept: usize| {
@@ -829,8 +859,16 @@ mod tests {
                 })
                 .collect(),
         }));
-        let retained = RuntimeMessage::text(ModelRole::Assistant, "latest answer ".repeat(700));
+        history.push(RuntimeMessage::from_legacy(json!({
+            "role":"user", "_tool_follow_up":true, "content":"auxiliary image report from the tool"
+        })).unwrap());
+        let retained = RuntimeMessage::from_legacy(json!({"role":"user",
+            "content":[{"type":"image_url","image_url":{"url":"file:///attachment.png"}}]
+        }))
+        .unwrap();
         history.push(retained.clone());
+        let correction = RuntimeMessage::from("Also mention which one changed.");
+        history.push(correction.clone());
         assert_eq!(history[3].to_legacy().len(), 2);
         let mut options = SummaryOptions::new("summary-provider", "model", 8000);
         options.options.max_tokens = 1024;
@@ -839,11 +877,11 @@ mod tests {
         else {
             panic!("summary should fit")
         };
-        assert_eq!(plan.covered, 1..4);
+        assert_eq!(plan.covered, 1..5);
         assert_eq!(history[plan.covered.end], retained);
         let original = history.clone();
         history.splice(plan.covered, plan.replacement);
-        assert_eq!(history.last(), Some(&retained));
-        assert_eq!(original.len(), 5);
+        assert!(history.ends_with(&[retained, correction]));
+        assert_eq!(original.len(), 7);
     }
 }

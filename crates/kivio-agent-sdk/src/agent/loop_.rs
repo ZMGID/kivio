@@ -47,6 +47,8 @@ pub(crate) struct RunState {
     /// 这里，`inject_steering_messages` 每个轮次边界只弹一条（one-at-a-time），剩余的由
     /// 后续边界与 FinalAnswer 边界的 `steering_pending` 检查保证送达。
     pub(crate) pending_steering: std::collections::VecDeque<super::steering::SteeringMessage>,
+    /// Set while this step can still admit a steer during context preparation.
+    pub(crate) open_steering_round: Option<u32>,
     /// 原生 follow-up 本地队列。只在 FinalAnswer 边界取信箱、注入，不进轮首——那是 steer。
     pub(crate) pending_follow_up: std::collections::VecDeque<super::steering::SteeringMessage>,
     /// 本轮全部模型调用（规划/合成/压缩摘要）的 usage 累计；provider 不报则保持 None。
@@ -431,7 +433,7 @@ enum AnswerBoundary {
     Cancelled(AgentRunResult),
 }
 
-fn check_model_budget(env: &LoopEnv<'_>, state: &RunState) -> Result<(), AgentFailure> {
+pub(super) fn check_model_budget(env: &LoopEnv<'_>, state: &RunState) -> Result<(), AgentFailure> {
     if let Some(limit) = model_budget_failure(env, state) {
         if limit == RunLimit::Timeout {
             env.host.control.stop();
@@ -622,9 +624,7 @@ async fn admit_step(
         &mut None,
     )
     .await?;
-    if !steering_consumed && env.host.control.active() {
-        inject_steering_messages(env, state, round, session).await?;
-    }
+    state.open_steering_round = (!steering_consumed).then_some(round);
     Ok(())
 }
 
@@ -824,6 +824,7 @@ async fn run_agent_loop_inner(
         planning_empty_retried: false,
         pending_steering: std::collections::VecDeque::new(),
         pending_follow_up: std::collections::VecDeque::new(),
+        open_steering_round: None,
         usage: None,
         cache_pairs: None,
         last_step_usage: None,
@@ -1000,8 +1001,26 @@ async fn run_agent_loop_inner(
     });
     result
         .map(|result| attach_run_state(result, &mut state))
-        .or_else(|cause| {
+        .or_else(|mut cause| {
+            // Only the terminal error survives retries and recovery. Its partial text belongs
+            // to the failed UI transcript, outside the completed messages used for replay.
+            let text = match &mut cause {
+                AgentFailure::Model { source, .. } => source.partial_text.take(),
+                _ => None,
+            };
+            if let Some(text) = &text {
+                let segment = state.segment_builder.reserve(
+                    super::content::ContentKind::Text,
+                    super::content::ContentPhase::Plain,
+                    Some(state.step_number),
+                    None,
+                );
+                state
+                    .segment_builder
+                    .append_text_from_template(&segment, text);
+            }
             let mut partial = cancelled_run_result_from_state(&mut state);
+            partial.content = text.unwrap_or_default();
             if !host.control.active() && !matches!(cause, AgentFailure::LimitExceeded { .. }) {
                 return Ok(attach_run_state(partial, &mut state));
             }

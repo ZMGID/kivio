@@ -642,6 +642,137 @@ mod tests {
     }
 
     #[test]
+    fn process_exit_during_compaction_recovers_the_next_model_request_once() {
+        use crate::chat::{
+            protocol, session_history, stream_journal, CompactionBoundaryRecord, Conversation,
+            ConversationContextSummary,
+        };
+        use kivio_agent_sdk::agent::{session::CompactionPlan, RuntimeMessage};
+        const DIRECTORY: &str = "KIVIO_TEST_COMPACTION_WRITER";
+        if let Some(root) = std::env::var_os(DIRECTORY) {
+            let root = PathBuf::from(root);
+            let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+            context.config_mut().app.app_directories_override = Some(
+                tauri::utils::config::AppDirectoriesOverride::Root(root.clone()),
+            );
+            let app = tauri::test::mock_builder().build(context).unwrap();
+            let mut conversation: Conversation = serde_json::from_value(serde_json::json!({
+                "id":"conv_checkpoint", "title":"fixture", "provider_id":"provider", "model":"model",
+                "created_at":1, "updated_at":1, "messages":[
+                    {"id":"msg_old","role":"user","content":"archived original","timestamp":1},
+                    {"id":"msg_answer","role":"assistant","content":"old answer","timestamp":2},
+                    {"id":"msg_current","role":"user","content":"keep this follow-up","timestamp":3}
+                ]
+            })).unwrap();
+            session_history::ensure_migrated(&mut conversation).unwrap();
+            storage::write_conversation_file_at_path(
+                &root.join("conv_checkpoint.sqlite3"),
+                conversation.clone(),
+            )
+            .unwrap();
+            let stored = conversation.builtin_history.as_ref().unwrap();
+            let mut history = stored.snapshot.clone().into_history();
+            let source_anchor = history.active_leaf();
+            let first = history
+                .context()
+                .iter()
+                .position(|m| m.text_content() == "archived original")
+                .unwrap();
+            let end = history
+                .context()
+                .iter()
+                .position(|m| m.text_content() == "keep this follow-up")
+                .unwrap();
+            history
+                .compact(CompactionPlan {
+                    covered: first..end,
+                    replacement: vec![RuntimeMessage::from("remember prior work")],
+                })
+                .unwrap();
+            let boundary: CompactionBoundaryRecord = serde_json::from_value(serde_json::json!({
+                "id":"boundary","summary_content":"remember prior work","source_until_message_id":"msg_answer",
+                "display_after_message_id":"msg_current","token_estimate_before":25000,"token_estimate_after":200,"created_at":4,"trigger":"auto"
+            })).unwrap();
+            let summary: ConversationContextSummary = serde_json::from_value(serde_json::json!({
+                "id":"summary","content":"remember prior work","source_until_message_id":"msg_answer","token_estimate_before":25000,
+                "token_estimate_after":4,"created_at":4,"provider_id":"summary-provider","model":"summary-model"
+            })).unwrap();
+            let mut journal = stream_journal::StreamJournal::new(
+                app.handle(),
+                &conversation,
+                protocol::empty_run_snapshot("conv_checkpoint", "run", "msg_reply", 0, None),
+                |_| {},
+            )
+            .unwrap();
+            journal
+                .record_compaction(&stream_journal::CompactionCheckpoint {
+                    snapshot: history.snapshot().unwrap(),
+                    source_anchor,
+                    source_branch_id: stored.active_branch_id.clone(),
+                    records: Some((boundary.clone(), summary)),
+                })
+                .unwrap();
+            if root.ends_with("after_event") {
+                journal
+                    .record_event(&protocol::ChatRunEvent::CompactionUpdated {
+                        phase: "completed".into(),
+                        trigger: Some("auto".into()),
+                        boundary: Some((&boundary).into()),
+                    })
+                    .unwrap();
+            }
+            let journal_path = app
+                .path()
+                .app_data_dir()
+                .unwrap()
+                .join("conversations/.stream-drafts/conv_checkpoint.msg_reply.stream.sqlite3");
+            fs::write(root.join("journal_path"), journal_path.to_str().unwrap()).unwrap();
+            // Never run destructors, checkpoint the WAL on close, or commit the terminal message.
+            std::process::exit(73);
+        }
+        let directory = tempfile::tempdir().unwrap();
+        for point in ["before_event", "after_event"] {
+            let root = directory.path().join(point);
+            fs::create_dir(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(format!(
+                    "{}::process_exit_during_compaction_recovers_the_next_model_request_once",
+                    module_path!().split_once("::").unwrap().1
+                ))
+                .env(DIRECTORY, &root)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(73));
+            let path = root.join("conv_checkpoint.sqlite3");
+            let journals = vec![PathBuf::from(
+                fs::read_to_string(root.join("journal_path")).unwrap(),
+            )];
+            let mut disk = storage::read_conversation_file(&path, "conv_checkpoint").unwrap();
+            assert!(merge_pending(&mut disk, None, &journals).unwrap());
+            storage::write_conversation_file_at_path(&path, disk).unwrap();
+            let mut reopened = storage::read_conversation_file(&path, "conv_checkpoint").unwrap();
+            assert!(!merge_pending(&mut reopened, None, &journals).unwrap());
+            assert_eq!(reopened.context_state.compression_count, 1);
+            assert_eq!(reopened.context_state.compaction_boundaries.len(), 1);
+            assert_eq!(
+                reopened.context_state.summary.as_ref().unwrap().model,
+                "summary-model"
+            );
+            assert_eq!(reopened.messages[0].content, "archived original");
+            let history = session_history::history(&reopened).unwrap();
+            let context: Vec<_> = history
+                .context()
+                .iter()
+                .map(RuntimeMessage::text_content)
+                .collect();
+            assert!(context.contains(&"remember prior work".into()));
+            assert!(context.contains(&"keep this follow-up".into()));
+            assert!(!context.contains(&"archived original".into()));
+        }
+    }
+
+    #[test]
     fn canonical_journal_recovers_tools_compaction_and_branches_without_replaying_pending_calls() {
         use crate::chat::model::ModelRole;
         use kivio_agent_sdk::agent::{session::CompactionPlan, RuntimeMessage};

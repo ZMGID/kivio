@@ -32,6 +32,17 @@ struct Header {
     started_at: i64,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct CompactionCheckpoint {
+    pub records: Option<(
+        super::CompactionBoundaryRecord,
+        super::ConversationContextSummary,
+    )>,
+    pub source_branch_id: String,
+    pub source_anchor: Option<kivio_agent_sdk::agent::EntryId>,
+    pub snapshot: kivio_agent_sdk::agent::SessionSnapshot,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 enum RecordRef<'a> {
@@ -136,6 +147,18 @@ impl StreamJournal {
 
     pub(super) fn record_host_message(&mut self, message: &ToolCallRecord) -> Result<(), String> {
         self.append(RecordRef::HostMessage(message))
+    }
+
+    pub(super) fn record_compaction(
+        &mut self,
+        checkpoint: &CompactionCheckpoint,
+    ) -> Result<(), String> {
+        if self.failed {
+            return Err("Run history journal is unavailable".into());
+        }
+        self.store
+            .checkpoint_compaction(checkpoint)
+            .map_err(|error| format!("Writing compaction checkpoint failed: {error}"))
     }
 
     fn append(&mut self, record: RecordRef<'_>) -> Result<(), String> {
@@ -285,6 +308,8 @@ pub(super) struct RecoveredStream {
     snapshot: ChatRunSnapshot,
     artifacts: Vec<ChatToolArtifact>,
     host_messages: Vec<ToolCallRecord>,
+    checkpoint: Option<CompactionCheckpoint>,
+    boundaries: Vec<super::CompactionBoundaryRecord>,
 }
 
 pub(super) fn read(conversation_id: &str, path: &Path) -> Result<RecoveredStream, String> {
@@ -320,6 +345,7 @@ fn read_legacy(conversation_id: &str, path: &Path) -> Result<RecoveredStream, St
     );
     let mut artifacts = Vec::new();
     let mut host_messages = Vec::new();
+
     loop {
         line.clear();
         if reader
@@ -342,6 +368,8 @@ fn read_legacy(conversation_id: &str, path: &Path) -> Result<RecoveredStream, St
         snapshot,
         artifacts,
         host_messages,
+        checkpoint: None,
+        boundaries: Vec::new(),
     })
 }
 
@@ -362,6 +390,8 @@ impl RecoveredStream {
             snapshot,
             artifacts,
             host_messages,
+            checkpoint,
+            boundaries,
         } = self;
         let Some(anchor) = header.user_message_id.as_deref().and_then(|id| {
             conversation
@@ -383,6 +413,46 @@ impl RecoveredStream {
                 if conversation.revision >= *conversation_revision)
         {
             return Ok(false);
+        }
+        // Arm journals are independent. Recover their paths under the shared user anchor,
+        // while the selected answer alone owns the conversation's context meter and boundary.
+        let selected = header.group.as_ref().is_none_or(|group| {
+            conversation
+                .group_selections
+                .get(&group.group_id)
+                .map_or(group.arm_index == 0, |id| id == &header.message_id)
+        });
+        let has_checkpoint = checkpoint.is_some();
+        if let Some(checkpoint) = checkpoint {
+            let Some(stored) = conversation.builtin_history.as_ref() else {
+                return Err("Compaction checkpoint requires canonical conversation history".into());
+            };
+            if stored.active_branch_id != checkpoint.source_branch_id {
+                return Ok(false);
+            }
+            let source = checkpoint.snapshot.history();
+            let current = stored.snapshot.history().active_path();
+            let candidate = source.active_path();
+            // A later tool draft already includes this exact compaction and its tail.
+            if !current.starts_with(&candidate) {
+                if header.group.is_none() && !candidate.starts_with(&current) {
+                    return Err("Compaction checkpoint diverges from the saved conversation".into());
+                }
+                super::session_history::commit_completed_run(
+                    conversation,
+                    &header.message_id,
+                    source,
+                    checkpoint.source_anchor,
+                    selected,
+                )?;
+            }
+            if selected {
+                super::commands::context::apply_run_compaction(
+                    conversation,
+                    boundaries,
+                    checkpoint.records.map(|(_, summary)| summary),
+                );
+            }
         }
         if let Some(todo) = snapshot.todo_state {
             if todo.updated_at >= conversation.agent_todo_state.updated_at {
@@ -435,7 +505,7 @@ impl RecoveredStream {
         if let Some(protocol::ChatCompactionSnapshot::CompactionUpdated {
             boundary: Some(boundary),
             ..
-        }) = snapshot.compaction
+        }) = snapshot.compaction.filter(|_| selected && !has_checkpoint)
         {
             let state = &mut conversation.context_state;
             if !state
@@ -619,7 +689,8 @@ impl RecoveredStream {
 
         if !conversation.agent_runtime.is_external()
             && ((insert_at == conversation.messages.len() && recovered.group_id.is_none())
-                || sibling_end.is_some())
+                || sibling_end.is_some()
+                || (has_checkpoint && recovered.group_id.is_some()))
             && outcome != "error"
             && !recovered.content.trim().is_empty()
         {
@@ -629,7 +700,7 @@ impl RecoveredStream {
                 &user_id,
                 &recovered.id,
                 &recovered.content,
-                sibling_end.is_some(),
+                sibling_end.is_some() || !selected,
             )?;
         }
 

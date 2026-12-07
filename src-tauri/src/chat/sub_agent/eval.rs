@@ -49,6 +49,7 @@ impl Context {
         crate::mcp::registry::NativeToolContext {
             run_tools: &self.run_tools,
             control: None,
+            progress: None,
             conversation_id: self.root.clone(),
             message_id: format!("eval-{}", self.tool_call_id),
             provider: &self.provider,

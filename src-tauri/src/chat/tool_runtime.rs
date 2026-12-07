@@ -59,6 +59,18 @@ pub struct ToolExecutionContext<'a> {
 }
 
 pub trait ApplicationHost: AgentHost {
+    fn checkpoint_compaction<'a>(
+        &'a self,
+        identity: kivio_agent_sdk::agent::events::AgentRunIdentity<'a>,
+        history: &'a kivio_agent_sdk::agent::SessionHistory,
+        _records: Option<&'a (
+            super::CompactionBoundaryRecord,
+            super::ConversationContextSummary,
+        )>,
+    ) -> crate::chat::agent::AgentHostFuture<'a, Result<(), String>> {
+        self.checkpoint_runtime(identity.conversation_id, identity.run_id, history, false)
+    }
+
     fn collect_runtime_inputs<'a>(
         &'a self,
         _context: kivio_agent_sdk::agent::InjectionContext<'a>,

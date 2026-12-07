@@ -397,6 +397,18 @@ describe('ToolCallBlock', () => {
     expect(container.querySelector('pre.custom-scrollbar')).toBeNull()
   })
 
+  it('updates progress on the collapsed MCP card and clears it when the call finishes', () => {
+    const call = buildToolCall({
+      toolName: 'mcp__docs__index', source: 'mcp', status: 'running', result_preview: '1/3 · scanning',
+    })
+    const { rerender } = render(<ToolCallBlock toolCall={call} />)
+    expect(screen.getByRole('button', { name: /1\/3 · scanning/ })).toHaveAttribute('aria-expanded', 'false')
+    rerender(<ToolCallBlock toolCall={{ ...call, result_preview: '2/3 · indexing' }} />)
+    expect(screen.getByRole('button', { name: /2\/3 · indexing/ })).toBeVisible()
+    rerender(<ToolCallBlock toolCall={{ ...call, status: 'success', result_preview: 'complete' }} />)
+    expect(screen.queryByText('2/3 · indexing')).not.toBeInTheDocument()
+  })
+
   it('keeps a running tool collapsed by default until its disclosure is opened', async () => {
     render(<ToolCallBlock toolCall={buildToolCall({
       toolName: 'run_command', source: 'external_cli', status: 'running', result_preview: 'live output',

@@ -67,7 +67,8 @@ impl ToolDispatcher for RegisteredExecutor {
                     crate::mcp::types::McpToolCallResult {
                         content: "must not become success".into(),
                         follow_up_user_messages: vec![
-                            serde_json::json!({"role":"assistant", "content":"bad follow-up"}),
+                            serde_json::json!({"role":"assistant", "content":"bad follow-up"})
+                                .into(),
                         ],
                         ..Default::default()
                     },

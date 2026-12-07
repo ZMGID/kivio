@@ -322,6 +322,35 @@ impl crate::chat::agent::AgentHost for ChatAgentHost {
 }
 
 impl crate::chat::tool_runtime::ApplicationHost for ChatAgentHost {
+    fn checkpoint_compaction<'a>(
+        &'a self,
+        identity: kivio_agent_sdk::agent::events::AgentRunIdentity<'a>,
+        history: &'a kivio_agent_sdk::agent::SessionHistory,
+        records: Option<&'a (
+            crate::chat::CompactionBoundaryRecord,
+            crate::chat::ConversationContextSummary,
+        )>,
+    ) -> crate::chat::agent::AgentHostFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut history = history.clone();
+            crate::chat::attachments::externalize_history_media(
+                &self.app,
+                identity.conversation_id,
+                &mut history,
+            )?;
+            let checkpoint = crate::chat::stream_journal::CompactionCheckpoint {
+                snapshot: history.snapshot()?,
+                records: records.cloned(),
+                source_branch_id: self.source_branch_id.clone(),
+                source_anchor: self.source_anchor,
+            };
+            self.app
+                .state::<AppState>()
+                .chat_protocol()
+                .checkpoint_compaction(identity.conversation_id, identity.run_id, &checkpoint)
+        })
+    }
+
     fn collect_runtime_inputs<'a>(
         &'a self,
         context: kivio_agent_sdk::agent::InjectionContext<'a>,
@@ -454,6 +483,7 @@ impl crate::chat::tool_runtime::ApplicationHost for ChatAgentHost {
 /// 消息内联读取，不靠事件）。generation 相关沿用标准机制，保证超时/取消能生效。
 #[cfg(debug_assertions)]
 pub(super) struct ProbeAgentHost {
+    pub(super) chat_host: std::sync::Arc<ChatAgentHost>,
     pub(super) run_id: String,
     pub(super) app: AppHandle,
 }
@@ -465,6 +495,9 @@ impl crate::chat::agent::events::AgentEventSink for ProbeAgentHost {
         event: &crate::chat::agent::events::AgentEvent<'_>,
     ) -> crate::chat::agent::events::EventDelivery {
         use crate::chat::agent::events::AgentEventKind;
+        if matches!(event.kind, AgentEventKind::Compaction { .. }) {
+            return self.chat_host.on_event(event);
+        }
         if matches!(
             event.kind,
             AgentEventKind::AttemptDiscarded { .. }
@@ -563,6 +596,19 @@ async fn persist_assistant_draft(
 
 #[cfg(debug_assertions)]
 impl crate::chat::tool_runtime::ApplicationHost for ProbeAgentHost {
+    fn checkpoint_compaction<'a>(
+        &'a self,
+        identity: kivio_agent_sdk::agent::events::AgentRunIdentity<'a>,
+        history: &'a kivio_agent_sdk::agent::SessionHistory,
+        records: Option<&'a (
+            crate::chat::CompactionBoundaryRecord,
+            crate::chat::ConversationContextSummary,
+        )>,
+    ) -> crate::chat::agent::AgentHostFuture<'a, Result<(), String>> {
+        self.chat_host
+            .checkpoint_compaction(identity, history, records)
+    }
+
     fn collect_runtime_inputs<'a>(
         &'a self,
         context: kivio_agent_sdk::agent::InjectionContext<'a>,
@@ -686,7 +732,7 @@ impl crate::chat::tool_runtime::ToolDispatcher for RegistryToolExecutor {
                         .call(&self.app, &self.app.state::<AppState>(), ctx, &arguments)
                         .await;
                 }
-                let native_ctx = mcp::registry::NativeToolContext::from_execution(ctx, progress.control.clone());
+                let native_ctx = mcp::registry::NativeToolContext::from_execution(ctx, progress);
                 let result = mcp::registry::call_tool(
                     &self.app,
                     &self.app.state::<AppState>(),

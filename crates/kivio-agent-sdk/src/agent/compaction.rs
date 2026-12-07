@@ -64,7 +64,8 @@ pub(crate) async fn compact_send_view(
             state.initial_anchor_valid = false;
         }
         Some(ContextUpdate::Compacted(plan)) => {
-            if let Err(error) = state.history.validate_compaction(&plan) {
+            let mut candidate = state.history.clone();
+            if let Err(error) = candidate.compact(plan) {
                 session.context_rejected("failed", env.host);
                 return Err(AgentFailure::hook("prepare_context")(error));
             }
@@ -88,10 +89,14 @@ pub(crate) async fn compact_send_view(
                 session.context_rejected("interrupted", env.host);
                 return Ok(state.history.context().to_vec());
             }
-            state
-                .history
-                .compact(plan)
-                .map_err(AgentFailure::hook("prepare_context"))?;
+            if let Err(error) = session
+                .checkpoint_compaction(&candidate, env.host.control.identity(), env.host.host)
+                .await
+            {
+                session.context_rejected("failed", env.host);
+                return Err(AgentFailure::host("checkpoint_compaction")(error));
+            }
+            state.history = candidate;
             state.compacted = true;
             state.last_step_usage = None;
             state.initial_anchor_valid = false;
@@ -105,6 +110,13 @@ pub(crate) async fn compact_send_view(
             }
             state.history.extend(inputs);
             state.compaction_blocked |= blocked;
+        }
+    }
+    if !state.compaction_blocked && env.host.control.active() {
+        if let Some(round) = state.open_steering_round {
+            if super::steering::inject_steering_messages(env, state, round, session).await? {
+                state.open_steering_round = None;
+            }
         }
     }
     Ok(state.history.context().to_vec())

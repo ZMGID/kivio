@@ -85,6 +85,7 @@ pub struct Conn {
     /// 要不要重新 `tools/list`。
     pub tools_revision: Arc<AtomicU64>,
     pub resource_updates: ResourceUpdateSender,
+    pub progress: super::ProgressSender,
     /// stdio 才有；上层用它起 stderr 尾巴任务（连接失败时把最后几行贴进错误信息）。
     pub stderr: Option<ChildStderr>,
     /// stdio 子进程 pid。`RunningService` 之后就拿不到子进程句柄了，而测试要用它
@@ -96,6 +97,7 @@ pub struct Conn {
 pub struct KivioClientHandler {
     tools_revision: Arc<AtomicU64>,
     resource_updates: ResourceUpdateSender,
+    progress: super::ProgressSender,
 }
 
 impl Default for KivioClientHandler {
@@ -103,6 +105,7 @@ impl Default for KivioClientHandler {
         Self {
             tools_revision: Arc::default(),
             resource_updates: tokio::sync::broadcast::channel(128).0,
+            progress: tokio::sync::broadcast::channel(64).0,
         }
     }
 }
@@ -136,6 +139,15 @@ impl ClientHandler for KivioClientHandler {
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + Send + '_ {
         self.tools_revision.fetch_add(1, Ordering::Relaxed);
+        std::future::ready(())
+    }
+
+    fn on_progress(
+        &self,
+        params: rmcp::model::ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        let _ = self.progress.send(params);
         std::future::ready(())
     }
 
@@ -179,6 +191,7 @@ async fn connect_with(
     let handler = KivioClientHandler::default();
     let tools_revision = handler.revision_handle();
     let resource_updates = handler.resource_updates.clone();
+    let progress = handler.progress.clone();
 
     match &server.transport {
         McpTransport::StreamableHttp { .. } => {
@@ -188,6 +201,7 @@ async fn connect_with(
                 service,
                 tools_revision,
                 resource_updates,
+                progress,
                 stderr: None,
                 child_pid: None,
             })
@@ -217,6 +231,7 @@ async fn connect_with(
                 service,
                 tools_revision,
                 resource_updates,
+                progress,
                 stderr,
                 child_pid,
             })

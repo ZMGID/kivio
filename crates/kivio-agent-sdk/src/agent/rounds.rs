@@ -103,7 +103,13 @@ pub(crate) async fn run_tool_round(
     let responses = round_result
         .response_messages
         .into_iter()
-        .map(RuntimeMessage::model)
+        .map(|response| {
+            let mut message = RuntimeMessage::model(response);
+            if message.role() != Some(ModelRole::Tool) {
+                message.source.insert("_tool_follow_up".into(), true.into());
+            }
+            message
+        })
         .collect::<Vec<_>>();
     state.history.extend(responses.iter().cloned());
     state.generated_api_messages.extend(responses);

@@ -624,36 +624,27 @@ pub async fn decode_chat_stream(
     // 代理仿 OpenRouter 出图：流式 chunk 的 `delta.images` 逐帧累积，finish 后并入 output。
     let mut images: Vec<GeneratedImageData> = Vec::new();
 
-    'events: loop {
-        let chunk_result = response.chunk().await;
-        // finish_reason commits this model response. Losing the optional
-        // usage/DONE tail must not replay an already completed request.
-        if chunk_result.is_err() && finish_reason.is_some() {
-            break;
-        }
-        let chunk = chunk_result.map_err(|err| stream_read_error(label, &err))?;
-        let Some(chunk) = chunk else {
-            break;
-        };
-        for data in sse.push(&chunk)? {
+    let mut usage_deadline = None;
+    'events: while let Some(events) = sse
+        .next_events(&mut response, usage_deadline, label)
+        .await
+        .map_err(|mut error| {
+            error.partial_text = non_empty(std::mem::take(&mut full));
+            error
+        })?
+    {
+        for data in events {
             let data = data.trim();
             if data.is_empty() {
                 continue;
             }
             if data == "[DONE]" {
-                finish_reason =
-                    Some(finish_reason.unwrap_or_else(|| FinishReason::from_openai("done")));
                 break 'events;
             }
             let value: Value = match serde_json::from_str(data) {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-                let message = format!("{label} stream error: {error}");
-                let code = provider_error_code(error);
-                return Err(ModelError::from_provider_stream(code.as_deref(), message));
-            }
             if let Some(next) = model_usage_from_openai_value(&value) {
                 let current = usage.get_or_insert_with(ModelUsage::default);
                 current.input_tokens = next.input_tokens.or(current.input_tokens);
@@ -683,10 +674,16 @@ pub async fn decode_chat_stream(
                     })?;
                 }
             }
-            if let Some(reason) = openai_stream_finish_reason(&value) {
-                finish_reason = Some(FinishReason::from_openai(reason));
+            if finish_reason.is_some() {
+                continue;
             }
-            handle_openai_stream_tool_calls(&value, &mut tool_partials, sink)?;
+            if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+                let message = format!("{label} stream error: {error}");
+                let code = provider_error_code(error);
+                let mut error = ModelError::from_provider_stream(code.as_deref(), message);
+                error.partial_text = non_empty(full);
+                return Err(error);
+            }
             thinking.push(&value);
             for fragment in collect_chat_reasoning_fragments(&value) {
                 if let Some(delta) = append_chat_stream_reasoning(
@@ -709,10 +706,23 @@ pub async fn decode_chat_stream(
                 })?;
                 images.push(image);
             }
+            if let Some(raw) = openai_stream_finish_reason(&value) {
+                finish_reason =
+                    Some(chat_finish_reason(Some(raw), label).map_err(|mut error| {
+                        error.partial_text = non_empty(std::mem::take(&mut full));
+                        error
+                    })?);
+                usage_deadline = Some(tokio::time::Instant::now() + super::sse::USAGE_TAIL_WAIT);
+            }
+            handle_openai_stream_tool_calls(&value, &mut tool_partials, sink)?;
         }
     }
 
-    let reason = finish_reason.ok_or_else(|| ModelError::stream_ended_early(label))?;
+    let reason = finish_reason.ok_or_else(|| {
+        let mut error = missing_chat_finish(label);
+        error.partial_text = non_empty(std::mem::take(&mut full));
+        error
+    })?;
     let tool_calls = finish_tool_call_partials(&mut tool_partials, sink)?;
     sink.emit(StreamPart::Finish {
         reason: reason.clone(),
@@ -752,16 +762,17 @@ pub fn output_from_chat_completion(
                 error
             }
         })?;
+    let finish_reason =
+        chat_finish_reason(choice["finish_reason"].as_str(), label).map_err(|mut error| {
+            error.partial_text = non_empty(assistant_text_from_openai_message(&choice["message"]));
+            error
+        })?;
     let message = choice
         .get("message")
         .ok_or_else(|| invalid_response(label, raw))?;
     let text = assistant_text_from_openai_message(message);
     let reasoning = reasoning_from_openai_message(message);
     let tool_calls = pending_tool_calls_from_openai_message(message);
-    let finish_reason = choice
-        .get("finish_reason")
-        .and_then(|value| value.as_str())
-        .map(FinishReason::from_openai);
     let usage = model_usage_from_openai_response(value);
     // 代理仿 OpenRouter 出图：非流式在 message.images 携带图片数组，解析为协议无关 images。
     let images = message
@@ -774,7 +785,7 @@ pub fn output_from_chat_completion(
         reasoning,
         tool_calls,
         usage,
-        finish_reason,
+        finish_reason: Some(finish_reason),
         cancelled: false,
         web_search: None,
         images,
@@ -1566,6 +1577,31 @@ fn extract_chat_stream_images(value: &Value) -> Vec<GeneratedImageData> {
         .and_then(|delta| delta.get("images"))
         .map(generated_images_from_openai_images)
         .unwrap_or_default()
+}
+
+fn missing_chat_finish(label: &str) -> ModelError {
+    ModelError::stream_ended_early(&format!("{label} (missing finish_reason)"))
+}
+
+fn chat_finish_reason(raw: Option<&str>, label: &str) -> Result<FinishReason, ModelError> {
+    let raw = raw
+        .filter(|reason| !reason.is_empty())
+        .ok_or_else(|| missing_chat_finish(label))?;
+    let reason = match raw {
+        "end" => FinishReason::new(super::FinishKind::Stop, raw),
+        "function_call" => FinishReason::new(super::FinishKind::ToolCalls, raw),
+        _ => FinishReason::from_openai(raw),
+    };
+    if matches!(
+        reason.kind,
+        super::FinishKind::Other | super::FinishKind::ContentFilter | super::FinishKind::Cancelled
+    ) {
+        return Err(ModelError::from_provider_stream(
+            Some(raw),
+            format!("{label} provider finish_reason: {raw}"),
+        ));
+    }
+    Ok(reason)
 }
 
 fn openai_stream_finish_reason(value: &Value) -> Option<&str> {

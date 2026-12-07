@@ -87,7 +87,7 @@ pub struct ApplicationRunResult {
     pub history: kivio_agent_sdk::agent::SessionHistory,
     pub compacted: bool,
     /// Agent-loop L2 compaction boundary for timeline UI persistence.
-    pub compaction_boundary: Option<crate::chat::types::CompactionBoundaryRecord>,
+    pub compaction_boundaries: Vec<crate::chat::types::CompactionBoundaryRecord>,
     /// Agent-loop L2 compaction summary for `context_state.summary` persistence
     /// (L2 不再只 push boundary，run 结束时由 commands.rs 写回 summary + compression_count）。
     pub compaction_summary: Option<crate::chat::types::ConversationContextSummary>,
@@ -319,6 +319,15 @@ impl SessionPolicy for AppSessionPolicy<'_> {
         Box::pin(self.context.prepare_context(reason, run, control, progress))
     }
 
+    fn checkpoint_compaction<'a>(
+        &'a mut self,
+        history: &'a kivio_agent_sdk::agent::SessionHistory,
+        identity: kivio_agent_sdk::agent::events::AgentRunIdentity<'a>,
+        _host: &'a dyn kivio_agent_sdk::agent::AgentHost,
+    ) -> PolicyFuture<'a, Result<(), String>> {
+        Box::pin(self.context.checkpoint_compaction(identity, history))
+    }
+
     fn context_applied<'a>(
         &'a mut self,
         history: &'a [RuntimeMessage],
@@ -326,7 +335,7 @@ impl SessionPolicy for AppSessionPolicy<'_> {
         progress: &'a dyn PolicyProgress,
     ) -> PolicyFuture<'a, (Vec<RuntimeMessage>, bool)> {
         Box::pin(async move {
-            self.context.context_applied(history, progress);
+            self.context.context_applied(progress);
             let context = crate::chat::workflow_hooks::compact_context(
                 self.host,
                 control.clone(),
@@ -542,7 +551,7 @@ fn application_result(
     policy: &mut AppSessionPolicy<'_>,
 ) -> ApplicationRunResult {
     use crate::chat::agent::history::export_history;
-    let (compaction_boundary, compaction_summary) =
+    let (compaction_boundaries, compaction_summary) =
         policy.context.finish_run(result.history.context());
     use crate::chat::agent::types::AgentRunStatus;
     let degraded = match &result.status {
@@ -571,7 +580,7 @@ fn application_result(
         last_step_usage: result.last_step_usage,
         history: result.history,
         compacted: result.compacted,
-        compaction_boundary,
+        compaction_boundaries,
         compaction_summary,
         degraded,
         images: result.images,

@@ -60,6 +60,14 @@ fn content_block_text(item: &Value, artifacts: &mut Vec<ChatToolArtifact>) -> Op
         }
         return None;
     }
+    if block_type == Some("resource_link") {
+        let uri = item.get("uri")?.as_str()?;
+        let title = item["title"].as_str().or_else(|| item["name"].as_str());
+        return Some(match title {
+            Some(title) => format!("[Resource {uri}: {title}]"),
+            None => format!("[Resource {uri}]"),
+        });
+    }
     item.get("text")
         .and_then(|text| text.as_str())
         .map(|text| text.to_string())

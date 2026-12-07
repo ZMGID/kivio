@@ -1134,6 +1134,24 @@ impl ChatProtocolState {
         runs.next().is_none().then(|| read(run))
     }
 
+    pub(super) fn checkpoint_compaction(
+        &self,
+        conversation: &str,
+        run_id: &str,
+        checkpoint: &super::stream_journal::CompactionCheckpoint,
+    ) -> Result<(), String> {
+        self.hub()
+            .runs
+            .get_mut(run_id)
+            .filter(|run| {
+                run.snapshot.conversation_id == conversation
+                    && run.snapshot.status == ChatRunStatus::Running
+            })
+            .and_then(|run| run.journal.as_mut())
+            .ok_or("Compaction requires the active reply journal")?
+            .record_compaction(checkpoint)
+    }
+
     /// Images from the shared MCP server are delivered with the owning CLI reply,
     /// including when the CLI omits tool results from its event stream.
     pub(crate) fn publish_cli_artifacts(

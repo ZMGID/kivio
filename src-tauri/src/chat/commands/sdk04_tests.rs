@@ -176,7 +176,7 @@ fn tool_step() -> MockResponse {
 }
 fn answer(text: &str) -> MockResponse {
     MockResponse::Sse(vec![
-        json!({"choices":[{"delta":{"content":text}}]}).to_string(),
+        json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}).to_string(),
         "[DONE]".into(),
     ])
 }

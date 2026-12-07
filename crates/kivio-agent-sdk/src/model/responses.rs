@@ -256,12 +256,33 @@ pub fn bind_output_provenance(
         item.source.clone_from(&source);
     }
     if let Some(replay) = &mut output.canonical_message {
-        if let Some(MessagePart::XaiOutput { source: origin, .. }) = replay.content.first_mut() {
-            if format == ResponsesFormat::Xai && source.is_some() {
+        match replay.content.first_mut() {
+            Some(MessagePart::ResponsesMessages { source: origin, .. })
+                if format == ResponsesFormat::OpenAi =>
+            {
+                origin.clone_from(&source);
+                replay.content.retain_mut(|part| {
+                    if let MessagePart::ReasoningItem {
+                        source: origin,
+                        item,
+                        ..
+                    } = part
+                    {
+                        origin.clone_from(&source);
+                        return reasoning_item_replayable(item, deepseek);
+                    }
+                    true
+                });
+            }
+            Some(MessagePart::XaiOutput { source: origin, .. })
+                if format == ResponsesFormat::Xai && source.is_some() =>
+            {
                 *origin = source;
-            } else {
+            }
+            Some(MessagePart::ResponsesMessages { .. } | MessagePart::XaiOutput { .. }) => {
                 output.canonical_message = None;
             }
+            _ => {}
         }
     }
     if (deepseek || had_plaintext_reasoning) && output.reasoning.is_some() {
@@ -330,10 +351,9 @@ pub fn decode_responses_body_at_endpoint(
     let mut output = match serde_json::from_str::<Value>(raw) {
         Ok(value) => {
             let mut output = output_from_responses_payload(&value, raw, label, deepseek)?;
-            if is_stateless_grok(model) {
-                if let Some(items) = value["output"].as_array() {
-                    preserve_xai_output(&mut output, model, items.iter());
-                }
+            stamp_reasoning_item_model(&mut output, model);
+            if let Some(items) = value["output"].as_array() {
+                preserve_output_items(&mut output, model, items.iter());
             }
             output
         }
@@ -345,8 +365,18 @@ pub fn decode_responses_body_at_endpoint(
         }
         Err(_) => output_from_sse_body(raw, deepseek, model)?,
     };
-    stamp_reasoning_item_model(&mut output, model);
+    bind_message_endpoint(&mut output, endpoint);
     Ok(output)
+}
+
+fn bind_message_endpoint(output: &mut GenerateOutput, endpoint: Option<&reqwest::Url>) {
+    if let Some(MessagePart::ResponsesMessages { source, .. }) = output
+        .canonical_message
+        .as_mut()
+        .and_then(|message| message.content.first_mut())
+    {
+        *source = ResponsesReasoningSource::new(ResponsesFormat::OpenAi, None, endpoint);
+    }
 }
 
 async fn read_responses_body(
@@ -475,7 +505,9 @@ async fn decode_stream(
     if state.finish_reason.is_none() {
         return Err(ModelError::stream_ended_early(label).with_request_id(request_id.as_deref()));
     }
-    state.finish(sink)
+    let mut output = state.finish(sink)?;
+    bind_message_endpoint(&mut output, Some(response.url()));
+    Ok(output)
 }
 
 fn xai_reasoning_effort(model: &str, effort: &str) -> Option<&'static str> {
@@ -740,16 +772,19 @@ pub fn request_body(
         options.provider_id.as_deref(),
         options.endpoint.as_ref(),
     );
-    let mut input = responses_input_with_replay(&request.messages, |model, item_source| {
-        options.replay_reasoning
-            && supports_replay
-            && model == request.model
-            && match item_source {
-                Some(item_source) => Some(item_source) == source.as_ref(),
-                // Keep model-only replay for legacy OpenAI history.
-                None => !is_xai && !deepseek,
-            }
-    });
+    let mut input = responses_input_with_replay(
+        &request.messages,
+        options.replay_reasoning,
+        |model, item_source| {
+            supports_replay
+                && model == request.model
+                && match item_source {
+                    Some(item_source) => Some(item_source) == source.as_ref(),
+                    // Keep model-only replay for legacy OpenAI history.
+                    None => !is_xai && !deepseek,
+                }
+        },
+    );
     input.retain(|item| item["type"] != "reasoning" || reasoning_item_replayable(item, deepseek));
     if official_openai || deepseek {
         for (index, item) in input.iter_mut().enumerate() {
@@ -758,7 +793,9 @@ pub fn request_body(
                 for part in parts {
                     match part["type"].as_str() {
                         Some("output_text") if assistant && official_openai => {
-                            part["annotations"] = Value::Array(vec![]);
+                            if part["annotations"].is_null() {
+                                part["annotations"] = Value::Array(vec![]);
+                            }
                         }
                         // A generated image needs its original image_generation_call item to
                         // replay as assistant output. Older history only has the attachment.
@@ -779,8 +816,12 @@ pub fn request_body(
                 }
                 if assistant && official_openai {
                     item["type"] = "message".into();
-                    item["id"] = format!("msg_kivio_{index}").into();
-                    item["status"] = "completed".into();
+                    if item["id"].is_null() {
+                        item["id"] = format!("msg_kivio_{index}").into();
+                    }
+                    if item["status"].is_null() {
+                        item["status"] = "completed".into();
+                    }
                 }
             }
         }
@@ -926,7 +967,7 @@ struct ResponsesStreamState {
     chatgpt_plan: bool,
     /// SSE item completion order can differ from output order. Terminal gateway
     /// snapshots can also omit a server tool already delivered by a done event.
-    xai_items: std::collections::BTreeMap<u64, Value>,
+    output_items: std::collections::BTreeMap<u64, Value>,
     /// Provider-native reasoning used to continue stateless tool rounds.
     reasoning_items: Vec<Value>,
     tool_calls: Vec<ResponsesToolPartial>,
@@ -948,33 +989,89 @@ struct ResponsesStreamState {
 }
 
 impl ResponsesStreamState {
-    fn record_xai_item(&mut self, item: &Value, index: Option<u64>) -> Option<u64> {
-        if !is_stateless_grok(&self.model) || !xai_output_item(item) {
+    fn record_output_item(&mut self, item: &Value, index: Option<u64>) -> Option<u64> {
+        if item["type"] != "message" && !(is_stateless_grok(&self.model) && xai_output_item(item)) {
             return None;
         }
-        let existing = self.xai_items.iter().find_map(|(index, old)| {
+        let existing = self.output_items.iter().find_map(|(index, old)| {
             (item["id"].is_string() && old["id"] == item["id"]).then_some(*index)
+        });
+        let existing = existing.or_else(|| {
+            index.filter(|i| {
+                self.output_items.get(i).is_some_and(|old| {
+                    old == item
+                        || (old["id"].is_null()
+                            && item["id"].is_null()
+                            && old["type"] == item["type"])
+                })
+            })
         });
         let index = match existing {
             Some(index) => index,
             None => {
                 let start = index.unwrap_or_else(|| {
-                    self.xai_items
+                    self.output_items
                         .last_key_value()
                         .map_or(0, |(i, _)| i.saturating_add(1))
                 });
-                (start..=u64::MAX).find(|i| !self.xai_items.contains_key(i))?
+                (start..=u64::MAX).find(|i| !self.output_items.contains_key(i))?
             }
         };
         // A partial terminal snapshot does not supersede encrypted output already received.
         if !self
-            .xai_items
+            .output_items
             .get(&index)
             .is_some_and(|old| has_encrypted_reasoning(old) && !has_encrypted_reasoning(item))
         {
-            self.xai_items.insert(index, item.clone());
+            let mut item = item.clone();
+            if let Some(old) = self
+                .output_items
+                .get(&index)
+                .filter(|old| old["type"] == "message")
+            {
+                if item["phase"].is_null() && !old["phase"].is_null() {
+                    item["phase"] = old["phase"].clone();
+                }
+            }
+            self.output_items.insert(index, item);
         }
         Some(index)
+    }
+
+    // A gateway may omit output_item.done and the terminal output snapshot.
+    fn record_message_text(&mut self, event: &Value, text: &str, snapshot: bool) {
+        let item = event["output_index"]
+            .as_u64()
+            .filter(|index| self.output_items.contains_key(index))
+            .or_else(|| {
+                let id = event["item_id"].as_str()?;
+                self.output_items
+                    .iter()
+                    .find_map(|(index, item)| (item["id"] == id).then_some(*index))
+            })
+            .and_then(|index| self.output_items.get_mut(&index));
+        let Some(parts) = item
+            .filter(|item| item["type"] == "message")
+            .and_then(|item| item["content"].as_array_mut())
+        else {
+            return;
+        };
+        let index = event["content_index"].as_u64().unwrap_or(0);
+        if index == parts.len() as u64 {
+            parts.push(serde_json::json!({"type":"output_text","text":text}));
+        } else if let Some(part) = usize::try_from(index)
+            .ok()
+            .and_then(|index| parts.get_mut(index))
+        {
+            if part["type"] == "output_text" {
+                if let Some(Value::String(current)) = part.get_mut("text") {
+                    if snapshot {
+                        current.clear();
+                    }
+                    current.push_str(text);
+                }
+            }
+        }
     }
 
     fn preserve_reasoning_item(&mut self, item: &Value) {
@@ -1242,7 +1339,7 @@ impl ResponsesStreamState {
                 })
                 .collect(),
         };
-        preserve_xai_output(&mut output, &model, self.xai_items.values());
+        preserve_output_items(&mut output, &model, self.output_items.values());
         Ok(output)
     }
 }
@@ -1293,6 +1390,68 @@ fn xai_output_item(item: &Value) -> bool {
         Some("reasoning") => has_encrypted_reasoning(item),
         _ => xai_server_tool(item) && item["id"].as_str().is_some_and(|id| !id.is_empty()),
     }
+}
+
+fn preserve_output_items<'a>(
+    output: &mut GenerateOutput,
+    model: &str,
+    items: impl Iterator<Item = &'a Value> + Clone,
+) {
+    if is_stateless_grok(model) {
+        preserve_xai_output(output, model, items.clone());
+        if output.canonical_message.is_some() {
+            return;
+        }
+    }
+    let messages: Vec<_> = items.filter(|item| item["type"] == "message").collect();
+    if messages.is_empty()
+        || !messages.iter().all(|item| xai_output_item(item))
+        || (messages.len() == 1 && messages[0]["id"].is_null() && messages[0]["phase"].is_null())
+        || messages
+            .iter()
+            .flat_map(|item| message_text_parts(item))
+            .collect::<String>()
+            != output.text
+    {
+        return;
+    }
+    let mut replay = output.replay_message();
+    replay.content.insert(
+        0,
+        MessagePart::ResponsesMessages {
+            model: model.into(),
+            items: messages.into_iter().cloned().collect(),
+            source: None,
+        },
+    );
+    output.canonical_message = Some(replay);
+}
+
+pub(super) fn replay_message_items<'a>(
+    message: &'a super::ModelMessage,
+    portable: &[Value],
+    can_replay: &impl Fn(&str, Option<&ResponsesReasoningSource>) -> bool,
+) -> Option<&'a [Value]> {
+    let MessagePart::ResponsesMessages {
+        model,
+        items,
+        source: Some(source),
+    } = message.content.first()?
+    else {
+        return None;
+    };
+    if message.role != super::ModelRole::Assistant
+        || source.format != ResponsesFormat::OpenAi
+        || !can_replay(model, Some(source))
+        || !items
+            .iter()
+            .all(|item| item["type"] == "message" && xai_output_item(item))
+        || !portable.iter().all(|part| part["type"] == "output_text")
+    {
+        return None;
+    }
+    let text: String = items.iter().flat_map(message_text_parts).collect();
+    (text == message.text_content()).then_some(items)
 }
 
 fn preserve_xai_output<'a>(
@@ -1469,11 +1628,17 @@ fn handle_responses_stream_event(
         "response.output_text.delta" => {
             if let Some(delta) = value.get("delta").and_then(Value::as_str) {
                 if !delta.is_empty() {
+                    state.record_message_text(value, delta, false);
                     state.text.push_str(delta);
                     sink.emit(StreamPart::TextDelta {
                         delta: delta.to_string(),
                     })?;
                 }
+            }
+        }
+        "response.output_text.done" => {
+            if let Some(text) = value["text"].as_str() {
+                state.record_message_text(value, text, true);
             }
         }
         "response.reasoning_summary_part.added" => {
@@ -1501,6 +1666,9 @@ fn handle_responses_stream_event(
         "response.output_item.added" => {
             if let Some(item) = value.get("item") {
                 match item.get("type").and_then(Value::as_str) {
+                    Some("message") if item["id"].is_string() => {
+                        state.record_output_item(item, value["output_index"].as_u64());
+                    }
                     Some("function_call") => state.read_tool_item(item, false, sink)?,
                     // 内置搜索开始：查询词此刻还没到，发一帧空快照 = 立即开一张 Running 卡。
                     Some("web_search_call") => {
@@ -1534,7 +1702,7 @@ fn handle_responses_stream_event(
         }
         "response.output_item.done" => {
             if let Some(item) = value.get("item") {
-                state.record_xai_item(item, value["output_index"].as_u64());
+                state.record_output_item(item, value["output_index"].as_u64());
                 finish_refusal_parts(state, item, sink)?;
                 match item.get("type").and_then(Value::as_str) {
                     Some("function_call") => state.read_tool_item(item, true, sink)?,
@@ -1634,10 +1802,11 @@ fn handle_responses_stream_event(
                             state.push_web_search_citation(&c.url, &c.title);
                         }
                     }
-                    if is_stateless_grok(&state.model) {
+                    {
                         let mut output_index = 0;
                         for item in output {
-                            if let Some(index) = state.record_xai_item(item, Some(output_index)) {
+                            if let Some(index) = state.record_output_item(item, Some(output_index))
+                            {
                                 output_index = index.saturating_add(1);
                             }
                         }
@@ -1645,12 +1814,12 @@ fn handle_responses_stream_event(
                     // A gateway can deliver some or all of the text only in response.output.
                     // Replay the missing suffix when the snapshot agrees with published deltas.
                     let text: String = if state
-                        .xai_items
+                        .output_items
                         .values()
                         .any(|item| item["type"] == "message")
                     {
                         state
-                            .xai_items
+                            .output_items
                             .values()
                             .flat_map(message_text_parts)
                             .collect()

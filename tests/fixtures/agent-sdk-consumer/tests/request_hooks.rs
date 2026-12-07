@@ -298,6 +298,116 @@ async fn changed_model_uses_its_explicit_capabilities_or_unknown() {
     }
 }
 
+#[tokio::test]
+async fn steering_received_during_context_preparation_reaches_the_immediate_request() {
+    use kivio_agent_sdk::agent::session::{
+        ContextPreparation, ContextReason, ContextSnapshot, PolicyProgress,
+    };
+
+    struct SubmitDuringPreparation(String);
+    impl SessionPolicy for SubmitDuringPreparation {
+        fn prepare_context<'a>(
+            &'a mut self,
+            _: ContextReason,
+            snapshot: ContextSnapshot<'a>,
+            control: AgentRunHandle,
+            _: &'a dyn PolicyProgress,
+        ) -> PolicyFuture<'a, Result<ContextPreparation, String>> {
+            Box::pin(async move {
+                if snapshot.completed_tool_rounds == 1 && !self.0.is_empty() {
+                    let text = std::mem::take(&mut self.0);
+                    assert_eq!(
+                        control.steer(SteeringMessage::new("amendment".into(), &text).unwrap()),
+                        InputAdmission::Accepted
+                    );
+                }
+                Ok(ContextPreparation::default())
+            })
+        }
+    }
+
+    let text_with_attachment = format!("{}\nUse the final paragraph.", "材料".repeat(2_500));
+    let model = Model::new(vec![tool(), text("done")], Arc::default());
+    let mut cfg = config(&model, initial_history());
+    cfg.limits.max_model_steps = std::num::NonZeroU32::new(2);
+    let result = run_agent_loop(
+        cfg,
+        &Host,
+        Arc::new(EchoTool::new(true)),
+        &mut SubmitDuringPreparation(text_with_attachment.clone()),
+        &mut Default::default(),
+        &Events::default(),
+        handle(&Arc::new(Control::default())),
+    )
+    .await
+    .unwrap();
+
+    let calls = model.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1].history.last().unwrap().text_content(),
+        text_with_attachment
+    );
+    assert!(result
+        .history
+        .context()
+        .iter()
+        .any(|message| message.text_content() == text_with_attachment));
+}
+
+#[tokio::test]
+async fn exhausted_request_budget_returns_unsent_input_with_its_full_text() {
+    for follow_up in [false, true] {
+        let model = Model::new(vec![text("first answer")], Arc::default());
+        let mut cfg = config(&model, initial_history());
+        cfg.limits.max_model_steps = std::num::NonZeroU32::new(1);
+        let control = Arc::new(Control::default());
+        let run = handle(&control);
+        let full = format!("{}\nAttachment tail.", "材料".repeat(2_500));
+        let queued = SteeringMessage::new("unsent".into(), &full).unwrap();
+        if follow_up {
+            assert_eq!(run.follow_up(queued.clone()), InputAdmission::Accepted);
+        } else {
+            assert_eq!(
+                run.steer(SteeringMessage::new("first".into(), "first input").unwrap()),
+                InputAdmission::Accepted
+            );
+            assert_eq!(run.steer(queued.clone()), InputAdmission::Accepted);
+        }
+        let error = run_agent_loop(
+            cfg,
+            &Host,
+            Arc::new(EchoTool::new(true)),
+            &mut kivio_agent_sdk::agent::session::NoSessionPolicy,
+            &mut Default::default(),
+            &Events::default(),
+            run,
+        )
+        .await
+        .unwrap_err();
+        let AgentRunError::Failed { cause, partial } = error else {
+            panic!("expected the model step limit");
+        };
+        assert!(matches!(
+            cause,
+            AgentFailure::LimitExceeded {
+                limit: kivio_agent_sdk::agent::error::RunLimit::ModelSteps
+            }
+        ));
+        let pending = if follow_up {
+            partial.pending_follow_up
+        } else {
+            partial.pending_steering
+        };
+        assert_eq!(pending, [queued]);
+        assert_eq!(model.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            partial.history.context().last().unwrap().text_content(),
+            "first answer"
+        );
+    }
+}
+
 struct RejectInput;
 impl SessionPolicy for RejectInput {
     fn input<'a>(

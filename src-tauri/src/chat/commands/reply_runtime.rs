@@ -271,14 +271,27 @@ impl ReplyArm {
     }
 }
 
-/// 多模型臂运行后回收的结果。协调者据此把 assistant 消息合并进真正的会话并落盘。
-/// 单模型路径（`arm = None`）`message` 为 None（已在函数内自行落盘）。
+#[derive(Default)]
+pub(crate) struct RunCompaction {
+    pub(crate) boundaries: Vec<crate::chat::CompactionBoundaryRecord>,
+    pub(crate) summary: Option<crate::chat::ConversationContextSummary>,
+}
+
+impl RunCompaction {
+    pub(super) fn apply(self, conversation: &mut crate::chat::Conversation) {
+        super::context::apply_run_compaction(conversation, self.boundaries, self.summary);
+    }
+}
+
 pub(crate) struct ReplyHistoryCommit {
+    pub(crate) compaction: RunCompaction,
     pub(crate) history: SessionHistory,
     pub(crate) source_anchor: Option<EntryId>,
     pub(crate) branch_id: String,
 }
 
+/// 多模型臂运行后回收的结果。协调者据此把 assistant 消息合并进真正的会话并落盘。
+/// 单模型路径（`arm = None`）`message` 为 None（已在函数内自行落盘）。
 pub(super) struct ArmReplyOutcome {
     pub(super) message: Option<ChatMessage>,
     pub(super) history: Option<ReplyHistoryCommit>,

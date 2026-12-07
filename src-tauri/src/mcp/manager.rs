@@ -479,6 +479,7 @@ impl<'a> McpManager<'a> {
         name: &str,
         arguments: Value,
         control: Option<&AgentRunHandle>,
+        progress: Option<&crate::chat::agent::execute::ToolProgress>,
     ) -> Result<McpToolCallResult, String> {
         if control.is_some_and(|control| !control.active()) {
             return Err("MCP tool call cancelled before dispatch".into());
@@ -515,12 +516,20 @@ impl<'a> McpManager<'a> {
             return Err("MCP transport unavailable".to_string());
         };
 
+        let report = |output| {
+            if let Some(progress) = progress {
+                progress.report_output(output);
+            }
+        };
+        let on_progress = progress.map(|_| &report as &(dyn Fn(String) + Sync));
+        let deadline = Instant::now() + timeout_dur;
         let first = service
-            .call_tool(
+            .call_tool_with_progress(
                 name,
                 arguments.clone(),
                 timeout_dur,
                 wait_cancelled(control),
+                on_progress,
             )
             .await;
         let result = match first {
@@ -528,7 +537,10 @@ impl<'a> McpManager<'a> {
             Err(failure) => {
                 // Only a failed send proves the remote tool did not execute.
                 let oauth = conn::is_oauth_error(&failure.message);
-                if !failure.replay_safe || control.is_some_and(|control| !control.active()) {
+                if !failure.replay_safe
+                    || Instant::now() >= deadline
+                    || control.is_some_and(|control| !control.active())
+                {
                     Err(failure.message)
                 } else {
                     let retry_server = if oauth {
@@ -549,12 +561,16 @@ impl<'a> McpManager<'a> {
                         .map_err(|error| {
                             format!("{} (reconnect also failed: {error})", failure.message)
                         })?;
+                    let remaining = deadline
+                        .checked_duration_since(Instant::now())
+                        .ok_or("MCP request timed out before sending")?;
                     retry_service
-                        .call_tool(
+                        .call_tool_with_progress(
                             name,
                             arguments,
-                            self.mcp_tool_timeout(),
+                            remaining,
                             wait_cancelled(control),
+                            on_progress,
                         )
                         .await
                         .map(Into::into)

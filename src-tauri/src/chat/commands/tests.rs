@@ -3015,6 +3015,7 @@ fn canonical_reply_commit_rejects_changed_branch_and_allows_metadata_updates() {
         test_conversation_with_messages(vec![test_chat_message("user", "user", "question", 1)]);
     crate::chat::session_history::ensure_migrated(&mut conversation).unwrap();
     let commit = super::reply_runtime::ReplyHistoryCommit {
+        compaction: Default::default(),
         history: crate::chat::session_history::history(&conversation).unwrap(),
         source_anchor: conversation
             .builtin_history

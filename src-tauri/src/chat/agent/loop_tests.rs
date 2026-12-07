@@ -192,7 +192,12 @@ impl AgentHost for TestHost {
                     .lock()
                     .unwrap()
                     .push(export_history(history.context()));
-                if self.fail_compaction_checkpoint {
+                if self.fail_compaction_checkpoint
+                    && history.active_path().last().is_some_and(|entry| matches!(
+                        entry.kind,
+                        kivio_agent_sdk::agent::SessionEntryKind::Compaction { .. }
+                    ))
+                {
                     return Err("checkpoint persistence failed".into());
                 }
             }
@@ -522,7 +527,8 @@ impl ToolExecutor for RecordingExecutor {
                             "content": [{"type": "image_url", "image_url": {
                                 "url": "data:image/png;base64,aGVsbG8="
                             }}]
-                        })]
+                        })
+                        .into()]
                     } else {
                         Vec::new()
                     },
@@ -548,10 +554,7 @@ impl ToolExecutor for PreviewFeedbackExecutor {
         _arguments: Value,
     ) -> super::super::execute::ToolExecutorFuture<'a> {
         Box::pin(async move {
-            let native_ctx = crate::mcp::registry::NativeToolContext::from_execution(
-                ctx,
-                progress.control.clone(),
-            );
+            let native_ctx = crate::mcp::registry::NativeToolContext::from_execution(ctx, progress);
             let mut result = crate::mcp::result::parse_tool_result(serde_json::json!({
                 "content": [
                     {"type": "text", "text": "Preview captured."},
@@ -861,13 +864,13 @@ pub(crate) fn test_run_config<'a>(state: &'a AppState, base_url: &str) -> AgentR
 /// 满足 compaction 质量兜底 `MIN_SUMMARY_CHARS`。L2 摘要 mock 用它返回达标摘要。
 fn long_summary_sse(prefix: &str) -> String {
     let pad = "细节填充".repeat(60);
-    format!(r#"{{"choices":[{{"delta":{{"content":"{prefix}{pad}"}}}}]}}"#)
+    format!(r#"{{"choices":[{{"delta":{{"content":"{prefix}{pad}"}},"finish_reason":"stop"}}]}}"#)
 }
 
 /// 同上，但 content 包在 `<summary>...</summary>` 内（验证 extract_summary_text 抽签）。
 fn long_summary_sse_tagged(prefix: &str) -> String {
     let pad = "细节填充".repeat(60);
-    format!(r#"{{"choices":[{{"delta":{{"content":"<summary>\n{prefix}{pad}\n</summary>"}}}}]}}"#)
+    format!(r#"{{"choices":[{{"delta":{{"content":"<summary>\n{prefix}{pad}\n</summary>"}},"finish_reason":"stop"}}]}}"#)
 }
 
 /// A complete archived group exceeding the recent-history budget.
@@ -1071,10 +1074,7 @@ async fn tool_round_passes_parent_plan_and_mcp_authority_to_native_dispatch() {
             _: Value,
         ) -> super::super::execute::ToolExecutorFuture<'a> {
             Box::pin(async move {
-                let native = crate::mcp::registry::NativeToolContext::from_execution(
-                    ctx,
-                    progress.control.clone(),
-                );
+                let native = crate::mcp::registry::NativeToolContext::from_execution(ctx, progress);
                 assert_eq!(
                     native.plan_state.mode,
                     crate::chat::types::AgentPlanMode::Plan
@@ -2661,10 +2661,7 @@ async fn run_loop_l2_compacts_old_history_keeps_current_round_raw() {
         // 2) 压缩后的规划请求 → 发起一次 read 工具调用。
         MockResponse::Sse(planning_tool_call_sse_events()),
         // 3) 合成请求 → 最终回答。
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"总结完成，工具输出已分析。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("总结完成，工具输出已分析。"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -2764,10 +2761,7 @@ async fn run_loop_compaction_snapshot_excludes_system_prompt() {
             "[DONE]".to_string(),
         ]),
         MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"读取文件后的回答。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("读取文件后的回答。"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -2826,10 +2820,7 @@ async fn run_loop_usage_anchor_triggers_compaction_when_estimate_below_budget() 
             "[DONE]".to_string(),
         ]),
         // 2) 压缩后的规划请求直接给最终答案（无工具）结束循环。
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"已按锚点压缩后作答。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("已按锚点压缩后作答。"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -2874,10 +2865,7 @@ async fn run_loop_usage_anchor_triggers_compaction_when_estimate_below_budget() 
 async fn run_loop_no_anchor_skips_compaction_when_estimate_below_budget() {
     let server = MockModelServer::start(vec![
         // 无压缩：首个请求即规划，直接给最终答案。
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"无需压缩直接作答。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("无需压缩直接作答。"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -2917,10 +2905,7 @@ async fn run_loop_no_anchor_skips_compaction_when_estimate_below_budget() {
 async fn run_loop_without_usage_does_not_publish_local_estimates() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"done"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("done"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -2940,13 +2925,13 @@ async fn run_loop_reports_last_request_occupancy_and_weighted_cache_without_accu
     let server = MockModelServer::start(vec![
         // 第 1 轮：调一次工具。
         MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}]}"#.to_string(),
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]},"finish_reason":"tool_calls"}]}"#.to_string(),
             r#"{"choices":[],"usage":{"prompt_tokens":30000,"completion_tokens":1000,"total_tokens":31000,"prompt_tokens_details":{"cached_tokens":27000}}}"#.into(),
             "[DONE]".to_string(),
         ]),
         // 第 2 轮：给最终答案收尾。
         MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"读完了。"}}]}"#.to_string(),
+            r#"{"choices":[{"delta":{"content":"读完了。"},"finish_reason":"stop"}]}"#.to_string(),
             r#"{"choices":[],"usage":{"prompt_tokens":29000,"completion_tokens":3000,"total_tokens":32000,"prompt_tokens_details":{"cached_tokens":26000}}}"#.into(),
             "[DONE]".to_string(),
         ]),
@@ -2999,10 +2984,7 @@ async fn run_loop_persists_partial_assistant_after_completed_tool_round() {
         // this round returns Continue, so the checkpoint fires.
         MockResponse::Sse(planning_tool_call_sse_events()),
         // Round 2 planning: a natural final answer (no tools) ends the loop.
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"完成。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("完成。"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -3108,10 +3090,7 @@ async fn task_call_is_checkpointed_before_execution_without_an_unanswered_provid
             r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#.into(),
             "[DONE]".into(),
         ]),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"Finished"}}]}"#.into(),
-            "[DONE]".into(),
-        ]),
+        final_answer_sse("Finished"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -3138,10 +3117,7 @@ async fn run_loop_steering_injects_user_message_and_emits_card() {
         // Round 1：一次 read 工具调用（跑完 → Continue，进第二轮）。
         MockResponse::Sse(planning_tool_call_sse_events()),
         // Round 2：终答。这一次的请求体里应当已经带上插话。
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"改用 rg 重跑了。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("改用 rg 重跑了。"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -3223,10 +3199,7 @@ async fn run_loop_steering_delivers_one_message_per_round() {
         // Round 1：工具调用（此前注入了第 1 条插话）。
         MockResponse::Sse(planning_tool_call_sse_events()),
         // Round 2：终答（此前注入了第 2 条插话）。
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"两条都照办。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("两条都照办。"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -3286,16 +3259,10 @@ async fn run_loop_final_answer_with_pending_steering_continues() {
                     "顺便把 README 也更新",
                 )
                 .expect("non-blank")]);
-            MockResponse::Sse(vec![
-                r#"{"choices":[{"delta":{"content":"先答一版。"}}]}"#.to_string(),
-                "[DONE]".to_string(),
-            ])
+            final_answer_sse("先答一版。")
         })),
         // Round 2：带着插话续答。
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"补充完毕。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("补充完毕。"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -3347,12 +3314,12 @@ async fn run_loop_final_injections_continue_and_preserve_delivery_ownership() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
         MockResponse::Sse(vec![
-            serde_json::json!({"choices":[{"delta":{"content":"intermediate answer"}}]})
+            serde_json::json!({"choices":[{"delta":{"content":"intermediate answer"},"finish_reason":"stop"}]})
                 .to_string(),
             "[DONE]".into(),
         ]),
         MockResponse::Sse(vec![
-            serde_json::json!({"choices":[{"delta":{"content":"another candidate"}}]}).to_string(),
+            serde_json::json!({"choices":[{"delta":{"content":"another candidate"},"finish_reason":"stop"}]}).to_string(),
             "[DONE]".into(),
         ]),
         final_answer_sse("final answer"),
@@ -3449,10 +3416,7 @@ async fn recovery_followed_by_success_drops_stale_degraded_card() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
         MockResponse::Status(400, r#"{"error":"temporary failure"}"#.into()),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"final answer"}}]}"#.into(),
-            "[DONE]".into(),
-        ]),
+        final_answer_sse("final answer"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -3487,8 +3451,8 @@ async fn recovery_followed_by_success_drops_stale_degraded_card() {
 #[tokio::test]
 async fn run_loop_empty_planning_response_fails_without_executing_tools() {
     let server = MockModelServer::start(vec![
-        MockResponse::Sse(vec!["[DONE]".into()]),
-        MockResponse::Sse(vec!["[DONE]".into()]),
+        final_answer_sse(""),
+        final_answer_sse(""),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -3508,14 +3472,8 @@ async fn run_loop_empty_planning_response_fails_without_executing_tools() {
 #[tokio::test]
 async fn run_loop_final_answer_with_pending_follow_up_continues() {
     let server = MockModelServer::start(vec![
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"先答一版。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"补充完毕。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("先答一版。"),
+        final_answer_sse("补充完毕。"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -3555,14 +3513,8 @@ async fn run_loop_final_answer_with_pending_follow_up_continues() {
 async fn run_loop_follow_up_waits_until_final_answer() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"文件看过了。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"README 也改了。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("文件看过了。"),
+        final_answer_sse("README 也改了。"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -3689,10 +3641,7 @@ async fn run_loop_length_truncated_tool_calls_fail_whole_batch() {
             "[DONE]".to_string(),
         ]),
         // Round 2：模型收到整批错误后正常收尾。
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"重发完成。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("重发完成。"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -3739,10 +3688,7 @@ async fn run_loop_length_truncated_tool_calls_fail_whole_batch() {
 async fn run_loop_rejects_compaction_when_retained_images_exceed_request_budget() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(vec![long_summary_sse("SUMMARY_MARKER"), "[DONE]".into()]),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"继续处理保留图片。"}}]}"#.into(),
-            "[DONE]".into(),
-        ]),
+        final_answer_sse("继续处理保留图片。"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -3803,10 +3749,7 @@ async fn run_loop_layer2_replaces_old_history_with_summary() {
             "[DONE]".to_string(),
         ]),
         // 2) 压缩后的规划请求 → 直接给出最终回答（无工具调用）。
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"基于摘要继续完成任务。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("基于摘要继续完成任务。"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -3902,10 +3845,7 @@ async fn run_loop_compaction_summary_streams_on_streaming_only_provider() {
             "[DONE]".to_string(),
         ]),
         // 2) 压缩后的规划请求 → 直接给出最终回答（无工具调用）。
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"流式摘要后继续完成任务。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("流式摘要后继续完成任务。"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -3988,7 +3928,7 @@ fn summary_auth_failure() -> MockResponse {
 
 fn final_answer_sse(text: &str) -> MockResponse {
     MockResponse::Sse(vec![
-        serde_json::json!({"choices":[{"delta":{"content":text}}]}).to_string(),
+        serde_json::json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]}).to_string(),
         "[DONE]".to_string(),
     ])
 }
@@ -4055,14 +3995,23 @@ async fn compaction_checkpoints_old_history_and_keeps_concurrent_input() {
         });
         let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default())).await;
         let checkpoints = host.compaction_checkpoints.lock().unwrap();
-        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints.len(), 2);
         assert_eq!(checkpoints[0], old);
+        assert!(checkpoints[1]
+            .iter()
+            .any(|m| m.to_string().contains("CHECKPOINT_SUMMARY")));
         if fail {
             assert!(result
                 .err()
                 .unwrap()
                 .contains("checkpoint persistence failed"));
             assert_eq!(server.captured_bodies().len(), 1);
+            assert!(!host
+                .compaction_phases
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|phase| phase == "completed"));
         } else {
             let result = result.unwrap();
             assert!(!server.captured_bodies()[1].contains("arrived during compaction"));
@@ -4185,10 +4134,7 @@ async fn run_loop_skips_compaction_without_enough_history() {
 async fn run_loop_under_budget_sends_messages_untouched() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"done"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("done"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -4219,7 +4165,7 @@ async fn run_loop_stream_synthesis_empty_output_uses_fallback_and_completes() {
         MockResponse::Sse(planning_tool_call_sse_events()),
         // Exercise the surviving no-tools fallback after provider capability rejection.
         MockResponse::Status(400, r#"{"error":"tools not supported"}"#.into()),
-        MockResponse::Sse(vec!["[DONE]".to_string()]),
+        final_answer_sse(""),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -4364,7 +4310,7 @@ async fn run_loop_overflow_recovery_compacts_and_retries_success() {
     // Planning, capability rejection, failed synthesis, compaction summary, retry.
     assert_eq!(server.captured_bodies().len(), 5);
     let checkpoints = host.compaction_checkpoints.lock().unwrap();
-    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints.len(), 2);
     assert!(checkpoints[0].iter().any(|message| message["content"]
         .as_str()
         .is_some_and(|text| text.contains("earlier answer"))));
@@ -4894,10 +4840,7 @@ impl crate::chat::tool_runtime::ApplicationHost for HookedHost {
 async fn hook_events_pair_up_on_the_tool_round_path() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"好了"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("好了"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -4919,10 +4862,7 @@ async fn hook_events_pair_up_on_the_tool_round_path() {
 /// 无工具会话：整段跳过工具循环，此前一个 turn/message 事件都不发（回归守卫）。
 #[tokio::test]
 async fn hook_events_pair_up_on_the_no_tools_path() {
-    let server = MockModelServer::start(vec![MockResponse::Sse(vec![
-        r#"{"choices":[{"delta":{"content":"直接回答"}}]}"#.to_string(),
-        "[DONE]".to_string(),
-    ])]);
+    let server = MockModelServer::start(vec![final_answer_sse("直接回答")]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     config.tools = Vec::new();
@@ -5006,10 +4946,7 @@ async fn cancelling_during_synthesis_still_cancels_hooks() {
 async fn a_successful_run_never_cancels_hooks() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"好了"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("好了"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -5036,14 +4973,11 @@ async fn a_successful_run_never_cancels_hooks() {
 #[tokio::test]
 async fn video_analysis_runs_only_when_the_main_model_calls_the_tool() {
     for calls_video in [false, true] {
-        let final_answer = MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"Answer from the available context."}}]}"#.into(),
-            "[DONE]".into(),
-        ]);
+        let final_answer = final_answer_sse("Answer from the available context.");
         let mut responses = Vec::new();
         if calls_video {
             responses.push(MockResponse::Sse(vec![
-                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_video","type":"function","function":{"name":"mixer_video_analysis","arguments":"{\"question\":\"What happens in the clip?\"}"}}]}}]}"#.into(),
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_video","type":"function","function":{"name":"mixer_video_analysis","arguments":"{\"question\":\"What happens in the clip?\"}"}}]},"finish_reason":"tool_calls"}]}"#.into(),
                 "[DONE]".into(),
             ]));
         }
@@ -5075,10 +5009,7 @@ async fn video_analysis_runs_only_when_the_main_model_calls_the_tool() {
 
 #[tokio::test]
 async fn run_loop_smoke_plain_answer_completes() {
-    let server = MockModelServer::start(vec![MockResponse::Sse(vec![
-        r#"{"choices":[{"delta":{"content":"你好，我是 Kivio。"}}]}"#.to_string(),
-        "[DONE]".to_string(),
-    ])]);
+    let server = MockModelServer::start(vec![final_answer_sse("你好，我是 Kivio。")]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
     config.tools = Vec::new();
@@ -5100,10 +5031,7 @@ async fn run_loop_smoke_plain_answer_completes() {
 async fn run_loop_smoke_tool_then_final_answer_round_trips() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"文件内容已读完。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("文件内容已读完。"),
     ]);
     let state = test_app_state();
     let config = test_run_config(&state, &server.base_url);
@@ -5145,8 +5073,8 @@ async fn run_loop_smoke_tool_then_final_answer_round_trips() {
 #[tokio::test]
 async fn collaboration_preserves_parent_answer_without_text_grading() {
     let server = MockModelServer::start(vec![
-        MockResponse::Sse(vec![r#"{"choices":[{"delta":{"content":"两边的报告都回来了。我先核一下最关键的几行，再给你结论。"}}]}"#.into(), "[DONE]".into()]),
-        MockResponse::Sse(vec![r#"{"choices":[{"delta":{"content":"综合结论：聊天流程与权限控制均缺少取消后的清理确认。"}}]}"#.into(), "[DONE]".into()]),
+        final_answer_sse("两边的报告都回来了。我先核一下最关键的几行，再给你结论。"),
+        final_answer_sse("综合结论：聊天流程与权限控制均缺少取消后的清理确认。"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -5174,7 +5102,7 @@ async fn collaboration_returns_each_parent_answer_directly() {
         ("我先核对，再给你结论。", 1, true),
     ] {
         let events = vec![
-            serde_json::json!({"choices":[{"delta":{"content":answer}}]}).to_string(),
+            serde_json::json!({"choices":[{"delta":{"content":answer},"finish_reason":"stop"}]}).to_string(),
             "[DONE]".into(),
         ];
         let server = MockModelServer::start(vec![
@@ -5437,10 +5365,7 @@ async fn zcode_planning_overflow_forces_compaction_below_threshold() {
             long_summary_sse_tagged("task handoff"),
             "[DONE]".into(),
         ]),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"resumed successfully"}}]}"#.into(),
-            "[DONE]".into(),
-        ]),
+        final_answer_sse("resumed successfully"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -5803,10 +5728,7 @@ async fn compaction_fix_overflow_finish_exhaustion_preserves_original_history() 
 #[tokio::test]
 async fn todo_list_missing_from_history_is_restated_once_at_the_end() {
     let response = || {
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"继续推进。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ])
+        final_answer_sse("继续推进。")
     };
     let server = MockModelServer::start(vec![response(), response()]);
     let state = test_app_state();
@@ -5888,10 +5810,7 @@ async fn queued_follow_ups_without_tool_calls_keep_periodic_todo_reminders() {
     let server = MockModelServer::start(
         (0..12)
             .map(|_| {
-                MockResponse::Sse(vec![
-                    r#"{"choices":[{"delta":{"content":"answer"}}]}"#.to_string(),
-                    "[DONE]".to_string(),
-                ])
+                final_answer_sse("answer")
             })
             .collect(),
     );
@@ -5939,14 +5858,8 @@ async fn queued_follow_ups_without_tool_calls_keep_periodic_todo_reminders() {
 async fn open_todos_at_the_final_answer_get_one_closing_reminder() {
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"改好了。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"还剩测试没跑。"}}]}"#.to_string(),
-            "[DONE]".to_string(),
-        ]),
+        final_answer_sse("改好了。"),
+        final_answer_sse("还剩测试没跑。"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -6031,10 +5944,7 @@ async fn automatic_compaction_uses_configured_summary_model_and_resumes_chat_mod
         long_summary_sse_tagged("CONFIGURED_SUMMARY"),
         "[DONE]".into(),
     ])]);
-    let chat_server = MockModelServer::start(vec![MockResponse::Sse(vec![
-        r#"{"choices":[{"delta":{"content":"resumed"}}]}"#.into(),
-        "[DONE]".into(),
-    ])]);
+    let chat_server = MockModelServer::start(vec![final_answer_sse("resumed")]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &chat_server.base_url);
     let mut summary_provider = test_provider(&summary_server.base_url);
@@ -6067,7 +5977,7 @@ async fn automatic_compaction_uses_configured_summary_model_and_resumes_chat_mod
 #[tokio::test]
 async fn manual_compaction_skips_expansion_without_replacing_history() {
     let server = MockModelServer::start(vec![MockResponse::Sse(vec![
-        serde_json::json!({"choices":[{"delta":{"content":format!("<summary>{}</summary>", "x".repeat(250_000))}}]}).to_string(),
+        serde_json::json!({"choices":[{"delta":{"content":format!("<summary>{}</summary>", "x".repeat(250_000))},"finish_reason":"stop"}]}).to_string(),
         "[DONE]".into(),
     ])]);
     let state = test_app_state();
@@ -6098,10 +6008,7 @@ async fn automatic_compaction_rejects_insufficient_headroom() {
             long_summary_sse_tagged("REJECTED_SUMMARY"),
             "[DONE]".into(),
         ]),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"original history retained"}}]}"#.into(),
-            "[DONE]".into(),
-        ]),
+        final_answer_sse("original history retained"),
     ]);
     let state = test_app_state();
     let mut config = test_run_config(&state, &server.base_url);
@@ -7516,7 +7423,7 @@ fn visible_tool_segment_calls(
 async fn sdk04_stopped_stream_does_not_accept_provider_aggregate() {
     let server = MockModelServer::start(vec![MockResponse::Sse(vec![
         r#"{"choices":[{"delta":{"content":"accepted"}}]}"#.into(),
-        r#"{"choices":[{"delta":{"content":"LATE_TAIL"}}]}"#.into(),
+        r#"{"choices":[{"delta":{"content":"LATE_TAIL"},"finish_reason":"stop"}]}"#.into(),
         "[DONE]".into(),
     ])]);
     let state = test_app_state();
@@ -7761,10 +7668,7 @@ async fn core_without_product_session_completes_a_model_tool_round_trip() {
     }
     let server = MockModelServer::start(vec![
         MockResponse::Sse(planning_tool_call_sse_events()),
-        MockResponse::Sse(vec![
-            r#"{"choices":[{"delta":{"content":"core complete"}}]}"#.into(),
-            "[DONE]".into(),
-        ]),
+        final_answer_sse("core complete"),
     ]);
     let state = test_app_state();
     let provider = test_provider(&server.base_url);
@@ -7904,4 +7808,54 @@ async fn core_completion_closes_handle_before_application_releases_capacity() {
     assert!(!runtime.try_reserve_send("conversation", "next"));
     runtime.finish_reply_generation("conversation", "run", generation);
     assert!(runtime.try_reserve_send("conversation", "next"));
+}
+
+#[tokio::test]
+async fn failed_chat_stream_retains_only_the_final_attempt_as_partial_text() {
+    use crate::chat::session_policy::ApplicationRunError;
+
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(vec![serde_json::json!({"choices":[{"delta":{"content":"first draft"},"finish_reason":"network_error"}]}).to_string()]),
+        MockResponse::Sse(vec![serde_json::json!({"choices":[{"delta":{"content":"unfinished reply","tool_calls":[{"index":0,"id":"uncertain","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"content_filter"}]}).to_string()]),
+    ]);
+    let state = test_app_state();
+    let mut config = test_run_config(&state, &server.base_url).into_application();
+    config.retry_attempts = 2;
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
+    let control = AgentRunHandle::new(
+        AgentRunIdentity {
+            conversation_id: "conversation",
+            run_id: "run",
+            message_id: "message",
+            generation: 1,
+        },
+        host.clone(),
+    );
+    let ApplicationRunError::Failed { cause, partial } = crate::chat::session_policy::run_session(
+        Box::new(config),
+        host.clone(),
+        executor.clone(),
+        host.as_ref(),
+        control,
+    )
+    .await
+    .unwrap_err() else {
+        panic!("expected typed failure")
+    };
+    assert!(
+        matches!(cause, kivio_agent_sdk::agent::AgentFailure::Model { ref source, .. } if source.provider_code.as_deref() == Some("content_filter"))
+    );
+    assert_eq!(partial.content, "unfinished reply");
+    assert_eq!(
+        partial
+            .segments
+            .iter()
+            .filter_map(|part| part.text.as_deref())
+            .collect::<Vec<_>>(),
+        vec!["unfinished reply"]
+    );
+    assert!(partial.api_messages.is_empty());
+    assert!(executor.events().is_empty());
+    assert_eq!(server.captured_bodies().len(), 2);
 }

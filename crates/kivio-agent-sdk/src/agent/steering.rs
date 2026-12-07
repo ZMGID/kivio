@@ -13,7 +13,8 @@ use super::history::RuntimeMessage;
 use super::loop_::{LoopEnv, RunState};
 use crate::model::ModelRole;
 
-/// Maximum Unicode character count retained by `SteeringMessage::new`.
+/// Former steering limit, retained for clients with their own input limits.
+#[deprecated(note = "SteeringMessage now retains the full input")]
 pub const MAX_STEER_CHARS: usize = 4000;
 
 /// Queued user input. Its host-supplied ID is preserved in `ContentKind::Input`
@@ -25,18 +26,16 @@ pub struct SteeringMessage {
 }
 
 impl SteeringMessage {
-    /// 规范化：trim + 截断。文本为空则 None（空插话没有意义，也不该占一张卡）。
+    /// Trim surrounding whitespace and reject empty input.
     pub fn new(id: String, text: &str) -> Option<Self> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return None;
         }
-        let text = if trimmed.chars().count() > MAX_STEER_CHARS {
-            trimmed.chars().take(MAX_STEER_CHARS).collect()
-        } else {
-            trimmed.to_string()
-        };
-        Some(Self { id, text })
+        Some(Self {
+            id,
+            text: trimmed.to_owned(),
+        })
     }
 }
 
@@ -56,6 +55,7 @@ pub(crate) async fn inject_steering_messages(
     let Some(message) = state.pending_steering.front().cloned() else {
         return Ok(false);
     };
+    super::loop_::check_model_budget(env, state)?;
     apply_prompt_hooks(env, state, &message.text, session).await?;
     if !env.host.control.active() {
         return Ok(false);
@@ -100,6 +100,7 @@ pub(crate) async fn inject_follow_up_messages(
     let Some(message) = state.pending_follow_up.front().cloned() else {
         return Ok(());
     };
+    super::loop_::check_model_budget(env, state)?;
     apply_prompt_hooks(env, state, &message.text, session).await?;
     if !env.host.control.active() {
         return Ok(());
@@ -171,9 +172,5 @@ mod tests {
         assert!(SteeringMessage::new("a".into(), "   \n ").is_none());
         let message = SteeringMessage::new("a".into(), "  改用 rg  ").expect("non-blank");
         assert_eq!(message.text, "改用 rg");
-        // 截断按字符数（不是字节），CJK 不会被切半个字。
-        let long = "字".repeat(MAX_STEER_CHARS + 10);
-        let clipped = SteeringMessage::new("b".into(), &long).expect("non-blank");
-        assert_eq!(clipped.text.chars().count(), MAX_STEER_CHARS);
     }
 }

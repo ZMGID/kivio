@@ -152,13 +152,16 @@ pub(super) async fn run_reply_fan_out(
                     let message_id = message.id.clone();
                     upsert_assistant_message(latest, message);
                     if let Some(history) = history {
-                        commit_reply_history(
+                        let compaction = commit_reply_history(
                             app,
                             latest,
                             &message_id,
                             history,
                             message_id == selected_id,
                         )?;
+                        if message_id == selected_id {
+                            compaction.apply(latest);
+                        }
                     }
                 }
                 latest.select_group_answer(group_id.to_string(), selected_id);

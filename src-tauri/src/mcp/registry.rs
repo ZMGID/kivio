@@ -22,6 +22,7 @@ use super::types::{
 pub struct NativeToolContext<'a> {
     pub run_tools: &'a [ChatToolDefinition],
     pub control: Option<crate::chat::agent::control::AgentRunHandle>,
+    pub progress: Option<crate::chat::agent::execute::ToolProgress>,
     pub conversation_id: String,
     pub message_id: String,
     pub provider: &'a crate::settings::ModelProvider,
@@ -50,11 +51,12 @@ pub struct NativeToolContext<'a> {
 impl<'a> NativeToolContext<'a> {
     pub(crate) fn from_execution(
         ctx: &crate::chat::tool_runtime::ToolExecutionContext<'a>,
-        control: crate::chat::agent::control::AgentRunHandle,
+        progress: &crate::chat::agent::execute::ToolProgress,
     ) -> Self {
         Self {
             run_tools: ctx.run_tools,
-            control: Some(control),
+            control: Some(progress.control.clone()),
+            progress: Some(progress.clone()),
             conversation_id: ctx.tool_conversation_id.to_string(),
             message_id: ctx.message_id.to_string(),
             provider: ctx.provider,
@@ -1096,12 +1098,14 @@ pub async fn call_tool(
         .ok_or_else(|| "MCP server is disabled or missing".to_string())?;
     // 走持久连接池：复用长连接、liveness 探活 + 透明重连、按 server_id 隔离。
     let mut result = state
+        .mcp_manager()
         .mcp_call_tool(
             Some(app),
             &server,
             &tool.name,
             arguments.clone(),
             native_ctx.as_ref().and_then(|ctx| ctx.control.as_ref()),
+            native_ctx.as_ref().and_then(|ctx| ctx.progress.as_ref()),
         )
         .await?;
     // R1：MCP 工具结果里的图片 artifact 直达模型——vision 主模型直喂原图，
@@ -1891,6 +1895,7 @@ mod tests {
             let native = NativeToolContext {
                 run_tools: &[],
                 control: None,
+                progress: None,
                 conversation_id: "resource-owner".into(),
                 message_id: "message".into(),
                 provider: &provider,

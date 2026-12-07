@@ -1434,10 +1434,8 @@ impl ToolExecutor for Executor {
                         ..Default::default()
                     });
                 }
-                let native_ctx = crate::mcp::registry::NativeToolContext::from_execution(
-                    ctx,
-                    progress.control.clone(),
-                );
+                let native_ctx =
+                    crate::mcp::registry::NativeToolContext::from_execution(ctx, progress);
                 crate::mcp::registry::call_tool(
                     &self.app,
                     &self.app.state::<AppState>(),

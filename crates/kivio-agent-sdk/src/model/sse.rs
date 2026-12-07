@@ -4,6 +4,7 @@
 //! required by the event-stream protocol; it must not commit a partial model reply.
 
 use super::{ModelError, ModelErrorKind};
+pub(super) const USAGE_TAIL_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 const MAX_PENDING_EVENT_BYTES: usize = 64 * 1024 * 1024;
 pub struct SseDecoder {
     limit: usize,
@@ -25,6 +26,33 @@ impl Default for SseDecoder {
     }
 }
 impl SseDecoder {
+    /// After the answer is committed, only drain optional accounting until its fixed deadline.
+    pub(super) async fn next_events(
+        &mut self,
+        response: &mut reqwest::Response,
+        usage_deadline: Option<tokio::time::Instant>,
+        label: &str,
+    ) -> Result<Option<Vec<String>>, ModelError> {
+        let chunk = match usage_deadline {
+            Some(deadline) if tokio::time::Instant::now() >= deadline => return Ok(None),
+            Some(deadline) => match tokio::time::timeout_at(deadline, response.chunk()).await {
+                Ok(Ok(chunk)) => chunk,
+                _ => return Ok(None),
+            },
+            None => response
+                .chunk()
+                .await
+                .map_err(|err| super::stream_read_error(label, &err))?,
+        };
+        match chunk {
+            Some(bytes) => match self.push(&bytes) {
+                Err(_) if usage_deadline.is_some() => Ok(None),
+                events => events.map(Some),
+            },
+            None => Ok(None),
+        }
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, ModelError> {
         let mut events = Vec::new();
         for &byte in chunk {

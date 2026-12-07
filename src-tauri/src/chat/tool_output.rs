@@ -6,7 +6,7 @@ use super::{
     model::{model_messages_from_openai_messages, ModelRole},
     tools::ToolOutput,
 };
-use crate::mcp::types::{ChatToolArtifact, ChatToolDefinition, McpToolCallResult};
+use crate::mcp::types::{ChatToolArtifact, ChatToolDefinition, McpToolCallResult, ToolFollowUp};
 
 pub(crate) async fn prepare(
     app: &AppHandle,
@@ -29,13 +29,30 @@ pub(crate) fn from_mcp(
     if !output.is_error && tool.name == "present_artifacts" {
         complete_artifact_presentation(&mut output);
     }
-    let content = tool_content_with_structured_output(&output, &tool.source);
+    let mut content = tool_content_with_structured_output(&output, &tool.source);
+    if let Some(server_id) = tool.server_id.as_deref().filter(|_| tool.source == "mcp") {
+        if let Some(blocks) = output.raw["content"].as_array() {
+            for uri in blocks
+                .iter()
+                .filter(|block| block["type"] == "resource_link")
+                .filter_map(|block| block["uri"].as_str())
+                .filter(|uri| !uri.is_empty())
+            {
+                let path = super::runtime_injections::mcp::resource_path(server_id, uri);
+                content.push_str(&format!(
+                    "\nRead resource with read(path={}).",
+                    serde_json::json!(path)
+                ));
+            }
+        }
+    }
     let mut follow_up_messages = Vec::new();
-    for value in output
-        .follow_up_user_messages
-        .into_iter()
-        .filter(|_| !output.is_error)
-    {
+    for follow_up in output.follow_up_user_messages {
+        let value = match follow_up {
+            ToolFollowUp::ValidatedImages(value) => value,
+            ToolFollowUp::User(value) if !output.is_error => value,
+            ToolFollowUp::User(_) => continue,
+        };
         if value["role"] != "user" {
             return Err("Tool follow-up must be a user message".into());
         }
@@ -194,7 +211,7 @@ mod tests {
                 raw: serde_json::json!({"privateTransport":"not model content"}),
                 structured_content: Some(serde_json::json!({"reason":"denied"})),
                 follow_up_user_messages: vec![
-                    serde_json::json!({"role":"assistant","content":"ignored"}),
+                    serde_json::json!({"role":"assistant","content":"ignored"}).into(),
                 ],
                 ..Default::default()
             },

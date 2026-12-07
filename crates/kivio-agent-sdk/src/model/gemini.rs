@@ -445,30 +445,46 @@ pub async fn decode_gemini_stream(
     let mut tool_calls: Vec<PendingToolCall> = Vec::new();
     let mut replay = Vec::new();
     let mut finish_reason = None;
-    let mut usage: Option<ModelUsage> = None;
-    let mut saw_terminal = false;
+    let mut usage_metadata = serde_json::Map::new();
+    let mut usage_deadline = None;
     // 内置搜索引用：groundingMetadata 通常在末段 chunk，逐段合并兜底。
     let mut web_search: Option<BuiltinWebSearch> = None;
     // 模型生成的图片：逐 chunk 的 inlineData part 累积，finish 后并入 output。
     let mut images: Vec<GeneratedImageData> = Vec::new();
 
-    'stream: loop {
-        let chunk = response
-            .chunk()
-            .await
-            .map_err(|error| stream_read_error(label, &error))?;
-        let Some(chunk) = chunk else {
-            break;
-        };
-        for data in sse.push(&chunk)? {
+    'stream: while let Some(events) = sse
+        .next_events(&mut response, usage_deadline, label)
+        .await?
+    {
+        for data in events {
             let data = data.trim();
             if data.is_empty() {
                 continue;
+            }
+            if data == "[DONE]" && finish_reason.is_some() {
+                break 'stream;
             }
             let Ok(mut value) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
             value = unwrap_response(value, response_format);
+            if let Some(meta) = value["usageMetadata"].as_object() {
+                // Counts are cumulative snapshots; a later frame can supply just the output fields.
+                usage_metadata.extend(meta.clone());
+                let next_usage = gemini_usage(&usage_metadata);
+                if let Some(input_tokens) = next_usage.input_tokens {
+                    sink.emit(StreamPart::ContextUsage {
+                        input_tokens,
+                        output_tokens: next_usage.output_tokens.unwrap_or(0),
+                    })?;
+                }
+                if usage_deadline.is_some() && meta.contains_key("totalTokenCount") {
+                    break 'stream;
+                }
+            }
+            if usage_deadline.is_some() {
+                continue;
+            }
             if let Some(error) = gemini_terminal_error(&value) {
                 return Err(error);
             }
@@ -512,17 +528,7 @@ pub async fn decode_gemini_stream(
                 }
             }
             if let Some(reason) = gemini_finish_reason_str(&value) {
-                saw_terminal = true;
                 finish_reason = Some(reason);
-            }
-            if let Some(next_usage) = gemini_usage(&value) {
-                if let Some(input_tokens) = next_usage.input_tokens {
-                    sink.emit(StreamPart::ContextUsage {
-                        input_tokens,
-                        output_tokens: next_usage.output_tokens.unwrap_or(0),
-                    })?;
-                }
-                usage = Some(next_usage);
             }
             // 实时卡（任务 07-23）：grounding 通常在末段到达，实时性打折但答案前定位
             // 收益照拿；仅当本 chunk 真有新数据才发（避免空帧），随后并入累加值。
@@ -536,13 +542,13 @@ pub async fn decode_gemini_stream(
                 }
             }
             merge_gemini_web_search(&mut web_search, chunk_ws);
-            if saw_terminal {
-                break 'stream;
+            if finish_reason.is_some() {
+                usage_deadline = Some(tokio::time::Instant::now() + super::sse::USAGE_TAIL_WAIT);
             }
         }
     }
 
-    if !saw_terminal {
+    if finish_reason.is_none() {
         return Err(ModelError::stream_ended_early(label));
     }
     // 有工具调用则结束原因归一为 tool_calls（Gemini 常仍返回 STOP）。
@@ -551,6 +557,7 @@ pub async fn decode_gemini_stream(
         reason: finish_reason.clone(),
         full: full.clone(),
     })?;
+    let usage = (!usage_metadata.is_empty()).then(|| gemini_usage(&usage_metadata));
     let mut output = stream_output(full, reasoning_full, tool_calls, finish_reason, usage);
     output.web_search = web_search;
     output.images = images;
@@ -769,7 +776,8 @@ fn gemini_parts_from_message(
                 }
             }
             // OpenAI Responses 专属的原生推理项：其它协议不识别，回放时忽略。
-            MessagePart::XaiOutput { .. }
+            MessagePart::ResponsesMessages { .. }
+            | MessagePart::XaiOutput { .. }
             | MessagePart::ReasoningItem { .. }
             | MessagePart::ChatReasoning { .. }
             | MessagePart::AnthropicThinking { .. }
@@ -1017,7 +1025,7 @@ fn output_from_gemini_response(value: &Value, label: &str) -> Result<GenerateOut
     } else {
         Some(reasoning_parts.join(""))
     };
-    let usage = gemini_usage(value);
+    let usage = value["usageMetadata"].as_object().map(gemini_usage);
     Ok(GenerateOutput {
         text: content,
         reasoning,
@@ -1255,17 +1263,16 @@ fn normalize_finish_reason(reason: Option<&str>, has_tool_calls: bool) -> Finish
     if reason.eq_ignore_ascii_case("stop") {
         return FinishReason::new(FinishKind::Stop, reason);
     }
-    if reason == "MAX_TOKENS" {
+    if matches!(reason, "MAX_TOKENS" | "CONTINUATION") {
         return FinishReason::new(FinishKind::Length, reason);
     }
     let legacy = reason.to_ascii_lowercase();
     FinishReason::new(FinishReason::from_openai(&legacy).kind, reason).with_legacy_name(&legacy)
 }
 
-fn gemini_usage(value: &Value) -> Option<ModelUsage> {
-    let meta = value.get("usageMetadata")?;
+fn gemini_usage(meta: &serde_json::Map<String, Value>) -> ModelUsage {
     let get = |key: &str| meta.get(key).and_then(|v| v.as_u64());
-    Some(ModelUsage {
+    ModelUsage {
         input_tokens: get("promptTokenCount"),
         output_tokens: match (get("candidatesTokenCount"), get("thoughtsTokenCount")) {
             (None, None) => None,
@@ -1283,7 +1290,7 @@ fn gemini_usage(value: &Value) -> Option<ModelUsage> {
         // 内置 provider 路径：窗口来自 model_metadata，不由响应携带。
         context_window_tokens: None,
         context_tokens: None,
-    })
+    }
 }
 
 fn gemini_terminal_error(value: &Value) -> Option<ModelError> {
@@ -1293,7 +1300,7 @@ fn gemini_terminal_error(value: &Value) -> Option<ModelError> {
     let finish = gemini_finish_reason_str(value);
     let reason = blocked.or(finish
         .as_deref()
-        .filter(|reason| !matches!(*reason, "STOP" | "MAX_TOKENS")))?;
+        .filter(|reason| !matches!(*reason, "STOP" | "MAX_TOKENS" | "CONTINUATION")))?;
     let kind = if blocked.is_some()
         || matches!(
             reason,

@@ -193,11 +193,12 @@ impl ToolExecutor for RegisteredMcp {
             validate_arguments(&tool.model.input_schema, &arguments)?;
             let result = self
                 .client
-                .call_tool(
+                .call_tool_with_progress(
                     &self.raw_name,
                     arguments,
                     self.timeout,
                     progress.control.wait_inactive(),
+                    Some(&|output| progress.report_output(output)),
                 )
                 .await
                 .map_err(|error| error.message)?;

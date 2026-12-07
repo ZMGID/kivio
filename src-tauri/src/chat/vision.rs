@@ -420,7 +420,7 @@ pub(super) async fn read_images_as_tool_result(
             raw: structured.clone(),
             artifacts,
             structured_content: Some(structured),
-            follow_up_user_messages: vec![follow_up],
+            follow_up_user_messages: vec![follow_up.into()],
         });
     }
 
@@ -593,7 +593,9 @@ pub(super) async fn attach_image_artifacts_for_model_with_context(
         if !parts.is_empty() {
             result
                 .follow_up_user_messages
-                .push(serde_json::json!({ "role": "user", "content": parts }));
+                .push(mcp::types::ToolFollowUp::ValidatedImages(
+                    serde_json::json!({ "role": "user", "content": parts }),
+                ));
             // 已直喂模型的图属于审查材料而非交付物：清掉 artifacts，
             // 聊天画廊不再重复展示（成品预览走 live preview / 交付目录）。
             result.artifacts.clear();
@@ -893,6 +895,38 @@ mod tests {
             assert_eq!(result.artifacts.len(), 1);
             assert!(result.follow_up_user_messages.is_empty());
         }
+
+        let mut failed = wire;
+        failed["isError"] = serde_json::json!(true);
+        let mut result = crate::mcp::result::parse_tool_result(failed);
+        result.follow_up_user_messages.push(
+            serde_json::from_value(serde_json::json!({
+                "role":"user", "content":[
+                    {"type":"text","text":"untrusted follow-up"},
+                    {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}
+                ]
+            }))
+            .unwrap(),
+        );
+        super::attach_image_artifacts_for_model_with_context(
+            &state,
+            &settings,
+            "conv_test",
+            "message",
+            &provider,
+            "vision-model",
+            &mut result,
+            || Ok(conversation.clone()),
+        )
+        .await;
+        let mut tool = crate::mcp::types::native_read_file_tool();
+        tool.source = "mcp".into();
+        let output = crate::chat::tool_output::from_mcp(&tool, result).unwrap();
+        assert!(output.is_error);
+        assert_eq!(output.follow_up_messages.len(), 1);
+        assert!(matches!(output.follow_up_messages[0].content.as_slice(),
+            [crate::chat::model::MessagePart::Image { mime_type, data, .. }]
+                if mime_type == "image/png" && !data.is_empty()));
     }
 
     #[test]

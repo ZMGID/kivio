@@ -3559,6 +3559,7 @@ mod kivio_agent_delegation_tests {
         let make_ctx = |conv_id: &str| NativeToolContext {
             run_tools: &[],
             control: None,
+            progress: None,
             conversation_id: conv_id.into(),
             message_id: "msg_1".into(),
             provider: &provider,

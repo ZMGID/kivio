@@ -124,6 +124,17 @@ pub trait SessionPolicy: Send {
         Box::pin(async { Ok(ContextPreparation::default()) })
     }
 
+    /// Commit a validated compaction before installation and completion events. Policies
+    /// with presentation metadata may include it in the same durable checkpoint.
+    fn checkpoint_compaction<'a>(
+        &'a mut self,
+        history: &'a super::SessionHistory,
+        identity: super::events::AgentRunIdentity<'a>,
+        host: &'a dyn super::host::AgentHost,
+    ) -> PolicyFuture<'a, Result<(), String>> {
+        host.checkpoint_runtime(identity.conversation_id, identity.run_id, history, false)
+    }
+
     fn context_applied<'a>(
         &'a mut self,
         _history: &'a [RuntimeMessage],

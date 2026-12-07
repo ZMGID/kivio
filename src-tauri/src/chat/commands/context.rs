@@ -397,6 +397,41 @@ pub(super) fn accumulate_source_ids(conversation: &Conversation, until_id: &str)
     ids
 }
 
+/// Merge the run's committed summaries after either terminal persistence or crash recovery.
+pub(in crate::chat) fn apply_run_compaction(
+    conversation: &mut Conversation,
+    boundaries: Vec<CompactionBoundaryRecord>,
+    summary: Option<ConversationContextSummary>,
+) {
+    let state = &mut conversation.context_state;
+    let mut added = false;
+    for boundary in boundaries {
+        if !state
+            .compaction_boundaries
+            .iter()
+            .any(|old| old.id == boundary.id)
+        {
+            state.compaction_boundaries.push(boundary);
+            state.compression_count = state.compression_count.saturating_add(1);
+            added = true;
+        }
+    }
+    if let Some(mut summary) = summary.filter(|_| added) {
+        summary.source_message_ids =
+            accumulate_source_ids(conversation, &summary.source_until_message_id);
+        let ledger = crate::chat::file_ledger::build_for_boundary(
+            conversation,
+            &summary.source_until_message_id,
+        );
+        summary.file_ledger = (!ledger.is_empty()).then_some(ledger);
+        let state = &mut conversation.context_state;
+        state.last_compressed_at = Some(summary.created_at);
+        state.compressed_message_count = summary.source_message_ids.len();
+        state.summary = Some(summary);
+        state.warning = decay_warning_for(state.compression_count);
+    }
+}
+
 pub(crate) fn summary_message(summary: &ConversationContextSummary) -> Value {
     let mut content = format!(
         "{}\n{}",

@@ -176,7 +176,7 @@ impl McpListeners {
     }
 }
 
-fn resource_path(server_id: &str, uri: &str) -> String {
+pub(crate) fn resource_path(server_id: &str, uri: &str) -> String {
     if uri.is_empty() {
         return format!("mcp://{server_id}");
     }
@@ -431,6 +431,16 @@ mod tests {
     fn resource_paths_round_trip_reserved_characters_and_unicode() {
         let uri = "file:///目录/a b+c?x=a&y=b#fragment";
         let path = resource_path("server-id", uri);
+        let mut tool = crate::mcp::types::native_read_file_tool();
+        tool.source = "mcp".into();
+        tool.server_id = Some("server-id".into());
+        let result = crate::mcp::result::parse_tool_result(serde_json::json!({"content":[
+            {"type":"text","text":"Ready"},
+            {"type":"resource_link","uri":uri,"name":"Report"}
+        ]}));
+        let model_output = crate::chat::tool_output::from_mcp(&tool, result).unwrap();
+        assert!(model_output.content.contains("Ready"));
+        assert!(model_output.content.contains(&path));
         assert_eq!(parse_path(&path).unwrap(), ("server-id", Some(uri.into())));
         assert_eq!(parse_path("mcp://server-id").unwrap(), ("server-id", None));
         assert!(parse_path("mcp://").is_err());

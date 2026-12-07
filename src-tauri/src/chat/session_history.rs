@@ -93,6 +93,14 @@ pub(crate) fn import_legacy(value: &Value) -> Result<RuntimeMessage, String> {
                 .map_err(|e| e.to_string())?;
         }
     }
+    if let Some(native) = value.get("responses_messages") {
+        if !matches!(
+            serde_json::from_value::<MessagePart>(native.clone()),
+            Ok(MessagePart::ResponsesMessages { .. })
+        ) {
+            return Err("Invalid legacy Responses message items".into());
+        }
+    }
     if let Some(content) = value.get("content") {
         match content {
             Value::Null | Value::String(_) => {}

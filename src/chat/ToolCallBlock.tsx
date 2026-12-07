@@ -488,8 +488,9 @@ function stringValue(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
-function externalPartialOutput(toolCall: ToolCallRecord): string {
-  if (toolCall.source !== 'external_cli' || normalizeToolCallStatus(toolCall.status) !== 'running') return ''
+function runningPartialOutput(toolCall: ToolCallRecord): string {
+  if (normalizeToolCallStatus(toolCall.status) !== 'running') return ''
+  if (toolCall.source !== 'external_cli' && toolCall.source !== 'mcp') return ''
   return toolCall.result_preview ?? toolCall.resultPreview ?? ''
 }
 
@@ -2002,10 +2003,12 @@ function DefaultToolCallBlock({
     || (!mcp && ['web_search', 'search_web', 'google_web_search', 'x_search', 'knowledge_search', 'memory_search'].includes(raw)
       ? firstString(args?.query, stringListTarget(args?.queries))
       : '')
+  const partialOutput = runningPartialOutput(toolCall)
+  const mcpProgress = toolCall.source === 'mcp' ? compactText(partialOutput, 140) : ''
   const argumentSummary = question || searchQuery
   const target = useMemo(
-    () => automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, lang, toolCall),
-    [automationTarget, argumentSummary, t, lang, toolCall],
+    () => mcpProgress || automationTarget || compactText(argumentSummary, 140) || getToolTarget(t, lang, toolCall),
+    [mcpProgress, automationTarget, argumentSummary, t, lang, toolCall],
   )
   const fileMutation = useMemo(() => structuredFileMutation(toolCall), [toolCall])
   const inlineStats = useMemo(
@@ -2019,7 +2022,6 @@ function DefaultToolCallBlock({
     return !fileMutation && isFileMutationTool(name) && onDemandToolUri(toolCall) === null ? argEditPairs(name, args) : []
   }, [mcp, toolCall, fileMutation, args])
   const knowledgeHits = useMemo(() => knowledgeSearchHits(toolCall), [toolCall])
-  const partialOutput = externalPartialOutput(toolCall)
   const structuredResult = webSources || knowledgeHits || advisor?.advice
   const readResult = useMemo(
     () => partialOutput || structuredResult ? null : resultPreviewReader(t, toolCall),

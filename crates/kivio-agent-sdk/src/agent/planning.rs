@@ -495,7 +495,15 @@ pub(crate) async fn stream_model_call<'a>(
             (!reasoning.trim().is_empty()).then(|| reasoning.trim().to_string()),
         ));
     };
-    let output = result?;
+    let output = result.map_err(|mut error| {
+        let text = error
+            .partial_text
+            .take()
+            .unwrap_or_else(|| sink.snapshot().0);
+        let text = sanitize_assistant_text_response(&text);
+        error.partial_text = (!text.trim().is_empty()).then_some(text);
+        error
+    })?;
     if !sink.request_was_started() {
         return Ok(output);
     }

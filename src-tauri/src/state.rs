@@ -390,7 +390,7 @@ impl AppState {
         self.lsp.close_owner(conversation_id);
     }
 
-    fn mcp_manager(&self) -> crate::mcp::McpManager<'_> {
+    pub(crate) fn mcp_manager(&self) -> crate::mcp::McpManager<'_> {
         let config = {
             let settings = self.settings_read();
             crate::mcp::McpManagerConfig::from_settings(&settings)
@@ -430,7 +430,7 @@ impl AppState {
         control: Option<&crate::chat::agent::control::AgentRunHandle>,
     ) -> Result<crate::mcp::types::McpToolCallResult, String> {
         self.mcp_manager()
-            .mcp_call_tool(sink, server, name, arguments, control)
+            .mcp_call_tool(sink, server, name, arguments, control, None)
             .await
     }
 

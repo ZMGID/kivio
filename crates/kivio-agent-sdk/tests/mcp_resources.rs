@@ -191,3 +191,60 @@ async fn resource_only_server_connects_without_tools_list() {
         .unwrap();
     client.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn tool_progress_is_scoped_and_does_not_extend_deadline_or_replay() {
+    let client = connect(false).await;
+    let (sender, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let report = |text| sender.send(text).unwrap();
+    let slow = client.call_tool_with_progress(
+        "emit",
+        serde_json::json!({"progress":true}),
+        Duration::from_millis(450),
+        std::future::pending(),
+        Some(&report),
+    );
+    let check_updates = async {
+        let first = updates.recv().await.unwrap();
+        assert!(first.ends_with("/50 · working"), "{first}");
+        let concurrent = client
+            .call_tool(
+                "emit",
+                serde_json::json!({"receipt":true}),
+                TIMEOUT,
+                std::future::pending(),
+            )
+            .await
+            .unwrap();
+        assert!(concurrent.content.contains("calls=1 cancellations=0"));
+    };
+    let (failure, ()) = tokio::time::timeout(TIMEOUT, async { tokio::join!(slow, check_updates) })
+        .await
+        .unwrap();
+    let failure = failure.expect_err("progress must not reset the deadline");
+    assert!(!failure.replay_safe);
+    assert!(failure.message.contains("timed out"));
+    while let Ok(update) = updates.try_recv() {
+        assert!(
+            update.ends_with("/50 · working"),
+            "wrong call received {update}"
+        );
+    }
+    let receipt = client
+        .call_tool(
+            "emit",
+            serde_json::json!({"receipt":true}),
+            TIMEOUT,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        receipt.content.contains("calls=1 cancellations=1"),
+        "{}",
+        receipt.content
+    );
+    assert!(receipt.content.contains(URI));
+    assert!(receipt.content.contains("Report"));
+    client.close().await.unwrap();
+}

@@ -43,6 +43,8 @@ pub use result::parse_tool_result;
 pub use rmcp::model::Implementation as McpServerInfo;
 pub use types::{McpTool, McpToolCallResult};
 
+type ProgressSender = tokio::sync::broadcast::Sender<rmcp::model::ProgressNotificationParam>;
+
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -104,6 +106,7 @@ pub struct McpClient {
     stderr: Arc<Mutex<VecDeque<String>>>,
     stderr_task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     secrets: Vec<String>,
+    progress: ProgressSender,
     resource_updates: resources::ResourceUpdateSender,
     resource_subscriptions: Mutex<HashMap<String, Option<tokio::task::JoinHandle<()>>>>,
     connection_id: u64,
@@ -158,6 +161,7 @@ impl McpClient {
             stderr,
             stderr_task: StdMutex::new(stderr_task),
             secrets,
+            progress: connected.progress,
             resource_updates: connected.resource_updates,
             resource_subscriptions: Mutex::new(HashMap::new()),
             connection_id: resources::next_connection_id(),
@@ -284,15 +288,29 @@ impl McpClient {
         timeout: Duration,
         cancelled: impl Future<Output = ()> + Send,
     ) -> Result<McpToolCallResult, McpCallFailure> {
+        self.call_tool_with_progress(name, arguments, timeout, cancelled, None)
+            .await
+    }
+
+    /// Reports intermediate display text for this call. Progress never extends the request timeout.
+    pub async fn call_tool_with_progress(
+        &self,
+        name: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: impl Future<Output = ()> + Send,
+        on_progress: Option<&(dyn Fn(String) + Sync)>,
+    ) -> Result<McpToolCallResult, McpCallFailure> {
         let mut params = CallToolRequestParams::new(name.to_owned());
         if let Value::Object(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
         let result = self
-            .request(
+            .request_with_progress(
                 ClientRequest::CallToolRequest(CallToolRequest::new(params)),
                 timeout,
                 cancelled,
+                on_progress,
             )
             .await?;
         let ServerResult::CallToolResult(result) = result else {
@@ -326,6 +344,17 @@ impl McpClient {
         timeout: Duration,
         cancelled: impl Future<Output = ()> + Send,
     ) -> Result<ServerResult, McpCallFailure> {
+        self.request_with_progress(request, timeout, cancelled, None)
+            .await
+    }
+
+    async fn request_with_progress(
+        &self,
+        request: ClientRequest,
+        timeout: Duration,
+        cancelled: impl Future<Output = ()> + Send,
+        on_progress: Option<&(dyn Fn(String) + Sync)>,
+    ) -> Result<ServerResult, McpCallFailure> {
         let closing = self.closing.notified();
         tokio::pin!(closing);
         closing.as_mut().enable();
@@ -342,6 +371,8 @@ impl McpClient {
         let _flight = InFlight(self);
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline, cancelled);
+        // Subscribe before sending: the peer may notify before the send future returns its token.
+        let mut updates = on_progress.map(|_| self.progress.subscribe());
         let mut handle = tokio::select! {
             biased;
             _ = &mut closing => return Err(McpCallFailure { message: "MCP connection is closed".into(), replay_safe: true }),
@@ -349,13 +380,36 @@ impl McpClient {
             _ = &mut deadline => return Err(McpCallFailure { message: "MCP request timed out before sending".into(), replay_safe: true }),
             result = self.peer.send_cancellable_request(request, PeerRequestOptions::no_options()) => result.map_err(|e| McpCallFailure { message: self.redact(conn::classify_error("request", &e)), replay_safe: true })?,
         };
-        // No subscription or progress watcher is registered with no_options().
-        let reason = tokio::select! {
-            biased;
-            response = &mut handle.rx => return response.unwrap_or(Err(rmcp::ServiceError::TransportClosed)).map_err(|e| McpCallFailure { message: self.redact(conn::classify_error("request", &e)), replay_safe: false }),
-            _ = &mut closing => "connection closed",
-            _ = &mut cancelled => "request cancelled",
-            _ = &mut deadline => "request timed out",
+        let reason = loop {
+            let update = tokio::select! {
+                biased;
+                response = &mut handle.rx => {
+                    return response.unwrap_or(Err(rmcp::ServiceError::TransportClosed))
+                        .map_err(|e| McpCallFailure {
+                            message: self.redact(conn::classify_error("request", &e)),
+                            replay_safe: false,
+                        });
+                }
+                _ = &mut closing => break "connection closed",
+                _ = &mut cancelled => break "request cancelled",
+                _ = &mut deadline => break "request timed out",
+                update = async { updates.as_mut().unwrap().recv().await }, if updates.is_some() => update,
+            };
+            let Ok(update) = update else { continue }; // Slow observers skip superseded progress.
+            if update.progress_token != handle.progress_token {
+                continue;
+            }
+            let mut text = update.progress.to_string();
+            if let Some(total) = update.total {
+                text.push_str(&format!("/{total}"));
+            }
+            if let Some(message) = update.message.filter(|message| !message.is_empty()) {
+                text.push_str(" · ");
+                text.extend(self.redact(message).chars().take(1000));
+            }
+            if let Some(report) = on_progress {
+                report(text);
+            }
         };
         let cancellation =
             tokio::time::timeout(CLEANUP_TIMEOUT, handle.cancel(Some(reason.into()))).await;

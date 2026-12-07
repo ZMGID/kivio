@@ -107,7 +107,7 @@ pub(crate) struct ContextPolicy<'a> {
     budget_state: BudgetState,
     tool_schema_tokens: usize,
     candidate: Option<CompactionCandidate>,
-    boundary: Option<CompactionBoundaryRecord>,
+    boundaries: Vec<CompactionBoundaryRecord>,
     summary: Option<ConversationContextSummary>,
     projection: Option<MainRequestProjection>,
 }
@@ -147,7 +147,7 @@ impl<'a> ContextPolicy<'a> {
             ),
             tool_schema_tokens: 0,
             candidate: None,
-            boundary: None,
+            boundaries: Vec::new(),
             summary: None,
             projection: config.request_projection.clone(),
         }
@@ -356,11 +356,58 @@ impl<'a> ContextPolicy<'a> {
             > kivio_agent_sdk::context::hard_context_limit(window, self.max_output_tokens)
     }
 
-    pub(crate) fn context_applied(
+    pub(crate) async fn checkpoint_compaction(
         &mut self,
-        history: &[RuntimeMessage],
-        progress: &dyn PolicyProgress,
-    ) {
+        identity: kivio_agent_sdk::agent::events::AgentRunIdentity<'_>,
+        history: &kivio_agent_sdk::agent::SessionHistory,
+    ) -> Result<(), String> {
+        let candidate = self.candidate.as_ref().ok_or("No prepared compaction")?;
+        let records = candidate
+            .source_until_message_id
+            .clone()
+            .map(|source_until_message_id| {
+                let created_at = chrono::Local::now().timestamp();
+                let summary = ConversationContextSummary {
+                    id: format!("ctxsum_{}", uuid::Uuid::new_v4()),
+                    content: candidate.summary.clone(),
+                    source_message_ids: Vec::new(),
+                    source_until_message_id: source_until_message_id.clone(),
+                    token_estimate_before: candidate.before,
+                    token_estimate_after: estimate_tokens(&candidate.summary),
+                    created_at,
+                    provider_id: candidate.provider_id.clone(),
+                    model: candidate.model.clone(),
+                    stale: false,
+                    file_ledger: None,
+                    replay: None,
+                };
+                let boundary = CompactionBoundaryRecord {
+                    id: format!("ctxbd_{}", uuid::Uuid::new_v4()),
+                    display_after_message_id: Some(source_until_message_id.clone()),
+                    source_until_message_id,
+                    token_estimate_before: candidate.before,
+                    token_estimate_after: candidate.after,
+                    summary_content: candidate.summary.clone(),
+                    trigger: candidate.trigger.to_string(),
+                    created_at,
+                };
+                (boundary, summary)
+            });
+        self.host
+            .checkpoint_compaction(identity, history, records.as_ref())
+            .await?;
+        if let Some((boundary, mut summary)) = records {
+            summary.replay = Some(CompactionReplay {
+                through_message_id: self.message_id.clone(),
+                messages: Vec::new(),
+            });
+            self.boundaries.push(boundary);
+            self.summary = Some(summary);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn context_applied(&mut self, progress: &dyn PolicyProgress) {
         let Some(candidate) = self.candidate.take() else {
             return;
         };
@@ -369,36 +416,11 @@ impl<'a> ContextPolicy<'a> {
         self.host
             .set_auto_compact_failures(&self.conversation_id, 0);
         progress.context_reset(Some(candidate.window as u64));
-        if let Some(source_until_message_id) = candidate.source_until_message_id {
-            let created_at = chrono::Local::now().timestamp();
-            self.summary = Some(ConversationContextSummary {
-                id: format!("ctxsum_{}", uuid::Uuid::new_v4()),
-                content: candidate.summary.clone(),
-                source_message_ids: Vec::new(),
-                source_until_message_id: source_until_message_id.clone(),
-                token_estimate_before: candidate.before,
-                token_estimate_after: estimate_tokens(&candidate.summary),
-                created_at,
-                provider_id: candidate.provider_id,
-                model: candidate.model,
-                stale: false,
-                file_ledger: None,
-                replay: Some(CompactionReplay {
-                    through_message_id: self.message_id.clone(),
-                    messages: replacement_body(&export_history(history)),
-                }),
-            });
-            self.boundary = Some(CompactionBoundaryRecord {
-                id: format!("ctxbd_{}", uuid::Uuid::new_v4()),
-                display_after_message_id: Some(source_until_message_id.clone()),
-                source_until_message_id,
-                token_estimate_before: candidate.before,
-                token_estimate_after: candidate.after,
-                summary_content: candidate.summary,
-                trigger: candidate.trigger.to_string(),
-                created_at,
-            });
-            let boundary = self.boundary.as_ref().unwrap();
+        if let Some(boundary) = self
+            .boundaries
+            .last()
+            .filter(|_| candidate.source_until_message_id.is_some())
+        {
             progress.compaction(
                 "completed",
                 Some(candidate.trigger),
@@ -428,7 +450,7 @@ impl<'a> ContextPolicy<'a> {
         &mut self,
         history: &[RuntimeMessage],
     ) -> (
-        Option<CompactionBoundaryRecord>,
+        Vec<CompactionBoundaryRecord>,
         Option<ConversationContextSummary>,
     ) {
         if let Some(replay) = self
@@ -438,7 +460,7 @@ impl<'a> ContextPolicy<'a> {
         {
             replay.messages = replacement_body(&export_history(history));
         }
-        (self.boundary.take(), self.summary.take())
+        (std::mem::take(&mut self.boundaries), self.summary.take())
     }
 }
 
@@ -926,8 +948,7 @@ mod tests {
             json!({"role":"tool","tool_call_id":"call","content":"result"}),
             json!({"role":"user","content":"steering"}),
         ];
-        assert_eq!(group_starts(&messages), (1, vec![1, 2]));
-        assert_eq!(messages[group_starts(&messages).1[1]]["role"], "assistant");
+        assert_eq!(group_starts(&messages), (1, vec![1, 2, 4]));
     }
 
     #[test]

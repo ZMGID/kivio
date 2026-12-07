@@ -1369,14 +1369,6 @@ mod anonymous_http_tests {
     async fn provider_terminal_outcomes_preserve_codes_without_masking_failures() {
         let cases = [
             (
-                "openai_chat",
-                r#"{"choices":[{"delta":{"content":"answer"},"finish_reason":"New_Status"}]}"#,
-                FinishKind::Other,
-                "New_Status",
-                None,
-                "New_Status",
-            ),
-            (
                 "anthropic_messages",
                 r#"{"type":"message_delta","delta":{"stop_reason":"New_Status"}}"#,
                 FinishKind::Stop,
@@ -1409,6 +1401,10 @@ mod anonymous_http_tests {
             server.await.unwrap();
         }
         for (format, event) in [
+            (
+                "openai_chat",
+                r#"{"choices":[{"delta":{"content":"answer"},"finish_reason":"New_Status"}]}"#,
+            ),
             (
                 "openai_responses",
                 r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"New_Status"}}}"#,

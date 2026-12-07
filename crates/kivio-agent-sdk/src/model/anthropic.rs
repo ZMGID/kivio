@@ -1735,6 +1735,7 @@ fn anthropic_content_blocks(
                 }
             }
             MessagePart::ReasoningItem { .. }
+            | MessagePart::ResponsesMessages { .. }
             | MessagePart::XaiOutput { .. }
             | MessagePart::ChatReasoning { .. } => {}
         }

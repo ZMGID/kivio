@@ -65,6 +65,7 @@ pub fn estimate_value_tokens(value: &Value) -> usize {
             if map.contains_key("reasoning_items")
                 || map.contains_key("anthropic_content")
                 || map.contains_key("gemini_content")
+                || map.contains_key("responses_messages")
                 || map.contains_key("xai_output")
             {
                 return map
@@ -77,6 +78,7 @@ pub fn estimate_value_tokens(value: &Value) -> usize {
                                 | "reasoning"
                                 | "anthropic_content"
                                 | "gemini_content"
+                                | "responses_messages"
                                 | "xai_output"
                         )
                     })
@@ -217,6 +219,7 @@ fn estimate_model_message_tokens(message: &ModelMessage) -> usize {
             MessagePart::Image { .. }
             | MessagePart::Video { .. }
             | MessagePart::ImageUrl { .. }
+            | MessagePart::ResponsesMessages { .. }
             | MessagePart::XaiOutput { .. }
             | MessagePart::ReasoningItem { .. }
             | MessagePart::ChatReasoning { .. }
