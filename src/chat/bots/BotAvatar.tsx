@@ -256,7 +256,7 @@ export function BotAvatarEditor({
         }`}
       >
         <BotAvatar avatar={avatar} color={color} size={size} />
-        <span className="absolute -bottom-0.5 -right-0.5 flex h-6 w-6 items-center justify-center rounded-full border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] text-[var(--text-muted)] shadow-xs transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] group-hover:scale-110 group-hover:text-[var(--text)]">
+        <span className="absolute -bottom-0.5 -right-0.5 flex h-6 w-6 items-center justify-center rounded-full border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] text-[var(--text-muted)] shadow-xs transition-[transform,color] duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] group-hover:scale-110 group-hover:text-[var(--text)]">
           <Pencil size={11.5} strokeWidth={2} />
         </span>
       </button>
@@ -322,7 +322,7 @@ export function BotAvatarEditor({
                       onMouseEnter={() => setHoveredLabel(m.label)}
                       onFocus={() => setHoveredLabel(m.label)}
                       onClick={() => onChange({ kind: 'mascot', id: m.id }, m.defaultColor)}
-                      className={`group flex h-[43px] items-center justify-center rounded-xl p-1 transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-105 ${
+                      className={`group flex h-[43px] items-center justify-center rounded-xl p-1 transition-[transform,background-color,box-shadow] duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-105 ${
                         selected
                           ? 'bg-[var(--theme-surface-active)] ring-2 ring-[var(--accent)]'
                           : 'hover:bg-[var(--bg-hover)]'
@@ -342,7 +342,7 @@ export function BotAvatarEditor({
                       key={emoji}
                       type="button"
                       onClick={() => onChange({ kind: 'emoji', emoji }, resolvedColor)}
-                      className={`flex h-[43px] items-center justify-center rounded-xl text-[18px] transition-all duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-110 ${
+                      className={`flex h-[43px] items-center justify-center rounded-xl text-[18px] transition-[transform,background-color,box-shadow] duration-[var(--kv-dur-fast)] ease-[var(--kv-ease-spring)] hover:scale-110 ${
                         selected
                           ? 'bg-[var(--theme-surface-active)] ring-2 ring-[var(--accent)]'
                           : 'hover:bg-[var(--bg-hover)]'

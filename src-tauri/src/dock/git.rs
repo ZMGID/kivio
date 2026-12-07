@@ -2063,7 +2063,8 @@ pub(crate) fn list_repo_worktrees(workdir: &str) -> Result<Vec<DiscoveredGitWork
     match git_success(workdir, &["worktree", "list", "--porcelain"]) {
         Ok(output) => Ok(parse_worktree_list_porcelain(&output.stdout)),
         Err(error)
-            if error.starts_with("fatal: not a git repository (or any of the parent directories)") =>
+            if error
+                .starts_with("fatal: not a git repository (or any of the parent directories)") =>
         {
             Ok(Vec::new())
         }

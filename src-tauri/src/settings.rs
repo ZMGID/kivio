@@ -7083,7 +7083,8 @@ mod custom_theme_tests {
 
     #[test]
     fn seen_release_highlights_defaults_empty_and_sanitizes_duplicates_and_bounds() {
-        let legacy: Settings = serde_json::from_value(legacy_body()).expect("legacy settings parse");
+        let legacy: Settings =
+            serde_json::from_value(legacy_body()).expect("legacy settings parse");
         assert!(legacy.seen_release_highlights.is_empty());
 
         let mut ids: Vec<String> = (0..70).map(|i| format!("release-{i}")).collect();
@@ -7095,7 +7096,10 @@ mod custom_theme_tests {
         let sanitized = sanitize_settings(settings);
         assert_eq!(sanitized.seen_release_highlights.len(), 64);
         assert_eq!(
-            sanitized.seen_release_highlights.first().map(String::as_str),
+            sanitized
+                .seen_release_highlights
+                .first()
+                .map(String::as_str),
             Some("release-6")
         );
         assert_eq!(

@@ -5,6 +5,113 @@ import reactHooks from 'eslint-plugin-react-hooks'
 import reactRefresh from 'eslint-plugin-react-refresh'
 import globals from 'globals'
 
+// Frozen legacy baselines for @shadcn/lint rules. Do not add new files; see scripts/check-engineering-invariants.mjs.
+export const LEGACY_SHADCN_RESTYLE_FILES = [
+  'src/chat/AgentHub.tsx',
+  'src/chat/AssistantCenter.tsx',
+  'src/chat/AssistantPicker.tsx',
+  'src/chat/ChatErrorBoundary.tsx',
+  'src/chat/ChatHeadingOutline.tsx',
+  'src/chat/ChatImageViewer.tsx',
+  'src/chat/ChatTitlebar.tsx',
+  'src/chat/ChatTitlebarActions.tsx',
+  'src/chat/ComposerAddMenu.tsx',
+  'src/chat/ContextIndicator.tsx',
+  'src/chat/ConversationTitlebarControls.tsx',
+  'src/chat/ExternalCliAccount.tsx',
+  'src/chat/InputBar.tsx',
+  'src/chat/KnowledgeCenter.tsx',
+  'src/chat/McpCenter.tsx',
+  'src/chat/McpRegistryBrowser.tsx',
+  'src/chat/MediaJobViews.tsx',
+  'src/chat/MediaStation.tsx',
+  'src/chat/MultiModelSelector.tsx',
+  'src/chat/NotesCenter.tsx',
+  'src/chat/RetrievalTestPanel.tsx',
+  'src/chat/SessionCenter.tsx',
+  'src/chat/SetDialog.tsx',
+  'src/chat/SharedSubagentGroup.tsx',
+  'src/chat/Sidebar.tsx',
+  'src/chat/SkillCenter.tsx',
+  'src/chat/SkillStoreBrowser.tsx',
+  'src/chat/SubagentTimelineEvents.tsx',
+  'src/chat/ToolCallBlock.tsx',
+  'src/chat/automation/AutomationList.tsx',
+  'src/chat/automation/nodes/FlowNode.tsx',
+  'src/chat/bots/BotDirectHistory.tsx',
+  'src/chat/bots/BotItemsPanel.tsx',
+  'src/chat/bots/BotSoulMemoryPanel.tsx',
+  'src/chat/dock/DiffView.tsx',
+  'src/chat/dock/FileTreePanel.tsx',
+  'src/chat/dock/FileViewer.tsx',
+  'src/chat/dock/GitPanel.tsx',
+  'src/chat/dock/PullRequestBranchCard.tsx',
+  'src/chat/dock/PullRequestRow.tsx',
+  'src/chat/dock/RightDock.tsx',
+  'src/chat/dock/WorkspaceActionsMenu.tsx',
+  'src/chat/scheduledTasks/ScheduledTasksCenter.tsx',
+  'src/chat/scheduledTasks/WorkspaceBoard.tsx',
+  'src/onboarding/ProviderSetupPanel.tsx',
+  'src/onboarding/steps/HotkeyStep.tsx',
+  'src/settings/CliProviderModal.tsx',
+  'src/settings/DocumentProcessingPanel.tsx',
+  'src/settings/ProviderKeyList.tsx',
+  'src/settings/ProviderModelsPicker.tsx',
+  'src/settings/ScreenshotTranslationSettings.tsx',
+  'src/settings/SettingsShell.tsx',
+  'src/settings/components.tsx',
+  'src/settings/tabs/ChatTab.tsx',
+  'src/settings/tabs/ProvidersTab.tsx',
+]
+
+export const LEGACY_SHADCN_RAW_COLOR_FILES = [
+  'extensions/study/ui/ReadingCenter.tsx',
+  'src/Lens.tsx',
+  'src/chat/AgentAvatar.tsx',
+  'src/chat/AskUserBlock.tsx',
+  'src/chat/ChatConversationPane.tsx',
+  'src/chat/ChatMarkdown.tsx',
+  'src/chat/CliCommandReport.tsx',
+  'src/chat/ComposerAddMenu.tsx',
+  'src/chat/ConversationTitlebarControls.tsx',
+  'src/chat/GoalCard.tsx',
+  'src/chat/InputBar.tsx',
+  'src/chat/McpRegistryBrowser.tsx',
+  'src/chat/MessageBubble.tsx',
+  'src/chat/MessageGroup.tsx',
+  'src/chat/ModelSelector.tsx',
+  'src/chat/MultiModelSelector.tsx',
+  'src/chat/ReplyWithModelButton.tsx',
+  'src/chat/SkillStoreBrowser.tsx',
+  'src/chat/SourcesButton.tsx',
+  'src/chat/ToolCallBlock.tsx',
+  'src/chat/TurnChangesCard.tsx',
+  'src/chat/bots/BotItemsPanel.tsx',
+  'src/chat/bots/BotSettingsPanel.tsx',
+  'src/chat/bots/BotSoulMemoryPanel.tsx',
+  'src/chat/bots/BotTemplatesModal.tsx',
+  'src/chat/bots/SidebarBotsSection.tsx',
+  'src/chat/dock/DiffView.tsx',
+  'src/chat/dock/FileTreePanel.tsx',
+  'src/chat/dock/GitHistory.tsx',
+  'src/chat/dock/GitPanel.tsx',
+  'src/chat/dock/RightDock.tsx',
+  'src/chat/dock/WorkspaceActionsMenu.tsx',
+  'src/chat/fileChip.tsx',
+  'src/chat/popout/ChatPopout.tsx',
+  'src/components/ModelIcon.tsx',
+  'src/lens/AnnotateToolbar.tsx',
+  'src/lens/ArrowSvg.tsx',
+  'src/lens/WebSearchBlock.tsx',
+  'src/settings/DocumentProcessingPanel.tsx',
+  'src/settings/ModelDetailDrawer.tsx',
+  'src/settings/ProviderRequestPanel.tsx',
+  'src/settings/RequestDebugPanel.tsx',
+  'src/settings/ScreenshotTranslationSettings.tsx',
+  'src/settings/WorkflowHooksPanel.tsx',
+  'src/settings/components.tsx',
+]
+
 export default [
   {
     // Preserve the legacy config's ignores, including ESLint 8's dotfile default,
@@ -32,12 +139,10 @@ export default [
           '(?:^|/)components/Button$',
           '(?:^|/)settings/(?:public/controls|components)$',
         ],
-        note: 'See docs/engineering-standards.md for shared UI and theme rules.',
+        note: 'Reuse shared controls from src/components/Button.tsx and src/settings/public/controls.ts, and semantic theme tokens from src/index.css.',
       },
     },
     rules: {
-      // Keep the ESLint 8 / typescript-eslint 7 policy during the required upgrade.
-      // Explicit rules avoid adopting new recommended rules from newer versions.
       'no-array-constructor': 'off',
       'no-loss-of-precision': 'off',
       'no-unused-vars': 'off',
@@ -121,7 +226,6 @@ export default [
       '@typescript-eslint/no-var-requires': 'error',
       '@typescript-eslint/prefer-as-const': 'error',
       '@typescript-eslint/triple-slash-reference': 'error',
-      // ban-types was removed in v8; preserve its exact default banned types.
       '@typescript-eslint/no-restricted-types': ['error', {
         types: {
           "String": {
@@ -168,7 +272,56 @@ export default [
       }],
       ...reactHooks.configs.recommended.rules,
       'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
-      // Add chosen shadcn/* rules here. Setup intentionally enables none.
+      'shadcn/no-restyle': 'error',
+      'shadcn/no-raw-colors': 'error',
+    },
+  },
+  {
+    files: ['src/**/*.{ts,tsx}', 'extensions/**/*.{ts,tsx}'],
+    ignores: ['**/*.test.{ts,tsx}', '**/*.spec.{ts,tsx}', 'src/components/dialogQueue.ts'],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        { name: 'alert', message: 'Use notifyError / ErrorNotice or alertDialog instead of browser alert().' },
+        { name: 'confirm', message: 'Use confirmDialog or @tauri-apps/plugin-dialog instead of browser confirm().' },
+        { name: 'prompt', message: 'Use kv-modal + Input instead of browser prompt().' },
+      ],
+      'no-restricted-properties': [
+        'error',
+        { object: 'window', property: 'alert', message: 'Use notifyError / ErrorNotice or alertDialog instead of window.alert().' },
+        { object: 'window', property: 'confirm', message: 'Use confirmDialog instead of window.confirm().' },
+        { object: 'window', property: 'prompt', message: 'Use kv-modal + Input instead of window.prompt().' },
+        { object: 'window', property: '__TAURI_INTERNALS__', message: 'Use typed IPC adapters instead of window.__TAURI_INTERNALS__.' },
+      ],
+    },
+  },
+  {
+    files: ['src/**/*.tsx', 'extensions/**/*.tsx'],
+    ignores: ['**/*.test.tsx', '**/*.spec.tsx'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: [
+            {
+              name: '@tauri-apps/api/core',
+              message: 'Do not call bare invoke() in TSX UI files; call a typed adapter in src/api/* or a domain API module.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: LEGACY_SHADCN_RESTYLE_FILES,
+    rules: {
+      'shadcn/no-restyle': 'off',
+    },
+  },
+  {
+    files: LEGACY_SHADCN_RAW_COLOR_FILES,
+    rules: {
+      'shadcn/no-raw-colors': 'off',
     },
   },
 ]

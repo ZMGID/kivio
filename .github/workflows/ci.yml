@@ -79,6 +79,11 @@ jobs:
       - run: npm run build:swift
       - run: npm run lint
       - run: npm run architecture:check
+      - name: Commit message convention check
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: node scripts/check-engineering-invariants.mjs --commit-msg "$PR_TITLE"
       - run: npm run typecheck
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 

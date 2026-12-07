@@ -1166,4 +1166,56 @@ mod tests {
         assert!(!st.chat_runtime().has_active_reply("conv"));
         assert!(st.chat_runtime().try_reserve_send("conv", "send-4"));
     }
+
+    #[test]
+    fn app_state_exposes_no_public_locks_maps_or_domain_passthroughs() {
+        let source = include_str!("state.rs");
+        let struct_body = source
+            .split("pub struct AppState {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}").next())
+            .expect("AppState struct definition");
+        for line in struct_body.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("pub ") || trimmed.starts_with("pub(") {
+                for forbidden in [
+                    "Mutex<",
+                    "RwLock<",
+                    "Atomic",
+                    "HashMap<",
+                    "BTreeMap<",
+                    "HashSet<",
+                    "BTreeSet<",
+                ] {
+                    assert!(
+                        !trimmed.contains(forbidden),
+                        "AppState must not expose synchronization primitive or collection field: {trimmed}"
+                    );
+                }
+            }
+        }
+        let impl_body = source
+            .split("impl AppState {")
+            .nth(1)
+            .and_then(|rest| rest.split("\npub(crate) fn test_app_state()").next())
+            .expect("impl AppState block");
+        for banned_passthrough in [
+            "fn begin_generation(",
+            "fn try_reserve_send(",
+            "fn try_begin_reply(",
+            "fn end_reply(",
+            "fn has_session_consent(",
+            "fn grant_session_consent(",
+            "fn pick_active_key(",
+            "fn mark_key_ok(",
+        ] {
+            assert!(
+                !impl_body.contains(banned_passthrough),
+                "AppState must not re-introduce 1-to-1 domain passthrough method: {banned_passthrough}"
+            );
+        }
+    }
 }

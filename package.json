@@ -22,7 +22,7 @@
     "package:check": "npm run build:word && node scripts/check-desktop-package.mjs",
     "test:packaging": "node --test scripts/check-desktop-package.test.mjs",
     "lint": "eslint \"**/*.{ts,tsx}\" --report-unused-disable-directives --max-warnings 0",
-    "architecture:check": "node --test scripts/check-architecture.test.mjs && node scripts/check-architecture.mjs",
+    "architecture:check": "node --test scripts/check-architecture.test.mjs scripts/check-engineering-invariants.test.mjs && node scripts/check-architecture.mjs && node scripts/check-engineering-invariants.mjs",
     "typecheck": "npm run protocol:check && tsc --noEmit",
     "test": "vitest run",
     "test:browser": "playwright test --config tests/browser/playwright.config.mjs",
