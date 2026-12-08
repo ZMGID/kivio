@@ -525,9 +525,59 @@ function resolveScheduleReceipt(
   }
 }
 
+const receiptCache = new WeakMap<ToolCallRecord, {
+  rawName: string
+  source: unknown
+  serverId: unknown
+  serverName: unknown
+  status: unknown
+  rawArgs: unknown
+  rawResult: unknown
+  rawStructured: unknown
+  error: unknown
+  value: McpActionReceiptData | null
+}>()
+
 export function mcpActionReceipt(tool: ToolCallRecord): McpActionReceiptData | null {
+  const rawName = tool.tool_name || tool.toolName || tool.name || ''
+  const serverId = tool.server_id ?? tool.serverId
+  const serverName = tool.server_name ?? tool.serverName
+  const rawArgs = tool.arguments ?? tool.args ?? tool.input
+  const rawResult = tool.result_preview ?? tool.resultPreview ?? tool.result ?? tool.output
+  const rawStructured = tool.structured_content ?? tool.structuredContent
+  const cached = receiptCache.get(tool)
+  if (
+    cached
+    && cached.rawName === rawName
+    && cached.source === tool.source
+    && cached.serverId === serverId
+    && cached.serverName === serverName
+    && cached.status === tool.status
+    && cached.rawArgs === rawArgs
+    && cached.rawResult === rawResult
+    && cached.rawStructured === rawStructured
+    && cached.error === tool.error
+  ) {
+    return cached.value
+  }
+  const value = computeMcpActionReceipt(tool, rawName)
+  receiptCache.set(tool, {
+    rawName,
+    source: tool.source,
+    serverId,
+    serverName,
+    status: tool.status,
+    rawArgs,
+    rawResult,
+    rawStructured,
+    error: tool.error,
+    value,
+  })
+  return value
+}
+
+function computeMcpActionReceipt(tool: ToolCallRecord, name: string): McpActionReceiptData | null {
   const call = kivioMcpInvocation(tool)
-  const name = tool.tool_name || tool.toolName || tool.name || ''
   const nativeSchedule = tool.source === 'native' ? /^(?:native__)?schedule(?:_(\w+))?$/.exec(name) : null
   const direct = directMessageReceipt(tool, call)
   if (direct) return direct

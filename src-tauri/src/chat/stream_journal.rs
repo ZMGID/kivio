@@ -1309,4 +1309,98 @@ mod tests {
             "already shown"
         );
     }
+
+    #[test]
+    fn incremental_segment_replacement_and_long_terminal_preserve_all_lanes_without_event_json_bloat() {
+        use protocol::{ChatRunStatus, ChatSegmentKind, ChatSegmentPayload, ChatSegmentPhase};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conv_test.msg_long.stream.sqlite3");
+        let header = Header {
+            message_id: "msg_long".into(),
+            user_message_id: Some("msg_user".into()),
+            group: None,
+            provider_id: "p".into(),
+            model: "m".into(),
+            started_at: 1000,
+        };
+        let mut store = store::Store::create(
+            &path,
+            header,
+            protocol::empty_run_snapshot("conv_test", "run", "msg_long", 1, None),
+        )
+        .unwrap();
+        let seg = |id: &str, kind, order| {
+            Some(ChatSegmentPayload {
+                id: id.into(),
+                kind,
+                phase: ChatSegmentPhase::Answer,
+                order,
+                step_number: None,
+                round: None,
+                text: None,
+                tool_call_id: None,
+            })
+        };
+        store
+            .append(RecordRef::Event(&ChatRunEvent::ReasoningDelta {
+                delta: "思考过程".into(),
+                segment: seg("r1", ChatSegmentKind::Reasoning, 0),
+            }))
+            .unwrap();
+        store
+            .append(RecordRef::Event(&ChatRunEvent::TextDelta {
+                delta: "第一段初稿".into(),
+                segment: seg("t1", ChatSegmentKind::Text, 1),
+            }))
+            .unwrap();
+        store
+            .append(RecordRef::Event(&ChatRunEvent::TextDelta {
+                delta: "第二段保留".into(),
+                segment: seg("t2", ChatSegmentKind::Text, 2),
+            }))
+            .unwrap();
+        store
+            .append(RecordRef::Event(&ChatRunEvent::TextSegmentReplaced {
+                segment_id: "t1".into(),
+                text: "第一段定稿".into(),
+                content: "第一段定稿第二段保留".into(),
+            }))
+            .unwrap();
+        // Long answers (>512 bytes) omit `full` on terminal events; text_parts must remain intact.
+        store
+            .append(RecordRef::Event(&ChatRunEvent::RunCompleted {
+                full: String::new(),
+                conversation_revision: 5,
+            }))
+            .unwrap();
+        drop(store);
+
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        let non_delivery_bytes: i64 = reader
+            .query_row(
+                "SELECT COALESCE(SUM(LENGTH(record)), 0) FROM events WHERE sequence NOT IN (SELECT sequence FROM deliveries)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(non_delivery_bytes, 0);
+
+        let recovered = read("conv_test", &path).unwrap();
+        assert_eq!(recovered.snapshot.status, ChatRunStatus::Completed);
+        assert_eq!(recovered.snapshot.reasoning, "思考过程");
+        assert_eq!(recovered.snapshot.content, "第一段定稿第二段保留");
+        assert_eq!(
+            recovered
+                .snapshot
+                .segments
+                .iter()
+                .map(|item| (item.id.as_str(), item.text.as_deref().unwrap_or("")))
+                .collect::<Vec<_>>(),
+            vec![
+                ("r1", "思考过程"),
+                ("t1", "第一段定稿"),
+                ("t2", "第二段保留"),
+            ]
+        );
+    }
 }

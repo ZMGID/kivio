@@ -7,6 +7,8 @@ import { createLongRunningChatFixture } from './performanceFixtures'
 import { createStreamPreviewOwner } from './streamPreviewOwner'
 import type { CitationView } from './citations'
 import * as attachmentPreview from './attachmentPreview'
+import { kivioMcpInvocation } from './kivioMcpTool'
+import { mcpActionReceipt } from './mcpActionReceipts'
 import type { ChatMessage, ToolCallRecord } from './types'
 
 const markdownRender = vi.hoisted(() => vi.fn())
@@ -247,6 +249,83 @@ describe('live message Markdown render boundary', () => {
       expect(screen.getByText('Current output next token')).toBeVisible()
     } finally {
       act(() => { owner.dispose() })
+    }
+  })
+
+  it('windows earlier interleaved answer-phase segments into offscreen blocks during long live runs', () => {
+    const stepCount = 30
+    const toolCalls: ToolCallRecord[] = Array.from({ length: stepCount }, (_, i) => ({
+      id: `call-${i}`,
+      name: 'write_file',
+      source: 'external_cli',
+      status: i === stepCount - 1 ? 'running' : 'completed',
+      arguments: JSON.stringify({ path: `/tmp/file-${i}.js`, content: 'x'.repeat(256) }),
+    }))
+    const segments = Array.from({ length: stepCount }, (_, i) => ([
+      {
+        id: `narration-${i}`,
+        kind: 'text' as const,
+        phase: 'answer' as const,
+        order: i * 2,
+        text: `Narration step ${i}`,
+      },
+      {
+        id: `seg-tool-${i}`,
+        kind: 'tool' as const,
+        phase: 'tool_loop' as const,
+        order: i * 2 + 1,
+        tool_call_id: `call-${i}`,
+      },
+    ])).flat()
+    const message: ChatMessage = {
+      id: 'interleaved-live',
+      role: 'assistant',
+      timestamp: 1,
+      content: 'Trailing live summary',
+      tool_calls: toolCalls,
+      segments: [
+        ...segments,
+        { id: 'trailing-answer', kind: 'text', phase: 'answer', order: stepCount * 2, text: 'Trailing live summary' },
+      ],
+    }
+    const { container } = render(<MessageBubble message={message} messageStreaming />)
+    expect(container.querySelectorAll('[data-chat-work-block]').length).toBeGreaterThan(0)
+    expect(screen.getByText('Trailing live summary')).toBeVisible()
+  })
+
+  it('avoids parsing JSON arguments for non-Kivio tools while keeping Kivio and tool:// invocations intact', () => {
+    const parseSpy = vi.spyOn(JSON, 'parse')
+    try {
+      const ordinaryWrite: ToolCallRecord = {
+        id: 'write-1',
+        name: 'Write',
+        source: 'external_cli',
+        status: 'completed',
+        arguments: '{"path":"_aside_foot.js","content":"const x = 1"}',
+      }
+      expect(kivioMcpInvocation(ordinaryWrite)).toBeNull()
+      expect(mcpActionReceipt(ordinaryWrite)).toBeNull()
+      expect(parseSpy).not.toHaveBeenCalled()
+
+      const nativeOnDemand: ToolCallRecord = {
+        id: 'native-schedule',
+        name: 'write',
+        source: 'native',
+        status: 'running',
+        arguments: JSON.stringify({
+          path: 'tool://schedule',
+          content: JSON.stringify({ action: 'create', name: 'Morning sync' }),
+        }),
+      }
+      expect(kivioMcpInvocation(nativeOnDemand)).toEqual({
+        name: 'schedule',
+        args: { action: 'create', name: 'Morning sync' },
+      })
+      const parseCountAfterFirst = parseSpy.mock.calls.length
+      expect(kivioMcpInvocation(nativeOnDemand)?.name).toBe('schedule')
+      expect(parseSpy.mock.calls.length).toBe(parseCountAfterFirst)
+    } finally {
+      parseSpy.mockRestore()
     }
   })
 })

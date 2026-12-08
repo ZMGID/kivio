@@ -3359,7 +3359,10 @@ function MessageListBase({
         </div>
       )}
       {/* 墨墨、排队消息和尾部留白一起贴底固定：槽位就是完全滚到底时的位置，排队消息变高也不用另算。 */}
-      <div style={pinStatusLine ? { position: 'sticky', bottom: TAIL_BOTTOM_PADDING_PX } : undefined}>
+      <div
+        className={pinStatusLine ? 'z-[1] bg-[var(--theme-surface)]' : undefined}
+        style={pinStatusLine ? { position: 'sticky', bottom: TAIL_BOTTOM_PADDING_PX, boxShadow: `0 ${TAIL_BOTTOM_PADDING_PX}px 0 var(--theme-surface)` } : undefined}
+      >
         {(messages.length > 0 || streaming || Boolean(botId)) && (
           <div className="chat-reading-content">
             <StreamStatusLine conversationId={conversationId} botId={botId} active={streaming && !streamFrozen && !liveGroup}

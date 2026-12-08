@@ -227,8 +227,7 @@ export function canonicalToolName(toolCall: ToolCallRecord): string {
     case 'kivio_generate_image': return 'mixer_generate_image'
   }
   const reportedName = toolRecordRawName(toolCall)
-  const parsed = parsedToolArguments(toolCall)
-  const frame = kivio ? null : acpToolFrame(toolCall, parsed)
+  const frame = kivio ? null : acpToolFrame(toolCall)
   const resolved = acpToolAction(frame, reportedName)
     ?? (toolCall.source === 'external_cli' ? acpTitleAction(reportedName) : undefined)
     ?? reportedName
@@ -237,7 +236,7 @@ export function canonicalToolName(toolCall: ToolCallRecord): string {
   if (raw === 'send_message') return 'send_message'
   const folded = foldToolName(raw)
   if (folded === 'strreplaceeditor') {
-    const command = recordString(parsed?.command)
+    const command = recordString(parsedToolArguments(toolCall)?.command)
     if (command === 'view') return 'read'
     if (command === 'create') return 'write'
     return 'edit'
@@ -246,15 +245,18 @@ export function canonicalToolName(toolCall: ToolCallRecord): string {
   const canonical = TOOL_NAME_ALIASES[folded] ?? raw
   if (toolCall.source === 'external_cli') {
     if (canonical === 'web_search') {
-      const action = recordString(parsed?.action)
+      const action = recordString(parsedToolArguments(toolCall)?.action)
       if (action === 'openPage' || action === 'open_page') return 'web_fetch'
       if (action === 'findInPage' || action === 'find_in_page') return 'web_find_in_page'
     }
     if (canonical === 'bash' || canonical === 'run_command') {
-      const action = codexSingleCommandAction(parsed)
-      if (action?.type === 'read') return 'read'
-      if (action?.type === 'listFiles') return 'list_dir'
-      if (action?.type === 'search') return 'grep'
+      const rawArgs = toolCall.arguments ?? toolCall.args ?? toolCall.input
+      if (typeof rawArgs !== 'string' || rawArgs.includes('commandActions')) {
+        const action = codexSingleCommandAction(parsedToolArguments(toolCall))
+        if (action?.type === 'read') return 'read'
+        if (action?.type === 'listFiles') return 'list_dir'
+        if (action?.type === 'search') return 'grep'
+      }
     }
   }
   return canonical
@@ -1250,7 +1252,48 @@ const KIVIO_SUBAGENT_ORCHESTRATION_TOOLS = new Set([
   'kivio_submit_output',
 ])
 
+const toolCategoryCache = new WeakMap<ToolCallRecord, {
+  rawName: string
+  source: unknown
+  serverId: unknown
+  serverName: unknown
+  rawArgs: unknown
+  rawStructured: unknown
+  category: ToolGroupCategory
+}>()
+
 function categorizeTool(toolCall: ToolCallRecord): ToolGroupCategory {
+  const rawName = toolRecordRawName(toolCall)
+  const serverId = toolCall.server_id ?? toolCall.serverId
+  const serverName = toolCall.server_name ?? toolCall.serverName
+  const rawArgs = toolCall.arguments ?? toolCall.args ?? toolCall.input
+  const rawStructured = toolCall.structured_content ?? toolCall.structuredContent
+  const cached = toolCategoryCache.get(toolCall)
+  if (
+    cached
+    && cached.rawName === rawName
+    && cached.source === toolCall.source
+    && cached.serverId === serverId
+    && cached.serverName === serverName
+    && cached.rawArgs === rawArgs
+    && cached.rawStructured === rawStructured
+  ) {
+    return cached.category
+  }
+  const category = computeToolCategory(toolCall)
+  toolCategoryCache.set(toolCall, {
+    rawName,
+    source: toolCall.source,
+    serverId,
+    serverName,
+    rawArgs,
+    rawStructured,
+    category,
+  })
+  return category
+}
+
+function computeToolCategory(toolCall: ToolCallRecord): ToolGroupCategory {
   const kivioName = kivioMcpInvocation(toolCall)?.name
   if (kivioName && KIVIO_SUBAGENT_ORCHESTRATION_TOOLS.has(kivioName)) {
     return 'subAgent'

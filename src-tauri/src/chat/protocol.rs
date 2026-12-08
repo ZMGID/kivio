@@ -2789,16 +2789,19 @@ fn schedule_delta_flush<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str) {
     let run_id = run_id.to_string();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(DELTA_COALESCE_WINDOW).await;
-        let state = app.state::<AppState>();
-        // emit 必须在锁内：本任务与 emit_run_event 并发时，锁外 emit 会把已按 seq
-        // 入库的事件乱序发出（前端会误判丢事件、白触发一次 sync）。
-        let mut hub = state.chat_protocol().hub();
-        if let Some(run) = hub.runs.get_mut(&run_id) {
-            run.flush_scheduled = false;
-        }
-        if let Some(envelope) = hub.flush_pending_delta(&run_id) {
-            emit_protocol(&app, ChatProtocolEvent::Run(envelope));
-        }
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let state = app.state::<AppState>();
+            // emit 必须在锁内：本任务与 emit_run_event 并发时，锁外 emit 会把已按 seq
+            // 入库的事件乱序发出（前端会误判丢事件、白触发一次 sync）。
+            let mut hub = state.chat_protocol().hub();
+            if let Some(run) = hub.runs.get_mut(&run_id) {
+                run.flush_scheduled = false;
+            }
+            if let Some(envelope) = hub.flush_pending_delta(&run_id) {
+                emit_protocol(&app, ChatProtocolEvent::Run(envelope));
+            }
+        })
+        .await;
     });
 }
 

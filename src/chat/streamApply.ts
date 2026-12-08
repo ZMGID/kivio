@@ -128,15 +128,20 @@ export function upsertStreamSegment(
 ): ChatMessageSegment[] {
   const incomingToolCallId = segmentToolCallId(incoming)
   const tail = segments.at(-1)
-  const index = incoming.kind !== 'tool' && tail?.id === incoming.id
-    ? segments.length - 1
-    : segments.findIndex((segment) => (
+  let index = -1
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const segment = segments[i]
+    if (
       segment.id === incoming.id ||
       (incoming.kind === 'tool' &&
         segment.kind === 'tool' &&
-        incomingToolCallId &&
+        Boolean(incomingToolCallId) &&
         segmentToolCallId(segment) === incomingToolCallId)
-    ))
+    ) {
+      index = i
+      break
+    }
+  }
   const existing = index >= 0 ? segments[index] : null
   const nextText = incoming.kind === 'tool'
     ? incoming.text ?? existing?.text ?? null
@@ -181,10 +186,12 @@ export function upsertToolStreamSegment(
 ): ChatMessageSegment[] {
   const toolCallId = record.id || record.toolCallId || ''
   if (!toolCallId) return segments
-  const exists = segments.some(
-    (segment) => segment.kind === 'tool' && segmentToolCallId(segment) === toolCallId,
-  )
-  if (exists) return segments
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const segment = segments[i]
+    if (segment.kind === 'tool' && segmentToolCallId(segment) === toolCallId) {
+      return segments
+    }
+  }
   return upsertStreamSegment(segments, {
     id: `seg_tool_${toolCallId}`,
     kind: 'tool',
@@ -310,10 +317,20 @@ export function applyToolRecordToSnapshot(
 ) {
   snapshot.streaming = true
   snapshot.reasoningStreaming = false
-  const index = snapshot.toolCalls.findIndex((item) => item.id === record.id)
-  snapshot.toolCalls = index < 0
-    ? [...snapshot.toolCalls, record]
-    : snapshot.toolCalls.map((item, i) => (i === index ? mergeToolRecord(item, record) : item))
+  let index = -1
+  for (let i = snapshot.toolCalls.length - 1; i >= 0; i -= 1) {
+    if (snapshot.toolCalls[i].id === record.id) {
+      index = i
+      break
+    }
+  }
+  if (index < 0) {
+    snapshot.toolCalls = [...snapshot.toolCalls, record]
+  } else {
+    const next = snapshot.toolCalls.slice()
+    next[index] = mergeToolRecord(snapshot.toolCalls[index], record)
+    snapshot.toolCalls = next
+  }
   snapshot.segments = upsertToolStreamSegment(snapshot.segments, record)
 }
 

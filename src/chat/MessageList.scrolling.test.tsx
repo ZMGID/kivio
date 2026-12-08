@@ -604,3 +604,23 @@ it('does not pull a detached conversation to the bottom when leaving a streaming
     .find((value) => String(list.options.getItemKey(value)).endsWith(':b-10'))!
   expect(viewport.scrollTop).toBe((list.measurementsCache[index]?.start ?? list.getOffsetForIndex(index, 'start')?.[0])! + 5)
 })
+
+it('gives the sticky live status and queue footer an opaque elevated surface while pinning bottom', async () => {
+  act(() => setCoarse({ streaming: true }))
+  const { container } = render(
+    <MessageList
+      conversationId="sticky-footer-surface"
+      messages={[{ id: 'q-1', role: 'user', content: 'Run long script', timestamp: 1 }]}
+      pendingInjections={[{ id: 'queued-1', content: '是自动回复的吗？', attachments: [], steering: false }]}
+    />,
+  )
+  await act(async () => { await Promise.resolve() })
+  const stickyFooter = container.querySelector<HTMLElement>('[data-chat-message-list-item="tail"] [style*="sticky"]')
+  expect(stickyFooter).not.toBeNull()
+  expect(stickyFooter!.className).toContain('bg-[var(--theme-surface)]')
+  expect(stickyFooter!.className).toContain('z-[1]')
+  expect(stickyFooter).toHaveTextContent('是自动回复的吗？')
+
+  act(() => setCoarse({ streaming: false }))
+  expect(container.querySelector('[data-chat-message-list-item="tail"] [style*="sticky"]')).toBeNull()
+})

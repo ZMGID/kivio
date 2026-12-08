@@ -134,7 +134,11 @@ describe('stream preview owner', () => {
     owner.activate('a')
     owner.receive(packet('a', 'run-a', 'run_started'))
     owner.receive(packet('a', 'run-a', 'text_delta', 'already visible'))
+    vi.runAllTimers()
+    expect(getSnapshot().content).toBe('already visible')
     owner.receive({ ...packet('a', 'run-a', 'run_started'), restoredFromSnapshot: true })
+    // Snapshot restoration must not synchronously flash an empty frame before replaying deltas.
+    expect(getSnapshot().content).toBe('already visible')
     owner.receive(packet('a', 'run-a', 'text_delta', 'already visible plus recovered text'))
     vi.runAllTimers()
     expect(getSnapshot().content).toBe('already visible plus recovered text')

@@ -332,23 +332,30 @@ function applySnapshot(snapshot: ChatRunSnapshot) {
   const orderedSegments = [...snapshot.segments].sort((left, right) => left.order - right.order)
   // A CLI can interleave unsegmented text with timeline entries. Restore the
   // aggregate independently when the segments cannot reproduce its prefix.
-  const segmentPrefix = (kind: 'text' | 'reasoning', full: string) => {
-    const text = orderedSegments.filter(segment => segment.kind === kind).map(segment => segment.text ?? '').join('')
-    return !full || full.startsWith(text) ? text : null
+  const segmentPrefixLength = (kind: 'text' | 'reasoning', full: string): number | null => {
+    let offset = 0
+    for (const segment of orderedSegments) {
+      if (segment.kind !== kind) continue
+      const part = segment.text ?? ''
+      if (!part) continue
+      if (full && !full.startsWith(part, offset)) return null
+      offset += part.length
+    }
+    return offset
   }
-  const contentPrefix = segmentPrefix('text', snapshot.content)
-  const reasoningPrefix = segmentPrefix('reasoning', snapshot.reasoning)
+  const contentPrefixLength = segmentPrefixLength('text', snapshot.content)
+  const reasoningPrefixLength = segmentPrefixLength('reasoning', snapshot.reasoning)
   for (const segment of orderedSegments) {
     const text = segment.text ?? ''
     if (segment.kind === 'reasoning') {
-      dispatch(syntheticEnvelope(snapshot, { type: 'reasoning_delta', delta: reasoningPrefix === null ? '' : text, segment }), restored)
+      dispatch(syntheticEnvelope(snapshot, { type: 'reasoning_delta', delta: reasoningPrefixLength === null ? '' : text, segment }), restored)
     } else {
-      const delta = segment.kind === 'text' && contentPrefix !== null ? text : ''
+      const delta = segment.kind === 'text' && contentPrefixLength !== null ? text : ''
       dispatch(syntheticEnvelope(snapshot, { type: 'text_delta', delta, segment }), restored)
     }
   }
-  const reasoning = snapshot.reasoning.slice(reasoningPrefix?.length ?? 0)
-  const content = snapshot.content.slice(contentPrefix?.length ?? 0)
+  const reasoning = snapshot.reasoning.slice(reasoningPrefixLength ?? 0)
+  const content = snapshot.content.slice(contentPrefixLength ?? 0)
   if (reasoning) dispatch(syntheticEnvelope(snapshot, { type: 'reasoning_delta', delta: reasoning, segment: null }), restored)
   if (content) dispatch(syntheticEnvelope(snapshot, { type: 'text_delta', delta: content, segment: null }), restored)
   for (const tool of snapshot.tools) {
@@ -394,9 +401,8 @@ function handleLiveEvent(payload: unknown) {
     reportIssue('version_mismatch')
     return
   }
-  // Ajv 全量校验只在 dev 跑：事件由同进程 Rust 端生成（protocol.rs 是唯一源），
-  // 生产环境每条 live 事件 ~10µs 的 schema 校验是纯税,多对话并发时全落在主线程。
-  // 低频的 sync 快照仍始终校验（syncChatProtocol 里的 validateSync）。
+  // Ajv 全量校验只在 dev 跑：事件与 sync 快照均由同进程 Rust 端生成（protocol.rs 是唯一源），
+  // 生产环境只做顶层结构与语义不变量校验，避免超大快照在主线程上耗费数十毫秒跑递归 schema 校验。
   if (import.meta.env.DEV && !validateEvent(payload)) {
     console.error('Rejected invalid chat protocol event', validateEvent.errors, payload)
     const conversationId = (payload as { conversationId?: unknown }).conversationId
@@ -509,6 +515,16 @@ export function syncChatProtocol(conversationId: string, after?: ChatHistoryCurs
   return replay
 }
 
+function hasValidSyncShape(value: unknown): value is ChatSyncResult {
+  if (typeof value !== 'object' || value === null) return false
+  const candidate = value as Partial<ChatSyncResult>
+  return (
+    (candidate.conversationRevision === null || typeof candidate.conversationRevision === 'number')
+    && Array.isArray(candidate.missingRunIds)
+    && Array.isArray(candidate.runs)
+  )
+}
+
 async function replayChatProtocol(conversationId: string, after?: ChatHistoryCursor) {
   let checkpoint: ChatSyncCheckpoint | undefined
   let acceptedSync = false
@@ -535,13 +551,13 @@ async function replayChatProtocol(conversationId: string, after?: ChatHistoryCur
       reportIssue('version_mismatch')
       return
     }
-    if (!validateSync(result)) {
+    if (!hasValidSyncShape(result) || (import.meta.env.DEV && !validateSync(result))) {
       console.error('Rejected invalid chat protocol sync result', validateSync.errors, result)
       reportIssue('invalid_event')
       retrySync(conversationId)
       return
     }
-    const validated = result as ChatSyncResult
+    const validated = result
     const invalidRun = validated.runs.find((run) => (
       run.kind === 'snapshot'
         ? !isSemanticallyValidSnapshot(conversationId, run.snapshot)

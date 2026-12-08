@@ -57,33 +57,62 @@ function codeModeSchedule(structured: Record<string, unknown>): Invocation | nul
   return schedule
 }
 
-export function kivioMcpInvocation(tool: ToolCallRecord): Invocation | null {
-  const rawName = tool.tool_name || tool.toolName || tool.name || ''
-  const structured = record(tool.structured_content ?? tool.structuredContent)
+const invocationCache = new WeakMap<ToolCallRecord, {
+  rawName: string
+  source: unknown
+  serverId: unknown
+  serverName: unknown
+  rawArgs: unknown
+  rawStructured: unknown
+  value: Invocation | null
+}>()
+
+function computeKivioMcpInvocation(
+  tool: ToolCallRecord,
+  rawName: string,
+  serverId: unknown,
+  serverName: unknown,
+  rawArgs: unknown,
+  rawStructured: unknown,
+): Invocation | null {
+  const structured = record(rawStructured)
   const bareNative = tool.source === 'native' ? rawName.replace(/^native__/, '').toLowerCase() : ''
   const hasKivioServer = tool.source !== 'native'
-    && (isKivioServer(tool.server_id ?? tool.serverId)
-      || isKivioServer(tool.server_name ?? tool.serverName))
+    && (isKivioServer(serverId) || isKivioServer(serverName))
   const acp = structured.sessionUpdate === 'tool_call' || structured.sessionUpdate === 'tool_call_update'
-  const input = parsedRecord(tool.arguments ?? tool.args ?? tool.input)
-  const args = record(structured.rawInput ?? input.rawInput ?? (Object.keys(input).length || 'kivioMcpResult' in structured ? input : structured))
-  if (bareNative && nativeOrchestrationTools.has(bareNative)) {
-    return invocation(bareNative, args)
+
+  let resolvedInput: Record<string, unknown> | undefined
+  let resolvedArgs: Record<string, unknown> | undefined
+  const getInput = () => (resolvedInput ??= parsedRecord(rawArgs))
+  const getArgs = () => {
+    if (resolvedArgs) return resolvedArgs
+    const input = getInput()
+    resolvedArgs = record(structured.rawInput ?? input.rawInput ?? (Object.keys(input).length || 'kivioMcpResult' in structured ? input : structured))
+    return resolvedArgs
   }
-  if (bareNative === 'write' && typeof input.path === 'string' && input.path.trim().startsWith('tool://')) {
-    const onDemandName = input.path.trim().slice('tool://'.length).trim().toLowerCase()
-    if (nativeOrchestrationTools.has(onDemandName)) {
-      return invocation(onDemandName, parsedRecord(input.content))
+
+  if (bareNative && nativeOrchestrationTools.has(bareNative)) {
+    return invocation(bareNative, getArgs())
+  }
+  if (bareNative === 'write' && (typeof rawArgs !== 'string' || rawArgs.includes('tool:'))) {
+    const input = getInput()
+    if (typeof input.path === 'string' && input.path.trim().startsWith('tool://')) {
+      const onDemandName = input.path.trim().slice('tool://'.length).trim().toLowerCase()
+      if (nativeOrchestrationTools.has(onDemandName)) {
+        return invocation(onDemandName, parsedRecord(input.content))
+      }
     }
   }
   if (acp && tool.source === 'external_cli') {
     const metadata = record(record(structured._meta)['x.ai/tool'])
     if (metadata.name === 'use_tool' && metadata.namespace === 'grok_build') {
+      const args = getArgs()
       const inner = /^Kivio-server__([a-z0-9_]+)$/.exec(text(args.tool_name))?.[1]
       return inner ? invocation(inner, record(args.tool_input)) : null
     }
     if (geminiDispatcherId.test(text(structured.toolCallId))) {
-      if (structured.rawInput || input.rawInput) return invocation('tool_call', args)
+      const input = getInput()
+      if (structured.rawInput || input.rawInput) return invocation('tool_call', getArgs())
       // Gemini sends a display title without raw input. The qualified call ID identifies the dispatcher.
       if (/^tool_call\(name: schedule(?:,|\))/.test(text(structured.title))) return { name: 'schedule', args: {} }
       return null
@@ -94,6 +123,7 @@ export function kivioMcpInvocation(tool: ToolCallRecord): Invocation | null {
     .find(Boolean) ?? (hasKivioServer ? rawName : '')
   if (!name) return acp && tool.source === 'external_cli' && (rawName === 'execute' || structured.name === 'execute')
     ? codeModeSchedule(structured) : null
+  const input = getInput()
   if (acp && name === 'tool_call' && !structured.rawInput && !input.rawInput && structured.status === 'pending') {
     const blocks = structured.content
     if (Array.isArray(blocks) && blocks.length === 1) {
@@ -101,7 +131,38 @@ export function kivioMcpInvocation(tool: ToolCallRecord): Invocation | null {
       if (content.type === 'text') return invocation(name, parsedRecord(content.text))
     }
   }
-  return invocation(name, args)
+  return invocation(name, getArgs())
+}
+
+export function kivioMcpInvocation(tool: ToolCallRecord): Invocation | null {
+  const rawName = tool.tool_name || tool.toolName || tool.name || ''
+  const serverId = tool.server_id ?? tool.serverId
+  const serverName = tool.server_name ?? tool.serverName
+  const rawArgs = tool.arguments ?? tool.args ?? tool.input
+  const rawStructured = tool.structured_content ?? tool.structuredContent
+  const cached = invocationCache.get(tool)
+  if (
+    cached
+    && cached.rawName === rawName
+    && cached.source === tool.source
+    && cached.serverId === serverId
+    && cached.serverName === serverName
+    && cached.rawArgs === rawArgs
+    && cached.rawStructured === rawStructured
+  ) {
+    return cached.value
+  }
+  const value = computeKivioMcpInvocation(tool, rawName, serverId, serverName, rawArgs, rawStructured)
+  invocationCache.set(tool, {
+    rawName,
+    source: tool.source,
+    serverId,
+    serverName,
+    rawArgs,
+    rawStructured,
+    value,
+  })
+  return value
 }
 
 function recordedResult(tool: ToolCallRecord): unknown {

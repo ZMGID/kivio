@@ -386,7 +386,7 @@ export function createStreamPreviewOwner() {
         const frozen = cancellationFreezes.get(payload.conversationId)
         if (frozen?.kind === 'single' && frozen.snapshot === snapshot) frozen.terminal = true
       }
-      showLater(payload.conversationId, snapshot, terminal || payload.type === 'run_started')
+      showLater(payload.conversationId, snapshot, terminal || (payload.type === 'run_started' && !payload.restoredFromSnapshot))
       return { accepted: true, target: 'single', terminal }
     },
     /** Projects run-scoped cards/status after the execution owner accepted them. */

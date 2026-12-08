@@ -48,14 +48,7 @@ impl Store {
                     serde_json::to_string(&snapshot)?
                 ],
             )?;
-            tx.execute(
-                "INSERT INTO events(record) VALUES(?1)",
-                [serde_json::to_string(&RecordRef::Event(
-                    &ChatRunEvent::RunStarted {
-                        recovery: snapshot.recovery.clone(),
-                    },
-                ))?],
-            )?;
+            tx.execute("INSERT INTO events(record) VALUES('')", [])?;
             tx.execute(
                 "INSERT INTO projection_cursor VALUES(1,?1)",
                 [tx.last_insert_rowid()],
@@ -64,7 +57,12 @@ impl Store {
         }
         temporary.persist_noclobber(path)?;
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        connection.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-4000;",
+        )?;
         Ok(Self {
             connection,
             metadata: snapshot,
@@ -105,21 +103,26 @@ impl Store {
 
     pub(super) fn append(&mut self, record: RecordRef<'_>) -> StoreResult<()> {
         let tx = self.connection.transaction()?;
-        tx.execute(
-            "INSERT INTO events(record) VALUES(?1)",
-            [serde_json::to_string(&record)?],
-        )?;
-        let sequence = tx.last_insert_rowid();
-        match record {
-            RecordRef::Event(event) => project_event(&tx, sequence, &mut self.metadata, event)?,
-            RecordRef::HostMessage(_) | RecordRef::Artifacts(_) => {
-                tx.execute("INSERT INTO deliveries VALUES(?1)", [sequence])?;
+        let sequence = match record {
+            RecordRef::Event(event) => {
+                tx.prepare_cached("INSERT INTO events(record) VALUES('')")?
+                    .execute([])?;
+                let sequence = tx.last_insert_rowid();
+                project_event(&tx, sequence, &mut self.metadata, event)?;
+                sequence
             }
-        }
-        tx.execute(
-            "UPDATE projection_cursor SET sequence=?1 WHERE id=1",
-            [sequence],
-        )?;
+            RecordRef::HostMessage(_) | RecordRef::Artifacts(_) => {
+                let encoded = serde_json::to_string(&record)?;
+                tx.prepare_cached("INSERT INTO events(record) VALUES(?1)")?
+                    .execute([encoded])?;
+                let sequence = tx.last_insert_rowid();
+                tx.prepare_cached("INSERT INTO deliveries VALUES(?1)")?
+                    .execute([sequence])?;
+                sequence
+            }
+        };
+        tx.prepare_cached("UPDATE projection_cursor SET sequence=?1 WHERE id=1")?
+            .execute([sequence])?;
         tx.commit()?;
         Ok(())
     }
@@ -147,10 +150,8 @@ fn append_part(
     body: &str,
 ) -> StoreResult<()> {
     if !body.is_empty() {
-        tx.execute(
-            "INSERT INTO text_parts VALUES(?1,?2,?3,?4)",
-            params![seq, lane, segment, body],
-        )?;
+        tx.prepare_cached("INSERT INTO text_parts VALUES(?1,?2,?3,?4)")?
+            .execute(params![seq, lane, segment, body])?;
     }
     Ok(())
 }
@@ -196,13 +197,36 @@ fn project_event(
                 return Ok(());
             }
         }
-        ChatRunEvent::TextSegmentReplaced { .. }
-        | ChatRunEvent::StreamAttemptDiscarded { .. }
-        | ChatRunEvent::RunCancelled { .. }
-        | ChatRunEvent::RunCompleted { .. }
-        | ChatRunEvent::RunFailed { .. } => {
-            // Corrections may replace arbitrary prior text or truncate by Unicode
-            // character count. Apply the same reducer as the live conversation.
+        ChatRunEvent::TextSegmentReplaced {
+            segment_id,
+            text,
+            content,
+        } => {
+            if state.segments.iter().any(|segment| segment.id == *segment_id) {
+                tx.prepare_cached("DELETE FROM text_parts WHERE lane=?1")?
+                    .execute([CONTENT])?;
+                tx.prepare_cached("DELETE FROM text_parts WHERE lane=?1 AND segment=?2")?
+                    .execute(params![SEGMENT, segment_id])?;
+                append_part(tx, seq, CONTENT, "", content)?;
+                append_part(tx, seq, SEGMENT, segment_id, text)?;
+            }
+            return Ok(());
+        }
+        ChatRunEvent::RunCancelled { full, .. }
+        | ChatRunEvent::RunCompleted { full, .. }
+        | ChatRunEvent::RunFailed { full, .. } => {
+            protocol::fold_snapshot(state, event, true);
+            if !full.is_empty() {
+                tx.prepare_cached("DELETE FROM text_parts WHERE lane=?1")?
+                    .execute([CONTENT])?;
+                append_part(tx, seq, CONTENT, "", &std::mem::take(&mut state.content))?;
+            } else {
+                state.content.clear();
+            }
+        }
+        ChatRunEvent::StreamAttemptDiscarded { .. } => {
+            // Discarded attempts truncate trailing text by Unicode character count
+            // and drop rolled-back segment IDs using the live conversation reducer.
             load_text(tx, state)?;
             protocol::fold_snapshot(state, event, true);
             tx.execute("DELETE FROM text_parts", [])?;
@@ -226,10 +250,8 @@ fn project_event(
         }
         _ => protocol::fold_snapshot(state, event, true),
     }
-    tx.execute(
-        "UPDATE run_projection SET metadata=?1 WHERE id=1",
-        [serde_json::to_string(state)?],
-    )?;
+    tx.prepare_cached("UPDATE run_projection SET metadata=?1 WHERE id=1")?
+        .execute([serde_json::to_string(state)?])?;
     Ok(())
 }
 

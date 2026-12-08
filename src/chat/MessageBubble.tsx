@@ -324,13 +324,15 @@ function ArtifactImage({
 function selectGalleryImageArtifacts(
   messageArtifacts: ChatToolArtifact[],
   toolCalls: ToolCallRecord[],
-  contentForRefs: string,
+  contentForRefs: string | (() => string),
 ): ChatToolArtifact[] {
   const messageImages = messageArtifacts.filter(isImageArtifact)
+  let resolvedContent: string | null = null
+  const content = () => (resolvedContent ??= typeof contentForRefs === 'function' ? contentForRefs() : contentForRefs)
   let cachedSources: ReadonlySet<string> | null = null
-  const sources = () => (cachedSources ??= markdownImageSources(contentForRefs))
+  const sources = () => (cachedSources ??= markdownImageSources(content()))
   const notReferenced = (a: ChatToolArtifact) =>
-    isImageArtifact(a) && !artifactIsReferenced(contentForRefs, sources(), a)
+    isImageArtifact(a) && !artifactIsReferenced(content(), sources(), a)
 
   if (messageImages.length > 0) {
     const fromMessage = messageImages.filter(notReferenced)
@@ -1396,10 +1398,9 @@ function TimelineSegments({
     if (item.type === 'text') {
       if (!showAnswer) return
       if (!segmentText(item.segment).trim()) return
-      // Keep live answers and the trailing reply mounted. Earlier sections of a
-      // completed reply can use the same offscreen blocks as work between tools.
-      if (item.segment.phase === 'tool_loop' || item.segment.phase === 'auxiliary'
-        || (index < lastWorkIndex && (completed || item.segment.phase !== 'answer'))) {
+      // Keep the trailing reply mounted. Earlier sections before the last work
+      // group use the same offscreen blocks during long live runs and after completion.
+      if (item.segment.phase === 'tool_loop' || item.segment.phase === 'auxiliary' || index < lastWorkIndex) {
         deferredKeys.add(item.segment.id)
       }
       const sourceId = JSON.stringify([ownerMessageId, item.segment.id])
@@ -1914,25 +1915,31 @@ function MessageBubbleComponent({
     const hasTimelineSegments = timelineSegments.length > 0
     const messageArtifacts = message.artifacts ?? []
     const toolArtifacts = toolCalls.flatMap((toolCall) => toolCall.artifacts ?? [])
-    const artifactReferenceTexts = [
-      message.content,
-      ...timelineSegments.map((segment) => segmentText(segment)),
-    ]
-    const artifactReferenceContent = artifactReferenceTexts.join('\n\n')
+    let cachedReferenceTexts: string[] | null = null
+    const getArtifactReferenceTexts = () => (
+      cachedReferenceTexts ??= [
+        message.content,
+        ...timelineSegments.map((segment) => segmentText(segment)),
+      ]
+    )
     const storedArtifacts = [...messageArtifacts, ...toolArtifacts]
     const generatedImages = cliGeneratedImages(toolCalls, storedArtifacts)
     const localArtifacts = [...storedArtifacts, ...generatedImages]
-    const localIds = new Set(localArtifacts.map(artifactId))
-    const selectedIds = new Set([
-      ...referencedArtifactIds(artifactReferenceTexts),
-      ...toolCalls.flatMap(tool => artifactPresentationFromToolCall(tool)?.artifactIds ?? []),
-    ])
-    const earlierReferencedArtifacts = [...selectedIds]
-      .filter(id => !localIds.has(id))
-      .flatMap(id => {
-        const artifact = conversationArtifactsById?.get(id)
-        return artifact ? [artifact] : []
-      })
+    const earlierReferencedArtifacts = conversationArtifactsById && conversationArtifactsById.size > 0
+      ? (() => {
+          const localIds = new Set(localArtifacts.map(artifactId))
+          const selectedIds = new Set([
+            ...referencedArtifactIds(getArtifactReferenceTexts()),
+            ...toolCalls.flatMap(tool => artifactPresentationFromToolCall(tool)?.artifactIds ?? []),
+          ])
+          return [...selectedIds]
+            .filter(id => !localIds.has(id))
+            .flatMap(id => {
+              const artifact = conversationArtifactsById.get(id)
+              return artifact ? [artifact] : []
+            })
+        })()
+      : []
     // A later reply may cite an artifact produced by an earlier turn. Only add
     // the cited or explicitly presented IDs so unrelated files cannot affect relative image matching.
     const nextRenderArtifacts = [...earlierReferencedArtifacts, ...localArtifacts]
@@ -1953,7 +1960,7 @@ function MessageBubbleComponent({
     const galleryImageArtifacts = selectGalleryImageArtifacts(
       [...legacyMessageArtifacts, ...generatedImages],
       legacyToolCalls,
-      artifactReferenceContent,
+      () => getArtifactReferenceTexts().join('\n\n'),
     )
     const generatedFileArtifacts = [
       ...legacyMessageArtifacts,

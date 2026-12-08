@@ -195,7 +195,7 @@ pub async fn chat_close_conversation_popout(
 }
 
 #[tauri::command]
-pub fn chat_list_conversation_popouts(app: AppHandle) -> Vec<String> {
+pub async fn chat_list_conversation_popouts(app: AppHandle) -> Vec<String> {
     list_popout_conversation_ids(&app)
 }
 
