@@ -202,7 +202,12 @@ pub fn run() {
     };
 
     tauri::Builder::default()
-        .register_uri_scheme_protocol("kivio-preview", |context, request| html_preview::serve(context.app_handle(), request))
+        .register_asynchronous_uri_scheme_protocol("kivio-preview", |context, request, responder| {
+            let app = context.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(html_preview::serve(&app, request));
+            });
+        })
         .plugin(init_single_instance(|app, _args, _cwd| {
             if let Err(err) = open_settings_window_for_activation(app) {
                 eprintln!("Single-instance activation failed: {err}");

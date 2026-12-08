@@ -56,11 +56,9 @@ fn find_tag(page: &str, target: &[u8], want_closing: bool) -> Option<usize> {
     let bytes = page.as_bytes();
     let mut cursor = 0;
     while cursor < bytes.len() {
-        let start = cursor + bytes[cursor..].iter().position(|byte| *byte == b'<')?;
+        let start = cursor + page[cursor..].find('<')?;
         if bytes[start..].starts_with(b"<!--") {
-            let end = bytes[start + 4..]
-                .windows(3)
-                .position(|part| part == b"-->")?;
+            let end = page[start + 4..].find("-->")?;
             cursor = start + 4 + end + 3;
             continue;
         }
@@ -77,14 +75,11 @@ fn find_tag(page: &str, target: &[u8], want_closing: bool) -> Option<usize> {
             name_end += 1;
         }
         let mut end = name_end;
-        let mut quote = None;
         while let Some(&byte) = bytes.get(end) {
-            if let Some(delimiter) = quote {
-                if byte == delimiter {
-                    quote = None;
-                }
-            } else if byte == b'\'' || byte == b'"' {
-                quote = Some(byte);
+            if byte == b'\'' || byte == b'"' {
+                // Published images can put megabytes of base64 in one attribute.
+                end += 1;
+                end += page[end..].find(char::from(byte))?;
             } else if byte == b'>' {
                 break;
             }
@@ -126,10 +121,11 @@ fn find_tag(page: &str, target: &[u8], want_closing: bool) -> Option<usize> {
         {
             let mut raw_cursor = end;
             loop {
-                let next = raw_cursor
-                    + bytes[raw_cursor..]
-                        .windows(2)
-                        .position(|part| part == b"</")?;
+                let next = raw_cursor + page[raw_cursor..].find('<')?;
+                if bytes.get(next + 1) != Some(&b'/') {
+                    raw_cursor = next + 1;
+                    continue;
+                }
                 let close_start = next + 2;
                 let close_end = close_start + name.len();
                 if bytes
