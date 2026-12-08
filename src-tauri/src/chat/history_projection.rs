@@ -706,38 +706,45 @@ impl View<'_> {
         } else {
             MAX_ITEMS
         };
-        let candidates = stmt
-            .query_map(
-                params![
-                    bounds.start as i64,
-                    bounds.end as i64,
-                    defer,
-                    (limit + SIBLINGS + 1) as i64
-                ],
-                |r| {
-                    let role: String = r.get(0)?;
-                    Ok(Candidate {
-                        user: role == "user",
-                        assistant: role == "assistant",
-                        group: r.get(1)?,
-                        bytes: r.get::<_, i64>(2)? as usize,
-                    })
-                },
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = stmt.query_map(
+            params![
+                bounds.start as i64,
+                bounds.end as i64,
+                defer,
+                (limit + SIBLINGS + 1) as i64
+            ],
+            |r| {
+                let role: String = r.get(0)?;
+                Ok(Candidate {
+                    user: role == "user",
+                    assistant: role == "assistant",
+                    group: r.get(1)?,
+                    bytes: r.get::<_, i64>(2)? as usize,
+                })
+            },
+        )?;
+        let mut candidates = Vec::new();
         let mut count = 0;
         let mut bytes = 0usize;
         let mut users = 0;
-        for row in candidates.iter().take(limit) {
-            if count > 0
-                && (bytes.saturating_add(row.bytes) > MAX_BYTES
-                    || users == turns && (!forward || row.user))
+        while let Some(row) = rows.next() {
+            let row = row?;
+            if count == limit
+                || count > 0
+                    && (bytes.saturating_add(row.bytes) > MAX_BYTES
+                        || users == turns && (!forward || row.user))
             {
+                // Only the adjacent answer/question and its siblings can extend this page.
+                candidates.push(row);
+                for nearby in rows.take(SIBLINGS + 1) {
+                    candidates.push(nearby?);
+                }
                 break;
             }
             count += 1;
             bytes = bytes.saturating_add(row.bytes);
             users += usize::from(row.user);
+            candidates.push(row);
         }
         if users == 0 {
             count = count.min(MAX_ITEMS);
