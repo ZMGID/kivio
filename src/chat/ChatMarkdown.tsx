@@ -447,15 +447,34 @@ function mermaidThemeVariables() {
   }
 }
 
+function highlightNearViewport(code: string) {
+  return code.length > 1024 && typeof IntersectionObserver !== 'undefined'
+}
+
 function CodeBlock({ code, language, actions }: { code: string; language: string; actions?: ReactNode }) {
   const t = useT()
   const normalizedCode = useMemo(() => normalizeCodeBlockText(code), [code])
   // 上下文为 true 时只放转义后的全文，不调用 highlightCode。Block memo 不订阅这个上下文，
   // 所以这里自己读：定稿变 false 后仍会重渲，再走缓存高亮。岛一旦 hydrate 不拆这块，<pre>/<code> 仍在。
   const streaming = useContext(MarkdownStreamingContext)
+  const figureRef = useRef<HTMLElement>(null)
+  const [approached, setApproached] = useState(false)
+  // A single virtual message can contain many screens of code. Keep its full
+  // selectable text and toolbar in layout, and mount the expensive token spans
+  // just ahead of the reader. Keep them mounted when scrolling back.
+  const waitForViewport = highlightNearViewport(code)
+  useEffect(() => {
+    const figure = figureRef.current
+    if (streaming || !waitForViewport || approached || !figure) return
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry?.isIntersecting) setApproached(true)
+    }, { root: figure.closest('.chat-scroll-viewport'), rootMargin: '640px 0px' })
+    observer.observe(figure)
+    return () => observer.disconnect()
+  }, [approached, streaming, waitForViewport])
   const highlighted = useMemo(
-    () => (streaming ? null : highlightCode(normalizedCode, language)),
-    [normalizedCode, language, streaming],
+    () => (streaming || (waitForViewport && !approached) ? null : highlightCode(normalizedCode, language)),
+    [approached, normalizedCode, language, streaming, waitForViewport],
   )
   const [copied, setCopied] = useState(false)
 
@@ -475,7 +494,7 @@ function CodeBlock({ code, language, actions }: { code: string; language: string
   // + lucide svg + svg 内的 rect/path + pre + code = 9 个节点，现在 6 个。
   // 每块省 3 个节点，231 块省约 700 个。
   return (
-    <figure className="not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-950 shadow-sm">
+    <figure ref={figureRef} className="not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-950 shadow-sm">
       <div
         className="kv-code-toolbar absolute right-1.5 top-1.5 z-10 flex items-center gap-1 rounded-md bg-[var(--bg-input)] pl-2"
         data-code-lang={codeLanguageLabel(language)}
@@ -513,7 +532,7 @@ function DeferredCodeBlock({ code, language }: { code: string; language: string 
     <ChatHeavyIsland
       minHeight={0}
       delayMs={180}
-      eager={conversationOpening || streaming}
+      eager={conversationOpening || streaming || highlightNearViewport(code)}
       fallback={(
         <figure className="not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-950 shadow-sm">
           <pre className="custom-scrollbar m-0 max-w-full overflow-x-auto bg-transparent px-4 pb-4 pt-10 text-[13px] leading-6 text-neutral-900">
