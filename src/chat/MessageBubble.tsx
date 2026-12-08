@@ -405,7 +405,7 @@ function ToolPresentationBlock({
     if (!reference || !conversationId) return null
     const src = api.htmlRenderUrl(conversationId, reference.attachmentId)
     if (!src) return null
-    return <HtmlFrame src={src} title={reference.title} initialHeight={reference.height}
+    return <HtmlFrame key={src} published src={src} title={reference.title} initialHeight={reference.height}
       onSendPrompt={onSendPrompt}
       onOpenInBrowser={(themeCss) => void api.openHtmlRender(conversationId, reference.attachmentId, themeCss)
         .catch((error) => notifyError(`${t.chatMsgOpenPageFailed}${String(error)}`))}

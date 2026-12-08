@@ -979,6 +979,59 @@ async function open(page) {
   await page.waitForFunction(() => window.chatTimeline)
 }
 
+test('keeps the two most recently visited published HTML pages alive within their conversation', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__TAURI_INTERNALS__ = {
+      convertFileSrc: path => '/published-page/' + path,
+      transformCallback: () => 1,
+      unregisterCallback() {},
+      invoke: async () => null,
+    }
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} }
+  })
+  await page.route('**/published-page/**', route => route.fulfill({
+    contentType: 'text/html',
+    body: '<input aria-label="Notes"><script>parent.postMessage({kivioHtmlPreview:"height",value:200},"*")</script>',
+  }))
+  await open(page)
+  const messages = Array.from({ length: 80 }, (_, i) => {
+    const answer = { id: 'reply-' + i, role: 'assistant', timestamp: 2, content: 'Answer ' + i }
+    if ([15, 40, 65].includes(i)) {
+      answer.tool_calls = [{
+        id: 'page', name: 'mcp__Kivio-server__html_render', source: 'external_cli', status: 'completed',
+        structured_content: { type: 'html_render', title: 'Page ' + i, height: 200,
+          attachmentId: 'htmlrender-12345678-1234-1234-1234-1234567890' + i },
+      }]
+      answer.segments = [
+        { kind: 'tool', phase: 'tool_loop', id: 'page-segment', order: 0, tool_call_id: 'page' },
+        { kind: 'text', phase: 'answer', id: 'answer', order: 1, text: answer.content },
+      ]
+    }
+    return [{ id: 'question-' + i, role: 'user', timestamp: 1, content: 'Question ' + i }, answer]
+  }).flat()
+  const show = (id, messages) => page.evaluate(conversation => chatTimeline.showConversation(conversation), { id, messages })
+  await show('conv_html_retention', messages)
+  const visit = async i => {
+    await page.evaluate(i => chatTimeline.sameSearch('reply-' + i), i)
+    await expect(page.locator(`[data-message-id="reply-${i}"]`)).toBeInViewport()
+  }
+  const frame = i => page.locator(`iframe[title="Page ${i}"]`)
+  const notes = i => frame(i).contentFrame().getByRole('textbox', { name: 'Notes' })
+  await visit(15)
+  await notes(15).fill('first draft')
+  await visit(40)
+  await notes(40).fill('saved draft')
+  await visit(65)
+  await notes(65).fill('latest draft')
+  await visit(79)
+  await expect(frame(15)).toHaveCount(0)
+  await show('conv_html_retention', [{ id: 'earlier', role: 'user', timestamp: 0, content: 'Earlier turn' }, ...messages])
+  await expect(notes(40)).toHaveValue('saved draft')
+  await expect(notes(65)).toHaveValue('latest draft')
+  await show('conv_html_fork', messages)
+  await expect(page.locator('iframe')).toHaveCount(0)
+})
+
 test('keeps the running tool name readable beside a long argument preview', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 640 })
   await open(page)

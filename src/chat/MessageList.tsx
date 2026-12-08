@@ -9,6 +9,7 @@ import {
 import { flushSync } from 'react-dom'
 import { ChevronDown, CircleStop, GitFork, RotateCcw } from 'lucide-react'
 import {
+  observeElementOffset as observeVirtualOffset,
   observeElementRect as observeVirtualRect,
   useVirtualizer,
   type Range,
@@ -213,12 +214,47 @@ const HEADING_NAVIGATOR_TOP_INSET_PX = 16
 // 布局稳定后尽早揭开；慢媒体或持续重排最多挡住已挂载的正文 2 秒。
 const OPEN_SETTLE_MAX_MS = 2_000
 const OPEN_SETTLE_QUIET_MS = 80
+const MAX_RETAINED_HTML_FRAMES = 2
+
+// Read the committed DOM before the virtualizer removes departing rows. This
+// also sees a newly mounted iframe whose document has not finished loading.
+function retainedHtmlIndexes(
+  root: HTMLElement | null,
+  retention: { layoutKey: string; lastSeen: WeakMap<Element, number> },
+  indexByKey: ReadonlyMap<string, number>,
+  range: Range,
+) {
+  if (root?.dataset.chatLayoutKey !== retention.layoutKey) return []
+  const frames = root.getElementsByClassName('chat-published-html-frame')
+  const candidates: Array<{ index: number; count: number; seen: number }> = []
+  const now = performance.now()
+  for (let i = 0; i < frames.length;) {
+    const row = frames[i].closest<HTMLElement>('[data-chat-row-key]')
+    if (!row) { i++; continue }
+    const count = row.getElementsByClassName('chat-published-html-frame').length
+    i += count
+    const index = indexByKey.get(row.dataset.chatRowKey ?? '')
+    if (index === undefined || count > MAX_RETAINED_HTML_FRAMES) continue
+    const seen = index >= range.startIndex && index <= range.endIndex ? now : retention.lastSeen.get(row) ?? now
+    retention.lastSeen.set(row, seen)
+    candidates.push({ index, count, seen })
+  }
+  candidates.sort((a, b) => b.seen - a.seen)
+  let remaining = MAX_RETAINED_HTML_FRAMES
+  const retained: number[] = []
+  for (const { index, count } of candidates) {
+    if (count > remaining) continue
+    retained.push(index)
+    remaining -= count
+    if (!remaining) break
+  }
+  return retained
+}
 
 
 
 
-// 列表里每一项的统一形态。已加载的历史窗口交给虚拟列表（virtualizer 只渲可见项），
-// 屏外的气泡连同其 KaTeX host / Markdown / 图片 DOM 真正从 DOM 卸载。
+// 历史窗口按行虚拟化；离开挂载范围的气泡只为最近使用的 HTML 页面保留少量实例。
 type HistoryRenderItem =
   | { kind: 'spacer'; key: 'padding-top' | 'padding-bottom'; size: number }
   | { kind: 'message'; key: string; message: ChatMessage; sentModels?: GroupModelLabel[]; estimatedWorkDurationMs?: number }
@@ -1283,7 +1319,7 @@ function MessageListBase({
   // Persistent measurements apply only to history. The live handoff has one
   // temporary estimate, consumed by measureRow when the committed row mounts.
   const viewportHeight = viewportEl?.clientHeight || 800
-  const estimatedSizeByKey = useMemo(() => {
+  const { estimatedSizeByKey, getItemKey } = useMemo(() => {
     const map = new Map<string, number>()
     for (const item of historyItems) {
       if (item.kind === 'spacer') {
@@ -1341,7 +1377,12 @@ function MessageListBase({
       // rendered pixels so a long answer does not begin hundreds of pixels short.
       map.set(item.key, Math.max(base, height + (cost > 800 ? 24 : 0)))
     }
-    return map
+    // TanStack rebuilds positions when this callback changes. Refresh it with
+    // the row data and geometry estimates, not on every scroll render.
+    return {
+      estimatedSizeByKey: map,
+      getItemKey: (index: number) => layoutScopedVirtualKey(layoutKey, historyItems[index]?.key ?? `row-${index}`),
+    }
   }, [contentWidth, groupSelections, historyItems, layoutKey, multiAnswerViewMode, viewportHeight])
 
   // Live is not a virtualizer row — chrome tail below carries live +
@@ -1373,6 +1414,15 @@ function MessageListBase({
     }
     return observeVirtualRect(instance, callback)
   }, [viewportEl])
+  const syncVirtualOffsetRef = useRef<((offset: number) => void) | null>(null)
+  const observeOffset: ReactVirtualizerOptions<HTMLDivElement, HTMLDivElement>['observeElementOffset'] = useCallback((instance, callback) => {
+    syncVirtualOffsetRef.current = offset => callback(offset, false)
+    const cleanup = observeVirtualOffset(instance, callback)
+    return () => {
+      syncVirtualOffsetRef.current = null
+      cleanup?.()
+    }
+  }, [])
   const initialMeasurementsCache = useMemo(
     () => restoreMeasurementSnapshot(conversationId, layoutKey, measurementRevision),
     [conversationId, layoutKey, measurementRevision],
@@ -1392,6 +1442,8 @@ function MessageListBase({
     for (const item of initialMeasurementsCache) switchingVirtualizer.itemSizeCache.set(item.key, item.size)
   }
   const widthAnchorIndex = widthAnchorRef.current?.index ?? null
+  const htmlRowRetention = useMemo(() => ({ layoutKey, lastSeen: new WeakMap<Element, number>() }), [layoutKey])
+  const renderIndexByKey = useMemo(() => new Map(historyItems.map((item, index) => [item.key, index])), [historyItems])
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: itemCount,
     enabled: true,
@@ -1399,6 +1451,7 @@ function MessageListBase({
     // All scroll writes go through the same follow controller.
     scrollToFn: (offset, options) => followHandle.scrollToOffset(offset, options),
     observeElementRect: observeRect,
+    observeElementOffset: observeOffset,
     estimateSize: (index) => {
       const item = itemAt(index)
       if (!item) return 96
@@ -1408,10 +1461,7 @@ function MessageListBase({
     // message key must remain stable within one layout, but a width change is
     // a different geometry universe: old internal itemSizeCache entries must
     // not be reused for rows that have not been mounted again yet.
-    getItemKey: (index) => {
-      const item = itemAt(index)
-      return layoutScopedVirtualKey(layoutKey, item?.key ?? `row-${index}`)
-    },
+    getItemKey,
     initialMeasurementsCache,
     measureElement: (element, entry, instance) => {
       if (entry) prepareWidthChange(entry.borderBoxSize?.[0]?.inlineSize ?? element.offsetWidth)
@@ -1487,18 +1537,20 @@ function MessageListBase({
         height = nextHeight
         to++
       }
-      let indexes = Array.from({ length: to - from + 1 }, (_, index) => from + index)
+      const indexes = Array.from({ length: to - from + 1 }, (_, index) => from + index)
+      const retained = retainedHtmlIndexes(contentEl, htmlRowRetention, renderIndexByKey, range)
+      if (!retained.length && forceMountRenderIndex == null && widthAnchorIndex == null) return indexes
+      const set = new Set(indexes)
+      for (const index of retained) set.add(index)
       // 消息导航：目标行附近强制挂载渲染测高，再一次性跳转。
       for (const forced of [forceMountRenderIndex, widthAnchorIndex]) {
         if (forced == null || itemCount === 0) continue
         const from = Math.max(0, forced - NAVIGATOR_FORCE_MOUNT_RADIUS)
         const to = Math.min(itemCount - 1, forced + NAVIGATOR_FORCE_MOUNT_RADIUS)
-        const set = new Set(indexes)
         for (let index = from; index <= to; index += 1) set.add(index)
-        indexes = [...set].sort((a, b) => a - b)
       }
-      return indexes
-    }, [forceMountRenderIndex, historyItems, itemCount, viewportHeight, widthAnchorIndex]),
+      return [...set].sort((a, b) => a - b)
+    }, [contentEl, forceMountRenderIndex, historyItems, htmlRowRetention, itemCount, renderIndexByKey, viewportHeight, widthAnchorIndex]),
 
 
     overscan: 6,
@@ -1789,8 +1841,13 @@ function MessageListBase({
     virtualizer.getTotalSize()
     const start = virtualizer.measurementsCache[index]?.start
       ?? virtualizer.getOffsetForIndex(index, 'start')?.[0]
-    if (start !== undefined) followHandle.restoreReadingPosition(start + anchor.offset)
-  }, [conversationId, followHandle, historyGap, historyItems, historyStart, virtualizer])
+    if (start !== undefined && viewportEl) {
+      followHandle.restoreReadingPosition(start + anchor.offset)
+      // Row measurements can arrive before the browser's scroll event. Use the
+      // restored position when deciding which height changes need compensation.
+      syncVirtualOffsetRef.current?.(viewportEl.scrollTop)
+    }
+  }, [conversationId, followHandle, historyGap, historyItems, historyStart, viewportEl, virtualizer])
 
   useLayoutEffect(() => {
     if (!contentEl) return
@@ -1805,9 +1862,8 @@ function MessageListBase({
 
   const loadedNavigatorNodes = useMemo(() => {
     // targetRenderIndex 仍是「全历史逻辑下标」，导航时用 data-chat-row-index 查找。
-    const renderIndexByKey = new Map(historyItems.map((item, index) => [item.key, index]))
     return buildMessageNavigatorNodes({ folded, boundaries, clearBoundaries, renderIndexByKey })
-  }, [boundaries, clearBoundaries, folded, historyItems])
+  }, [boundaries, clearBoundaries, folded, renderIndexByKey])
   const navigatorNodes = useMemo(() => {
     if ((!historyGap && historyStart === 0) || historyDirectory.length === 0) return loadedNavigatorNodes
     const loadedById = new Map(loadedNavigatorNodes.map((node) => [node.id, node]))
@@ -3276,6 +3332,7 @@ function MessageListBase({
           data-index={virtualItem?.index}
           data-chat-item-key={virtualItem ? measurementKey(item) : undefined}
           data-chat-row-index={virtualItem?.index}
+          data-chat-row-key={item.key}
           data-chat-reading-row={item.kind !== 'spacer' ? '' : undefined}
           data-chat-live-reading-row={virtualItem ? undefined : ''}
           data-chat-reading-key={virtualItem ? undefined : readingRowKey(item)}
@@ -3368,7 +3425,7 @@ function MessageListBase({
         <BotDirectReceiptOwners.Provider value={botDirectReceiptOwners}>
         <BotDirectReplyTargets.Provider value={botDirectReplyTargets}>
         <BotWorkRequestTargets.Provider value={botWorkRequestTargets}>
-        <div ref={setContentEl} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
+        <div ref={setContentEl} data-chat-layout-key={layoutKey} className={`chat-message-list-inner mx-auto w-full px-6 ${hasWideGroups ? 'chat-message-list-inner--wide' : 'max-w-4xl'}`}>
           <div data-chat-rows-root className="relative w-full">
             <div ref={historySizerRef} aria-hidden="true" style={{ height: historySize }} />
             <div data-chat-message-list-item="tail" className="w-full" style={{ paddingBottom: TAIL_BOTTOM_PADDING_PX }}>

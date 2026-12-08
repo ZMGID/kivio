@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react'
 import { useT } from '../components/i18n'
 import { Code2, ExternalLink, Maximize2, X } from 'lucide-react'
 import { api } from '../api/tauri'
@@ -11,6 +11,17 @@ const MESSAGE = 'kivioHtmlPreview'
 const MAX_PROMPT_CHARS = 4000
 const LIVE_PATCH_INTERVAL_MS = 120
 const clampHeight = (height: number) => Math.min(2000, Math.max(80, Math.ceil(height)))
+const MAX_PUBLISHED_FRAME_SIZES = 256
+const publishedFrameSizes = new Map<string, { width: number; height: number }>()
+
+function rememberPublishedFrameSize(src: string, width: number, height: number) {
+  if (width <= 0) return
+  publishedFrameSizes.delete(src)
+  publishedFrameSizes.set(src, { width, height })
+  if (publishedFrameSizes.size > MAX_PUBLISHED_FRAME_SIZES) {
+    publishedFrameSizes.delete(publishedFrameSizes.keys().next().value!)
+  }
+}
 
 function postTheme(target: Window | null | undefined) {
   target?.postMessage({ [MESSAGE]: 'theme', value: htmlThemeCss() }, '*')
@@ -24,6 +35,7 @@ export function HtmlFrame({
   src,
   title: titleProp,
   initialHeight = 160,
+  published = false,
   onSource,
   onOpenInBrowser,
   onSendPrompt,
@@ -36,6 +48,8 @@ export function HtmlFrame({
   src: string | null
   title?: string
   initialHeight?: number
+  /** The source identifies a saved html_render attachment across mounts. */
+  published?: boolean
   onSource?: () => void
   onOpenInBrowser: (themeCss: string) => void
   onSendPrompt?: (prompt: string) => void
@@ -54,7 +68,18 @@ export function HtmlFrame({
   const [loadFailed, setLoadFailed] = useState(false)
   const [dialogPreviewUrl, setDialogPreviewUrl] = useState<string | null>(null)
   const [dialogFailed, setDialogFailed] = useState(false)
-  const frameRef = useRef<HTMLIFrameElement>(null)
+  const frameRef = useRef<HTMLIFrameElement | null>(null)
+  const attachInlineFrame = useCallback((frame: HTMLIFrameElement | null) => {
+    frameRef.current = frame
+    if (!frame) return
+    // The parent virtual row reads its geometry in the same commit as this ref.
+    const saved = published && src ? publishedFrameSizes.get(src) : undefined
+    const restored = saved && saved.width === frame.clientWidth ? saved.height : clampHeight(initialHeight)
+    if (frame.style.height !== `${restored}px`) {
+      frame.style.height = `${restored}px`
+      setHeight(restored)
+    }
+  }, [published, src, initialHeight])
   const dialogFrameRef = useRef<HTMLIFrameElement>(null)
   const dialogRef = useRef<HTMLDialogElement>(null)
   const liveLoadedRef = useRef(false)
@@ -68,7 +93,6 @@ export function HtmlFrame({
   const fullscreenSrc = useMemo(() => fullscreen && dialogSrc ? themedFrameUrl(dialogSrc) : null, [fullscreen, dialogSrc])
 
   useEffect(() => {
-    setHeight(clampHeight(initialHeight))
     setMeasured(false)
     setLoadFailed(false)
     liveLoadedRef.current = false
@@ -129,12 +153,14 @@ export function HtmlFrame({
     const onMessage = (event: MessageEvent) => {
       const data = event.data as Record<string, unknown> | null
       if (!data || typeof data !== 'object') return
-      const inline = frameRef.current?.contentWindow
+      const inline = frameRef.current
       const dialog = dialogFrameRef.current?.contentWindow
-      const fromInline = !!inline && event.source === inline
+      const fromInline = inline !== null && event.source !== null && event.source === inline.contentWindow
       if (!fromInline && !(fullscreen && dialog && event.source === dialog)) return
       if (fromInline && data[MESSAGE] === 'height' && typeof data.value === 'number' && Number.isFinite(data.value)) {
-        setHeight(clampHeight(data.value))
+        const measuredHeight = clampHeight(data.value)
+        if (published) rememberPublishedFrameSize(src, inline.clientWidth, measuredHeight)
+        setHeight(measuredHeight)
         setMeasured(true)
       } else if (data[MESSAGE] === 'error') {
         if (fromInline) setLoadFailed(true)
@@ -152,7 +178,7 @@ export function HtmlFrame({
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [src, fullscreen, onSendPrompt, t.chatMsgOpenLinkFailed])
+  }, [src, published, fullscreen, onSendPrompt, t.chatMsgOpenLinkFailed])
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -161,7 +187,7 @@ export function HtmlFrame({
 
   if (failed || loadFailed) return fallback
 
-  const frame = (ref: Ref<HTMLIFrameElement>, frameSrc: string, className: string, isDialog: boolean, frameHeight?: number) => (
+  const frame = (ref: Ref<HTMLIFrameElement>, frameSrc: string, className: string, isDialog: boolean) => (
     <iframe
       ref={ref}
       title={title}
@@ -169,7 +195,7 @@ export function HtmlFrame({
       sandbox="allow-scripts"
       referrerPolicy="no-referrer"
       className={className}
-      style={frameHeight === undefined ? undefined : { height: frameHeight }}
+      style={isDialog ? undefined : { height }}
       onLoad={(event) => {
         postTheme(event.currentTarget.contentWindow)
         if (!isDialog) {
@@ -190,7 +216,9 @@ export function HtmlFrame({
         className={`group/html not-prose relative my-3${bordered ? ' overflow-hidden rounded-[var(--radius-md)] border border-[var(--theme-surface-border)]' : ''}`}
         data-chat-async-pending={measured ? undefined : 'true'}
       >
-        {inlineSrc ? frame(frameRef, inlineSrc, 'block w-full border-0 bg-transparent', false, height) : <div style={{ height }} />}
+        {inlineSrc
+          ? frame(attachInlineFrame, inlineSrc, `block w-full border-0 bg-transparent${published ? ' chat-published-html-frame' : ''}`, false)
+          : <div style={{ height: clampHeight(initialHeight) }} />}
         <div className="absolute right-0 top-0 flex gap-0.5 rounded-md bg-[var(--theme-surface)] opacity-0 shadow-sm transition-opacity focus-within:opacity-100 group-hover/html:opacity-100">
           {/* 流式实时预览（liveHtml）只往 inline iframe patch DOM：src 是空占位文档，
               调用方也不传 fullscreenHtml，全屏只能拿到空白页，所以此期间禁用全屏按钮。 */}

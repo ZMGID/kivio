@@ -183,6 +183,64 @@ async function readingPosition(page) {
   })
 }
 
+test('keeps the visible message at the same position while older history is prepended', async ({ page }) => {
+  await page.addInitScript(() => {
+    const code = '\n\n```ts\nexport function summarize(input: string) {\n  const result = input.trim().toUpperCase()\n  return result\n}\n```'
+    const table = '\n\n| Mode | Value |\n| --- | --- |\n| key | value |'
+    const messages = Array.from({ length: 120 }, (_, index) => {
+      const role = index % 2 ? 'assistant' : 'user'
+      const text = `Original message ${index}. This fixture represents a message in a long conversation.`
+      const paragraphs = Array.from({ length: Math.floor(index / 2) % 4 + 1 }, () => text).join('\n\n')
+      return {
+        id: `history-message-${index}`, role, timestamp: index + 1,
+        content: role === 'user' ? text : paragraphs + (index % 10 === 1 ? code + table : ''),
+      }
+    })
+    localStorage.setItem('kivio-chat-dev-conversations', JSON.stringify([{
+      id: 'paged-chat', title: 'Paged conversation', revision: 1, messages,
+      provider_id: 'demo', model: 'dev-model', agent_runtime: { kind: 'native' },
+      created_at: 1, updated_at: 120,
+    }]))
+  })
+  // Install the gate before Chat creates its reader so the real page adapter
+  // computes the history slice while the test controls when it arrives.
+  await page.route('**/src/main.tsx*', async route => {
+    const response = await route.fetch()
+    await route.fulfill({ response, body: `
+      import { chatApi as pagingApi } from '/src/chat/api.ts';
+      const readPage = pagingApi.getConversationPage.bind(pagingApi);
+      pagingApi.getConversationPage = async (...args) => {
+        const result = await readPage(...args);
+        await new Promise(resolve => { window.finishHistoryPage = resolve });
+        return result;
+      };
+      ${await response.text()}
+    ` })
+  })
+  await page.goto('/#chat/paged-chat')
+  const view = page.locator(viewport)
+  await view.locator('[data-message-id="history-message-119"]').waitFor()
+  const box = await view.boundingBox()
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+
+  for (let pageIndex = 0; pageIndex < 2; pageIndex++) {
+    const distance = await view.evaluate(element => element.scrollTop - Math.round(element.clientHeight * 1.3))
+    expect(distance).toBeGreaterThan(0)
+    await page.mouse.wheel(0, -distance)
+    await page.waitForFunction(() => Boolean(window.finishHistoryPage))
+    if (pageIndex === 0) await page.mouse.wheel(0, -200)
+    const before = await readingPosition(page)
+    await page.evaluate(() => {
+      window.finishHistoryPage()
+      window.finishHistoryPage = undefined
+    })
+    await page.waitForFunction(height => document.querySelector('.chat-scroll-viewport').scrollHeight > height, before.height)
+    const after = await readingPosition(page)
+    expect(after.messageId).toBe(before.messageId)
+    expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(3)
+  }
+})
+
 async function readHistory(page, id) {
   await page.goto(fixture)
   await page.waitForFunction(() => window.chatAcceptance)

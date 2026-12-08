@@ -66,6 +66,33 @@ describe('HTML render timeline', () => {
     },
   )
 
+  it('restores the measured inline height before a remounted row is measured at the same width', () => {
+    let width = 720
+    vi.spyOn(Element.prototype, 'clientWidth', 'get').mockImplementation(function (this: Element) {
+      return this instanceof HTMLIFrameElement ? width : 0
+    })
+    const mountHeights: string[] = []
+    const mount = (conversationId = 'conv_1') => render(
+      <div ref={(row) => {
+        if (row) mountHeights.push(row.querySelector('iframe')!.style.height)
+      }}>
+        <MessageBubble message={message} conversationId={conversationId} />
+      </div>,
+    )
+    const first = mount()
+    const frame = screen.getByTitle('Interactive chart') as HTMLIFrameElement
+    fireEvent(window, new MessageEvent('message', {
+      source: frame.contentWindow, data: { kivioHtmlPreview: 'height', value: 938 },
+    }))
+    expect(frame.style.height).toBe('938px')
+    first.unmount()
+    mount().unmount()
+    mount('conv_2').unmount()
+    width = 400
+    mount().unmount()
+    expect(mountHeights).toEqual(['480px', '938px', '480px', '480px'])
+  })
+
   it('rejects invalid conversation IDs before building a URL', () => {
     vi.mocked(convertFileSrc).mockClear()
     expect(api.htmlRenderUrl('conv_../other', attachmentId)).toBeNull()
