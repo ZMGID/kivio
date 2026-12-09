@@ -624,9 +624,10 @@ mod tests {
             .iter()
             .find(|tool| tool["name"] == html_render::HTML_RENDER_TOOL)
             .expect("html_render listed");
+        assert_eq!(render["inputSchema"]["required"], json!(["title"]));
         assert_eq!(
-            render["inputSchema"]["required"],
-            json!(["html", "title", "height"])
+            render["inputSchema"]["properties"]["path"]["type"],
+            "string"
         );
         assert_eq!(
             render["inputSchema"]["properties"]["html"]["type"],

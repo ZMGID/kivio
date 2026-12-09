@@ -23,17 +23,23 @@ pub(crate) const HTML_RENDER_TOOL: &str = "html_render";
 pub(crate) const HTML_PREVIEW_TOOL: &str = "html_preview";
 pub(crate) const MIN_HEIGHT: u32 = 80;
 pub(crate) const MAX_HEIGHT: u32 = 2000;
+pub(crate) const MAX_CAPTURE_HEIGHT: u32 = 4000;
+pub(crate) const DEFAULT_HEIGHT: u32 = 420;
 pub(crate) const COLUMN_WIDTH: u32 = 728;
 pub(crate) const MAX_TITLE: usize = 200;
 const MAX_HTML_INPUT: usize = 512_000;
+const MAX_PATH_LEN: usize = 2048;
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_PAGE_BYTES: usize = 25 * 1024 * 1024;
 const MIN_PREVIEW_WIDTH: u32 = 240;
 const MAX_PREVIEW_WIDTH: u32 = 1600;
 const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
+const PREVIEW_STREAK_TTL: Duration = Duration::from_secs(3 * 60);
+const MAX_CLEAN_PREVIEWS: u32 = 2;
+const MAX_TOTAL_PREVIEWS: u32 = 4;
 
 pub(crate) const THEME_GUIDE: &str = "Use :root theme vars, e.g. --foreground, --background, --card, --border, --chart-1 through --chart-6, --radius, --font-sans/--font-mono; no fixed colors.";
-pub(crate) const LAYOUT_GUIDE: &str = "Fluid column (~728px desktop/360px phone). html/body/outer: no background/card/border/banner title/side padding. Background boxes: 16px padding, var(--radius). Charts: fixed px height. Content height; no vh/svh/lvh/dvh or html/body height:100%.";
+pub(crate) const LAYOUT_GUIDE: &str = "Fluid column (~728px, responsive on narrow screens; 8px outer gutter is pre-applied). html/body/outer: no background/card/border/banner title/side padding. Background boxes: 16px padding, var(--radius). Charts: fixed px height. Content height; no vh/svh/lvh/dvh or html/body height:100%.";
 pub(crate) const INTERACTION_GUIDE: &str = "Interactive controls may call window.sendPrompt(text) inside a user click handler to send a follow-up message to the chat.";
 
 pub(crate) fn design_guidelines(topic: &str) -> Result<&'static str, String> {
@@ -103,8 +109,7 @@ fn validate_html(html: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_render(html: &str, title: &str, height: u32) -> Result<(), String> {
-    validate_html(html)?;
+fn validate_render_meta(title: &str, height: u32) -> Result<(), String> {
     if title.trim().is_empty() || title.chars().count() > MAX_TITLE {
         return Err(format!(
             "Title must be between 1 and {MAX_TITLE} characters."
@@ -116,6 +121,45 @@ fn validate_render(html: &str, title: &str, height: u32) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn validate_render(html: &str, title: &str, height: u32) -> Result<(), String> {
+    validate_html(html)?;
+    validate_render_meta(title, height)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HtmlSource<'a> {
+    Inline(&'a str),
+    Path(&'a str),
+}
+
+fn has_html_extension(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+fn has_html_document_start(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 14
+        && bytes[..9].eq_ignore_ascii_case(b"<!doctype")
+        && bytes[9].is_ascii_whitespace()
+    {
+        let after_ws = trimmed[9..].trim_start();
+        let ab = after_ws.as_bytes();
+        return ab.len() >= 4
+            && ab[..4].eq_ignore_ascii_case(b"html")
+            && ab
+                .get(4)
+                .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>');
+    }
+    bytes.len() >= 5
+        && bytes[..5].eq_ignore_ascii_case(b"<html")
+        && bytes
+            .get(5)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
 }
 
 // Match the same CSS sources as T3, including style attributes in script strings.
@@ -781,7 +825,7 @@ fn is_local_path(reference: &str) -> bool {
     true
 }
 
-fn open_local_image(reference: &str, roots: &[ImageRoot]) -> Option<fs::File> {
+fn open_local_file(reference: &str, roots: &[ImageRoot]) -> Option<fs::File> {
     if !is_local_path(reference) {
         return None;
     }
@@ -884,8 +928,53 @@ fn open_local_image(reference: &str, roots: &[ImageRoot]) -> Option<fs::File> {
     }
 }
 
+fn load_local_html(reference: &str, roots: &[ImageRoot]) -> Result<String, String> {
+    if reference.is_empty()
+        || reference.len() > MAX_PATH_LEN
+        || !is_local_path(reference)
+        || !has_html_extension(reference)
+    {
+        return Err(format!(
+            "{reference} is not a readable HTML file. Pass an absolute .html path inside conversation directories that starts with <!doctype html> or <html>, or pass html instead."
+        ));
+    }
+    let Some(file) = open_local_file(reference, roots) else {
+        return Err(format!(
+            "{reference} is not readable within conversation directories. Pass an absolute .html path inside conversation directories, or pass html instead."
+        ));
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|_| format!("{reference} could not be read."))?;
+    if !metadata.is_file() {
+        return Err(format!("{reference} is not a regular .html file."));
+    }
+    if metadata.len() > MAX_HTML_INPUT as u64 {
+        return Err(format!(
+            "{reference} exceeds the {MAX_HTML_INPUT}-byte HTML limit."
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_HTML_INPUT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("{reference} could not be read."))?;
+    if bytes.is_empty() || bytes.len() > MAX_HTML_INPUT {
+        return Err(format!(
+            "HTML must be between 1 and {MAX_HTML_INPUT} bytes."
+        ));
+    }
+    let html = String::from_utf8(bytes)
+        .map_err(|_| format!("{reference} must be UTF-8 encoded HTML."))?;
+    if !has_html_document_start(&html) {
+        return Err(format!(
+            "{reference} does not start with <!doctype html> or <html>. Pass a complete HTML file or pass html instead."
+        ));
+    }
+    Ok(html)
+}
+
 fn load_local_image(reference: &str, roots: &[ImageRoot]) -> Result<Option<String>, String> {
-    let Some(file) = open_local_image(reference, roots) else {
+    let Some(file) = open_local_file(reference, roots) else {
         return Ok(None);
     };
     let Ok(metadata) = file.metadata() else {
@@ -1134,25 +1223,54 @@ fn conversation_image_paths(
     paths
 }
 
-pub(crate) async fn publish(
+fn resolve_source_html(source: HtmlSourceOwned, paths: &[PathBuf]) -> Result<String, String> {
+    match source {
+        HtmlSourceOwned::Inline(html) => {
+            validate_html(&html)?;
+            Ok(html)
+        }
+        HtmlSourceOwned::Path(path) => {
+            let roots = image_roots(paths.to_vec());
+            load_local_html(&path, &roots)
+        }
+    }
+}
+
+enum HtmlSourceOwned {
+    Inline(String),
+    Path(String),
+}
+
+impl HtmlSource<'_> {
+    fn to_owned(self) -> HtmlSourceOwned {
+        match self {
+            Self::Inline(html) => HtmlSourceOwned::Inline(html.to_owned()),
+            Self::Path(path) => HtmlSourceOwned::Path(path.to_owned()),
+        }
+    }
+}
+
+async fn publish(
     app: &AppHandle,
     conversation_id: &str,
-    html: &str,
+    source: HtmlSource<'_>,
     title: &str,
     height: u32,
 ) -> Result<HtmlRenderReference, String> {
-    validate_render(html, title, height)?;
+    validate_render_meta(title, height)?;
+    if let HtmlSource::Inline(html) = source {
+        validate_html(html)?;
+    }
     let conversation = crate::chat::repository::repository(app)
         .get(app, conversation_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
-    let input = html.to_owned();
+    let owned = source.to_owned();
     let app_for_prepare = app.clone();
     let html = tauri::async_runtime::spawn_blocking(move || {
-        prepare_render(
-            input,
-            conversation_image_paths(&app_for_prepare, &conversation),
-        )
+        let paths = conversation_image_paths(&app_for_prepare, &conversation);
+        let input = resolve_source_html(owned, &paths)?;
+        prepare_render(input, paths)
     })
     .await
     .map_err(|error| format!("HTML render task failed: {error}"))??;
@@ -1161,12 +1279,38 @@ pub(crate) async fn publish(
         .store_html_render(app, conversation_id, &attachment_id, html)
         .await
         .map_err(crate::chat::repository::repository_error)?;
+    clear_preview_streak(conversation_id);
     Ok(HtmlRenderReference {
         kind: HTML_RENDER_TOOL.to_owned(),
         attachment_id,
         title: title.trim().to_owned(),
         height,
     })
+}
+
+fn default_preview_dark(app: &AppHandle) -> bool {
+    if let Some(state) = app.try_state::<crate::state::AppState>() {
+        if let Ok(settings) = state.try_settings_read() {
+            match settings.theme.as_str() {
+                "dark" => return true,
+                "light" => return false,
+                _ => {}
+            }
+        }
+    }
+    app.get_webview_window("chat")
+        .or_else(|| app.get_webview_window("main"))
+        .and_then(|window| window.theme().ok())
+        .is_some_and(|theme| theme == tauri::Theme::Dark)
+}
+
+fn resolve_preview_dark(app: &AppHandle, appearance: Option<&str>) -> Result<bool, String> {
+    match appearance {
+        None => Ok(default_preview_dark(app)),
+        Some("dark") => Ok(true),
+        Some("light") => Ok(false),
+        Some(_) => Err("Appearance must be 'dark' or 'light'.".into()),
+    }
 }
 
 fn is_automation_preview(conversation_id: &str) -> bool {
@@ -1181,21 +1325,15 @@ fn is_automation_preview(conversation_id: &str) -> bool {
 async fn preview(
     app: &AppHandle,
     conversation_id: &str,
-    html: &str,
+    source: HtmlSource<'_>,
     width: Option<u32>,
-    appearance: Option<&str>,
+    dark: bool,
     steps: Vec<browser::PreviewStep>,
 ) -> Result<HtmlPreviewOutput, String> {
-    validate_html(html)?;
-    let dark = match appearance {
-        None | Some("dark") => true,
-        Some("light") => false,
-        Some(_) => return Err("Appearance must be 'dark' or 'light'.".into()),
-    };
     let width = width
         .unwrap_or(COLUMN_WIDTH)
         .clamp(MIN_PREVIEW_WIDTH, MAX_PREVIEW_WIDTH);
-    let (html, missing_images) = prepare_preview_page(app, conversation_id, html).await?;
+    let (html, missing_images) = prepare_preview_page(app, conversation_id, source).await?;
     let executable = browser::executable(app).await?;
     let captured = browser::capture_steps(&executable, &html, width, dark, steps).await?;
     Ok(HtmlPreviewOutput {
@@ -1212,10 +1350,12 @@ async fn preview(
 async fn prepare_preview_page(
     app: &AppHandle,
     conversation_id: &str,
-    html: &str,
+    source: HtmlSource<'_>,
 ) -> Result<(String, Vec<String>), String> {
-    validate_html(html)?;
-    let input = html.to_owned();
+    if let HtmlSource::Inline(html) = source {
+        validate_html(html)?;
+    }
+    let owned = source.to_owned();
     let conversation = if is_automation_preview(conversation_id) {
         None
     } else {
@@ -1232,6 +1372,7 @@ async fn prepare_preview_page(
             .as_ref()
             .map(|conversation| conversation_image_paths(&app_for_prepare, conversation))
             .unwrap_or_default();
+        let input = resolve_source_html(owned, &paths)?;
         prepare(input, paths)
     })
     .await
@@ -1239,34 +1380,34 @@ async fn prepare_preview_page(
 }
 
 pub(crate) fn tool_definitions() -> Vec<Value> {
-    let page_rules = "Self-contained HTML, inline CSS/JS. Images: absolute local paths within conversation working/project/additional/attachment dirs (symlink targets too); remote URLs as-is.";
+    let page_rules = "Self-contained HTML (pass either html or an absolute .html path in conversation dirs so edits need not re-emit full HTML); inline CSS/JS. Local images as absolute paths are inlined; remote URLs load as-is.";
     vec![
         json!({
             "name": HTML_RENDER_TOOL,
-            "description": format!("Show finished HTML above final reply; do not announce/restate it. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE} {INTERACTION_GUIDE}"),
+            "description": format!("Show finished HTML above final reply; do not announce/restate it. Publish simple cards, tables, and clean visuals directly without html_preview. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE} {INTERACTION_GUIDE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "html": {"type": "string", "minLength": 1, "maxLength": MAX_HTML_INPUT, "description": "Complete document."},
+                    "html": {"type": "string", "minLength": 1, "maxLength": MAX_HTML_INPUT, "description": "Inline HTML document (pass either html or path)."},
+                    "path": {"type": "string", "minLength": 1, "maxLength": MAX_PATH_LEN, "description": "Absolute .html file path inside conversation dirs (pass either html or path)."},
                     "title": {"type": "string", "minLength": 1, "maxLength": MAX_TITLE},
-                    "height": {"type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "description": "CSS px; use html_preview contentHeight."}
+                    "height": {"type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT, "description": "Optional initial CSS px before auto-resize (defaults to 420; pass html_preview contentHeight if already previewed)."}
                 },
-                "required": ["html", "title", "height"]
+                "required": ["title"]
             }
         }),
         json!({
             "name": HTML_PREVIEW_TOOL,
-            "description": format!("Check before html_render: PNG screenshot, contentHeight, console, missing images; optionally load design guidelines (pass guidelines with html=\"\" to fetch guidelines without launching a browser). Browser installing? Retry in a minute. {page_rules} {LAYOUT_GUIDE} {THEME_GUIDE} {INTERACTION_GUIDE}"),
+            "description": format!("Optional visual check before html_render for complex charts, SVGs, or interactive views (skip for simple layouts). Pass html or an absolute .html path; returns PNG screenshot on the current app canvas theme, contentHeight, console/resource errors, and missing images (pass guidelines without html/path to fetch design rules without launching a browser). Budget: at most 1-2 previews at default width/theme—fix only real breakage (overlap, clipping, errors), never loop to pixel-polish, then publish via html_render. Theme and layout rules are in html_render. Browser installing? Retry in a minute."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "html": {"type": "string", "minLength": 0, "maxLength": MAX_HTML_INPUT, "description": "Complete document, or empty string when only requesting guidelines."},
-                    "width": {"type": "integer", "minimum": MIN_PREVIEW_WIDTH, "maximum": MAX_PREVIEW_WIDTH, "default": COLUMN_WIDTH, "description": "Viewport CSS px; ~390 for phones."},
-                    "appearance": {"type": "string", "enum": ["dark", "light"], "default": "dark"},
-                    "guidelines": {"type": "string", "enum": ["chart", "diagram", "dashboard", "interactive", "all"], "description": "Optional topic to return concise Generative UI design guidelines."},
-                    "steps": {"description":"Optional ordered actions on this isolated HTML page before the screenshot. Each produces an observation.", "type":"array","maxItems":16,"items":schemars::schema_for!(browser::PreviewStep)}
-                },
-                "required": ["html"]
+                    "html": {"type": "string", "minLength": 0, "maxLength": MAX_HTML_INPUT, "description": "Inline HTML document (omit or pass empty string when only requesting guidelines)."},
+                    "path": {"type": "string", "minLength": 1, "maxLength": MAX_PATH_LEN, "description": "Absolute .html file path inside conversation dirs (pass either html or path)."},
+                    "width": {"type": "integer", "minimum": MIN_PREVIEW_WIDTH, "maximum": MAX_PREVIEW_WIDTH, "default": COLUMN_WIDTH, "description": "Viewport CSS px (defaults to 728; only override for a specific target width)."},
+                    "appearance": {"type": "string", "enum": ["dark", "light"], "description": "Optional theme override; defaults to current app appearance."},
+                    "guidelines": {"type": "string", "enum": ["chart", "diagram", "dashboard", "interactive", "all"], "description": "Optional topic to return concise Generative UI design guidelines."}
+                }
             }
         }),
     ]
@@ -1278,6 +1419,14 @@ fn string_arg<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{name} must be a string."))
 }
 
+fn optional_string_arg<'a>(args: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(format!("{name} must be a string.")),
+    }
+}
+
 fn integer_arg(args: &Value, name: &str) -> Result<u32, String> {
     args.get(name)
         .and_then(Value::as_u64)
@@ -1285,16 +1434,30 @@ fn integer_arg(args: &Value, name: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("{name} must be a non-negative integer."))
 }
 
-fn render_args(args: &Value) -> Result<(&str, &str, u32), String> {
-    Ok((
-        string_arg(args, "html")?,
-        string_arg(args, "title")?,
-        integer_arg(args, "height")?,
-    ))
+fn html_source_arg<'a>(args: &'a Value) -> Result<HtmlSource<'a>, String> {
+    let html = optional_string_arg(args, "html")?;
+    let path = optional_string_arg(args, "path")?;
+    match (html, path) {
+        (Some(html), None) => Ok(HtmlSource::Inline(html)),
+        (None, Some(path)) => Ok(HtmlSource::Path(path)),
+        (Some(_), Some(_)) => Err("Pass either html or path, not both.".into()),
+        (None, None) => Err("Pass either html or path.".into()),
+    }
+}
+
+fn render_args(args: &Value) -> Result<(HtmlSource<'_>, &str, u32), String> {
+    let height = match args.get("height") {
+        None | Some(Value::Null) => DEFAULT_HEIGHT,
+        Some(_) => integer_arg(args, "height")?,
+    };
+    Ok((html_source_arg(args)?, string_arg(args, "title")?, height))
 }
 
 fn render_result(reference: HtmlRenderReference) -> Result<HtmlToolResult, String> {
-    let text = format!("Rendered page {}.", reference.attachment_id);
+    let text = format!(
+        "Rendered page {}. Shown inline above your reply—do not announce or restate what it already shows.",
+        reference.attachment_id
+    );
     let structured = serde_json::to_value(reference).map_err(|error| error.to_string())?;
     Ok(HtmlToolResult {
         text,
@@ -1308,13 +1471,18 @@ pub(crate) async fn call_render_in_directory(
     directory: &std::path::Path,
     args: &Value,
 ) -> Result<HtmlToolResult, String> {
-    let (html, title, height) = render_args(args)?;
-    validate_render(html, title, height)?;
-    let input = html.to_owned();
+    let (source, title, height) = render_args(args)?;
+    validate_render_meta(title, height)?;
+    if let HtmlSource::Inline(html) = source {
+        validate_html(html)?;
+    }
+    let owned = source.to_owned();
     let title = title.trim().to_owned();
     let directory = directory.to_path_buf();
     let reference = tauri::async_runtime::spawn_blocking(move || {
-        let html = prepare_render(input, vec![directory.clone()])?;
+        let paths = vec![directory.clone()];
+        let input = resolve_source_html(owned, &paths)?;
+        let html = prepare_render(input, paths)?;
         let attachment_id = format!("htmlrender-{}", uuid::Uuid::new_v4());
         crate::chat::storage::atomic_write(
             &directory.join(format!("{attachment_id}.html")),
@@ -1341,22 +1509,19 @@ pub(crate) async fn call_tool(
 ) -> Result<HtmlToolResult, String> {
     match name {
         HTML_RENDER_TOOL => {
-            let (html, title, height) = render_args(args)?;
-            let reference = publish(app, conversation_id, html, title, height).await?;
+            let (source, title, height) = render_args(args)?;
+            let reference = publish(app, conversation_id, source, title, height).await?;
             render_result(reference)
         }
         HTML_PREVIEW_TOOL => {
-            let html = string_arg(args, "html")?;
-            let guidelines_topic = if args.get("guidelines").is_some() {
-                Some(string_arg(args, "guidelines")?)
-            } else {
-                None
-            };
+            let html = optional_string_arg(args, "html")?;
+            let path = optional_string_arg(args, "path")?;
+            let guidelines_topic = optional_string_arg(args, "guidelines")?;
             let guidelines_text = match guidelines_topic {
                 Some(topic) => Some(design_guidelines(topic)?),
                 None => None,
             };
-            if html.trim().is_empty() {
+            if path.is_none() && html.is_none_or(|value| value.trim().is_empty()) {
                 if let Some(guide) = guidelines_text {
                     let metadata = json!({
                         "guidelines": guide,
@@ -1368,16 +1533,19 @@ pub(crate) async fn call_tool(
                     });
                 }
             }
+            let source = match (html, path) {
+                (Some(html), None) => HtmlSource::Inline(html),
+                (None, Some(path)) => HtmlSource::Path(path),
+                (Some(_), Some(_)) => return Err("Pass either html or path, not both.".into()),
+                (None, None) => return Err("Pass either html or path.".into()),
+            };
             let width = if args.get("width").is_some() {
                 Some(integer_arg(args, "width")?)
             } else {
                 None
             };
-            let appearance = if args.get("appearance").is_some() {
-                Some(string_arg(args, "appearance")?)
-            } else {
-                None
-            };
+            let appearance = optional_string_arg(args, "appearance")?;
+            let dark = resolve_preview_dark(app, appearance)?;
             let steps = match args.get("steps") {
                 Some(Value::Array(list)) if list.len() <= 16 => list
                     .iter()
@@ -1388,15 +1556,46 @@ pub(crate) async fn call_tool(
                 None => Vec::new(),
                 _ => return Err("steps must be an array of up to 16 preview actions".into()),
             };
-            let output = preview(app, conversation_id, html, width, appearance, steps).await?;
+            if let Some((prev_total, prev_clean)) =
+                preview_cap_reached(conversation_id, Instant::now())
+            {
+                let (_, missing_images) =
+                    prepare_preview_page(app, conversation_id, source).await?;
+                let mut metadata = json!({
+                    "previewCapReached": true,
+                    "previewCount": prev_total,
+                    "cleanPreviewCount": prev_clean,
+                    "missingImages": missing_images,
+                    "hint": "Preview budget reached without publishing. Static validation passed; call html_render now to publish (height is optional and auto-resizes). Further html_preview screenshots are paused until html_render is called.",
+                });
+                if let Some(guide) = guidelines_text {
+                    metadata["guidelines"] = json!(guide);
+                }
+                let text = serde_json::to_string(&metadata).map_err(|error| error.to_string())?;
+                return Ok(HtmlToolResult {
+                    text,
+                    structured: Some(metadata),
+                    image_png_base64: None,
+                });
+            }
+            let output = preview(app, conversation_id, source, width, dark, steps).await?;
+            let is_clean = !output.console.iter().any(|entry| entry.level == "error")
+                && output.missing_images.is_empty();
+            let (preview_count, clean_count) =
+                record_preview_streak(conversation_id, is_clean, Instant::now());
             let mut metadata = json!({
                 "width": output.width,
+                "appearance": if dark { "dark" } else { "light" },
                 "contentHeight": output.content_height,
                 "capturedHeight": output.captured_height,
                 "console": output.console,
                 "missingImages": output.missing_images,
                 "observations": output.observations,
+                "previewCount": preview_count,
             });
+            if let Some(hint) = preview_hint(preview_count, clean_count, is_clean) {
+                metadata["hint"] = json!(hint);
+            }
             if let Some(guide) = guidelines_text {
                 metadata["guidelines"] = json!(guide);
             }
@@ -1451,8 +1650,66 @@ pub(crate) fn record_pending_render(
         });
 }
 
+struct PreviewStreak {
+    total: u32,
+    clean: u32,
+    updated: Instant,
+}
+
+type PreviewStreakLedger = HashMap<String, PreviewStreak>;
+
+fn preview_streaks() -> &'static Mutex<PreviewStreakLedger> {
+    static STREAKS: LazyLock<Mutex<PreviewStreakLedger>> = LazyLock::new(Default::default);
+    &STREAKS
+}
+
+fn prune_preview_streaks(ledger: &mut PreviewStreakLedger, now: Instant) {
+    ledger.retain(|_, entry| now.saturating_duration_since(entry.updated) < PREVIEW_STREAK_TTL);
+}
+
+fn preview_cap_reached(conversation_id: &str, now: Instant) -> Option<(u32, u32)> {
+    let mut ledger = preview_streaks().lock();
+    prune_preview_streaks(&mut ledger, now);
+    let entry = ledger.get(conversation_id)?;
+    (entry.clean >= MAX_CLEAN_PREVIEWS || entry.total >= MAX_TOTAL_PREVIEWS)
+        .then_some((entry.total, entry.clean))
+}
+
+fn record_preview_streak(conversation_id: &str, is_clean: bool, now: Instant) -> (u32, u32) {
+    let mut ledger = preview_streaks().lock();
+    prune_preview_streaks(&mut ledger, now);
+    let entry = ledger
+        .entry(conversation_id.to_owned())
+        .or_insert(PreviewStreak {
+            total: 0,
+            clean: 0,
+            updated: now,
+        });
+    entry.total = entry.total.saturating_add(1);
+    if is_clean {
+        entry.clean = entry.clean.saturating_add(1);
+    }
+    entry.updated = now;
+    (entry.total, entry.clean)
+}
+
+fn clear_preview_streak(conversation_id: &str) {
+    preview_streaks().lock().remove(conversation_id);
+}
+
+fn preview_hint(total: u32, clean: u32, is_clean: bool) -> Option<&'static str> {
+    if clean >= MAX_CLEAN_PREVIEWS || total >= MAX_TOTAL_PREVIEWS {
+        Some("Preview budget reached. Do not call html_preview again; apply any last minor tweak if needed and publish now with html_render (height is optional and auto-resizes).")
+    } else if is_clean {
+        Some("Clean preview (no console errors or missing images). Publish now with html_render unless there is severe overlap or clipping—avoid pixel-polishing.")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn clear_pending_renders(conversation_id: &str) {
     pending_renders().lock().remove(conversation_id);
+    clear_preview_streak(conversation_id);
 }
 
 pub(crate) fn take_pending_render(
@@ -1475,12 +1732,21 @@ pub(crate) fn take_pending_render_by_arguments(
 fn render_arguments_hash(arguments: &Value) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
 
-    let (html, title, height) = render_args(arguments).ok()?;
+    let (source, title, height) = render_args(arguments).ok()?;
     let mut hash = Sha256::new();
     hash.update(height.to_le_bytes());
     hash.update((title.len() as u64).to_le_bytes());
     hash.update(title);
-    hash.update(html);
+    match source {
+        HtmlSource::Inline(html) => {
+            hash.update([0u8]);
+            hash.update(html);
+        }
+        HtmlSource::Path(path) => {
+            hash.update([1u8]);
+            hash.update(path);
+        }
+    }
     Some(hash.finalize().into())
 }
 
@@ -1731,7 +1997,8 @@ mod tests {
         let id = output.structured.as_ref().unwrap()["attachmentId"]
             .as_str()
             .unwrap();
-        assert_eq!(output.text, format!("Rendered page {id}."));
+        assert!(output.text.starts_with(&format!("Rendered page {id}.")));
+        assert!(output.text.contains("do not announce or restate"));
         let page = fs::read_to_string(root.join(format!("{id}.html"))).unwrap();
         assert!(page.contains("data:image/png;base64,"));
         let denied = json!({
@@ -1757,12 +2024,12 @@ mod tests {
             let html = format!("<img src='{path}'>");
             let (_, missing) = prepare(html, Vec::new()).unwrap();
             assert_eq!(missing, vec![path.to_owned()]);
-            assert!(open_local_image(path, &[]).is_none());
+            assert!(open_local_file(path, &[]).is_none());
             assert!(!is_local_path(path));
             assert!(image_roots(vec![PathBuf::from(path)]).is_empty());
             assert!(configured_working_path(path).is_none());
         }
-        assert!(open_local_image("//attacker.example/share/image.png", &[]).is_none());
+        assert!(open_local_file("//attacker.example/share/image.png", &[]).is_none());
         assert!(image_roots(vec![PathBuf::from("//attacker.example/share")]).is_empty());
     }
 
@@ -1875,7 +2142,7 @@ mod tests {
         fs::rename(&root, moved).unwrap();
         symlink(&outside, &root).unwrap();
         let reference = root.join("image.png").to_string_lossy().to_string();
-        let mut opened = open_local_image(&reference, &roots).unwrap();
+        let mut opened = open_local_file(&reference, &roots).unwrap();
         let mut bytes = Vec::new();
         opened.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"\x89PNG\r\n\x1a\ninside");
@@ -2033,5 +2300,152 @@ mod tests {
                 .attachment_id,
             "second"
         );
+    }
+
+    #[tokio::test]
+    async fn html_render_defaults_height_supports_path_and_enforces_path_boundaries() {
+        let definitions = tool_definitions();
+        assert_eq!(definitions[0]["inputSchema"]["required"], json!(["title"]));
+        assert!(definitions[0]["inputSchema"]["properties"]
+            .get("path")
+            .is_some());
+        assert!(definitions[1]["inputSchema"]["properties"]
+            .get("path")
+            .is_some());
+        assert!(definitions[1]["inputSchema"].get("required").is_none());
+        assert!(definitions[1]["inputSchema"]["properties"]
+            .get("steps")
+            .is_none());
+        assert!(definitions[1]["inputSchema"]["properties"]["appearance"]
+            .get("default")
+            .is_none());
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("work");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+
+        let output = call_render_in_directory(
+            &root,
+            &json!({"html": "<p>Simple card</p>", "title": "Summary"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            output.structured.as_ref().unwrap()["height"],
+            json!(DEFAULT_HEIGHT)
+        );
+        assert_eq!(
+            render_args(&json!({"html": "<p>x</p>", "title": "t", "height": null}))
+                .unwrap()
+                .2,
+            DEFAULT_HEIGHT
+        );
+
+        let page_file = root.join("chart.html");
+        fs::write(&page_file, "<!doctype html><html><body><p>From file</p></body></html>")
+            .unwrap();
+        let from_path = call_render_in_directory(
+            &root,
+            &json!({"path": page_file.to_string_lossy(), "title": "From Path"}),
+        )
+        .await
+        .unwrap();
+        let path_id = from_path.structured.as_ref().unwrap()["attachmentId"]
+            .as_str()
+            .unwrap();
+        assert!(fs::read_to_string(root.join(format!("{path_id}.html")))
+            .unwrap()
+            .contains("From file"));
+
+        // Passing both html and path is rejected.
+        assert!(call_render_in_directory(
+            &root,
+            &json!({"html": "<p>a</p>", "path": page_file.to_string_lossy(), "title": "Both"}),
+        )
+        .await
+        .is_err());
+
+        // Renamed secret (.env -> fake.html) is rejected by document-start sniffing.
+        let fake_html = root.join("fake.html");
+        fs::write(&fake_html, "SECRET_KEY=top-secret\n").unwrap();
+        assert!(call_render_in_directory(
+            &root,
+            &json!({"path": fake_html.to_string_lossy(), "title": "Fake"}),
+        )
+        .await
+        .is_err());
+
+        // HTML file outside allowed root is rejected.
+        let escaped = outside.join("outside.html");
+        fs::write(&escaped, "<!doctype html><html><body>outside</body></html>").unwrap();
+        assert!(call_render_in_directory(
+            &root,
+            &json!({"path": escaped.to_string_lossy(), "title": "Outside"}),
+        )
+        .await
+        .is_err());
+
+        // Relative path is rejected.
+        assert!(call_render_in_directory(
+            &root,
+            &json!({"path": "chart.html", "title": "Relative"}),
+        )
+        .await
+        .is_err());
+
+        // Pending render hash distinguishes inline vs path and matches identical path args.
+        let h_path = render_arguments_hash(&json!({"path": "/tmp/a.html", "title": "A"})).unwrap();
+        let h_inline =
+            render_arguments_hash(&json!({"html": "/tmp/a.html", "title": "A"})).unwrap();
+        assert_ne!(h_path, h_inline);
+    }
+
+    #[test]
+    fn preview_streak_caps_clean_and_total_runs_and_resets_on_clear_or_expiry() {
+        let conv = format!("conv_{}", uuid::Uuid::new_v4());
+        let start = Instant::now();
+        assert!(preview_cap_reached(&conv, start).is_none());
+
+        // 1st clean preview gives a gentle publish hint and does not cap yet.
+        let (total, clean) = record_preview_streak(&conv, true, start);
+        assert_eq!((total, clean), (1, 1));
+        assert!(preview_hint(total, clean, true)
+            .unwrap()
+            .contains("Publish now"));
+        assert!(preview_cap_reached(&conv, start).is_none());
+
+        // 2nd clean preview reaches budget so subsequent calls short-circuit.
+        let (total, clean) = record_preview_streak(&conv, true, start);
+        assert_eq!((total, clean), (2, 2));
+        assert!(preview_hint(total, clean, true)
+            .unwrap()
+            .contains("budget reached"));
+        assert_eq!(preview_cap_reached(&conv, start), Some((2, 2)));
+
+        // Publishing / revoking clears the streak immediately.
+        clear_pending_renders(&conv);
+        assert!(preview_cap_reached(&conv, start).is_none());
+
+        // Repeated error previews still hit the total ceiling at MAX_TOTAL_PREVIEWS.
+        for step in 1..MAX_TOTAL_PREVIEWS {
+            let (t, c) = record_preview_streak(&conv, false, start);
+            assert_eq!((t, c), (step, 0));
+            assert!(preview_hint(t, c, false).is_none());
+            assert!(preview_cap_reached(&conv, start).is_none());
+        }
+        let (t, c) = record_preview_streak(&conv, false, start);
+        assert_eq!((t, c), (MAX_TOTAL_PREVIEWS, 0));
+        assert!(preview_hint(t, c, false)
+            .unwrap()
+            .contains("budget reached"));
+        assert_eq!(
+            preview_cap_reached(&conv, start),
+            Some((MAX_TOTAL_PREVIEWS, 0))
+        );
+
+        // Idle expiry resets the cap automatically.
+        assert!(preview_cap_reached(&conv, start + PREVIEW_STREAK_TTL).is_none());
     }
 }

@@ -10,7 +10,8 @@ import { htmlThemeCss, themedFrameUrl } from './htmlPreviewTheme'
 const MESSAGE = 'kivioHtmlPreview'
 const MAX_PROMPT_CHARS = 4000
 const LIVE_PATCH_INTERVAL_MS = 120
-const clampHeight = (height: number) => Math.min(2000, Math.max(80, Math.ceil(height)))
+const clampInitialHeight = (height: number) => Math.min(2000, Math.max(80, Math.ceil(height)))
+const clampMeasuredHeight = (height: number) => Math.min(20000, Math.max(80, Math.ceil(height)))
 const MAX_PUBLISHED_FRAME_SIZES = 256
 const publishedFrameSizes = new Map<string, { width: number; height: number }>()
 
@@ -63,7 +64,7 @@ export function HtmlFrame({
   const t = useT()
   const title = titleProp ?? t.chatMsgHtmlPreview
   const [fullscreen, setFullscreen] = useState(false)
-  const [height, setHeight] = useState(() => clampHeight(initialHeight))
+  const [height, setHeight] = useState(() => clampInitialHeight(initialHeight))
   const [measured, setMeasured] = useState(false)
   const [loadFailed, setLoadFailed] = useState(false)
   const [dialogPreviewUrl, setDialogPreviewUrl] = useState<string | null>(null)
@@ -74,7 +75,7 @@ export function HtmlFrame({
     if (!frame) return
     // The parent virtual row reads its geometry in the same commit as this ref.
     const saved = published && src ? publishedFrameSizes.get(src) : undefined
-    const restored = saved && saved.width === frame.clientWidth ? saved.height : clampHeight(initialHeight)
+    const restored = saved && saved.width === frame.clientWidth ? saved.height : clampInitialHeight(initialHeight)
     if (frame.style.height !== `${restored}px`) {
       frame.style.height = `${restored}px`
       setHeight(restored)
@@ -158,7 +159,7 @@ export function HtmlFrame({
       const fromInline = inline !== null && event.source !== null && event.source === inline.contentWindow
       if (!fromInline && !(fullscreen && dialog && event.source === dialog)) return
       if (fromInline && data[MESSAGE] === 'height' && typeof data.value === 'number' && Number.isFinite(data.value)) {
-        const measuredHeight = clampHeight(data.value)
+        const measuredHeight = clampMeasuredHeight(data.value)
         if (published) rememberPublishedFrameSize(src, inline.clientWidth, measuredHeight)
         setHeight(measuredHeight)
         setMeasured(true)
@@ -218,7 +219,7 @@ export function HtmlFrame({
       >
         {inlineSrc
           ? frame(attachInlineFrame, inlineSrc, `block w-full border-0 bg-transparent${published ? ' chat-published-html-frame' : ''}`, false)
-          : <div style={{ height: clampHeight(initialHeight) }} />}
+          : <div style={{ height: clampInitialHeight(initialHeight) }} />}
         <div className="absolute right-0 top-0 flex gap-0.5 rounded-md bg-[var(--theme-surface)] opacity-0 shadow-sm transition-opacity focus-within:opacity-100 group-hover/html:opacity-100">
           {/* 流式实时预览（liveHtml）只往 inline iframe patch DOM：src 是空占位文档，
               调用方也不传 fullscreenHtml，全屏只能拿到空白页，所以此期间禁用全屏按钮。 */}

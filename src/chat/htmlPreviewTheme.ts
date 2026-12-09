@@ -73,7 +73,7 @@ export function htmlThemeCss(): string {
   const { dark, variables, accentSoft } = readHtmlThemePalette()
   const vars = Object.entries(variables).map(([key, value]) => `${key}:${value};`).join('')
   return `:root{color-scheme:${dark ? 'dark' : 'light'};${vars}}`
-    + `html,body{margin:0;background:transparent}body{color:var(--foreground);font:14px/1.6 var(--font-sans);overflow-wrap:anywhere}a{color:var(--accent)}::selection{background:${accentSoft}}`
+    + `html{box-sizing:border-box;margin:0;padding:8px;background:transparent}body{margin:0;background:transparent;color:var(--foreground);font:14px/1.6 var(--font-sans);overflow-wrap:anywhere}a{color:var(--accent)}::selection{background:${accentSoft}}`
 }
 
 export function themedFrameUrl(src: string): string {

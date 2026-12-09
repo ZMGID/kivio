@@ -340,7 +340,8 @@ impl PreviewBook {
         let mut action: Action = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
         let mut missing_images = Vec::new();
         if let Action::Open { html, .. } | Action::Navigate { html, .. } = &mut action {
-            let (prepared, missing) = super::prepare_preview_page(app, source, html).await?;
+            let (prepared, missing) =
+                super::prepare_preview_page(app, source, super::HtmlSource::Inline(html)).await?;
             *html = prepared;
             missing_images = missing;
         }

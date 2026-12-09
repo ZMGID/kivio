@@ -9,8 +9,8 @@ const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PREVIEWS: usize = 32;
 const PREVIEW_TTL: Duration = Duration::from_secs(3600);
 pub(crate) const PREVIEW_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src https: data: blob:; font-src https: data:; connect-src https:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; sandbox allow-scripts";
-// Frame height follows the page, so the page never scrolls itself below the 2000px cap: a classic (WebView2) scrollbar would narrow the page and change its height mid-measure.
-const BOOTSTRAP: &str = r#"<style id="kivio-preview-theme" data-kivio-theme="">html,body{margin:0;background:transparent}body{color:var(--foreground,#1d1d1f);font:14px/1.6 var(--font-sans,system-ui,sans-serif);overflow-wrap:anywhere}a{color:var(--accent,#2f6ff0)}</style><script>(function(){var s=document.getElementById('kivio-preview-theme'),v=s&&s.getAttribute('data-kivio-theme'),h=location.hash;if(h.indexOf('#kivio-theme=')===0){v=h.slice(13);try{history.replaceState(null,'',location.href.split('#')[0])}catch(_){try{location.hash=''}catch(_){}}}if(s){s.removeAttribute('data-kivio-theme');if(v)try{var b=atob(v.replace(/-/g,'+').replace(/_/g,'/'));s.textContent=new TextDecoder().decode(Uint8Array.from(b,function(c){return c.charCodeAt(0)}))}catch(_){}}var K='kivioHtmlPreview',last=-1,lastVh=-1,lastD=0,frozen=false;function send(t,v){parent.postMessage({[K]:t,value:v},'*')}
+// Frame height follows the page, so the page never scrolls itself below the 20000px fit cap: a classic (WebView2) scrollbar would narrow the page and change its height mid-measure.
+const BOOTSTRAP: &str = r#"<style id="kivio-preview-theme" data-kivio-theme="">html{box-sizing:border-box;margin:0;padding:8px;background:transparent}body{margin:0;background:transparent;color:var(--foreground,#1d1d1f);font:14px/1.6 var(--font-sans,system-ui,sans-serif);overflow-wrap:anywhere}a{color:var(--accent,#2f6ff0)}</style><script>(function(){var s=document.getElementById('kivio-preview-theme'),v=s&&s.getAttribute('data-kivio-theme'),h=location.hash;if(h.indexOf('#kivio-theme=')===0){v=h.slice(13);try{history.replaceState(null,'',location.href.split('#')[0])}catch(_){try{location.hash=''}catch(_){}}}if(s){s.removeAttribute('data-kivio-theme');if(v)try{var b=atob(v.replace(/-/g,'+').replace(/_/g,'/'));s.textContent=new TextDecoder().decode(Uint8Array.from(b,function(c){return c.charCodeAt(0)}))}catch(_){}}var K='kivioHtmlPreview',last=-1,lastVh=-1,lastD=0,frozen=false;function send(t,v){parent.postMessage({[K]:t,value:v},'*')}
 function sendPrompt(text){if(typeof text!=='string')return;var trimmed=text.trim();if(!trimmed)return;send('prompt',trimmed)}
 window.kivio=Object.assign(window.kivio||{},{sendPrompt:sendPrompt});
 if(typeof window.sendPrompt!=='function')window.sendPrompt=sendPrompt;
@@ -33,7 +33,7 @@ function post() {
     }
     lastVh = vh;
     lastD = d;
-    if (parent !== window) root.style.overflowY = h > 2000 ? 'auto' : 'hidden';
+    if (parent !== window) root.style.overflowY = h > 20000 ? 'auto' : 'hidden';
     if (h !== last) {
         last = h;
         send('height', h);

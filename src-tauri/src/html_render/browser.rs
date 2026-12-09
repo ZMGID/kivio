@@ -24,7 +24,7 @@ use crate::proc::NoConsoleWindow;
 #[cfg(windows)]
 #[path = "browser_windows.rs"]
 mod pipe_process;
-use super::{MAX_HEIGHT, MIN_HEIGHT};
+use super::{MAX_CAPTURE_HEIGHT, MIN_HEIGHT};
 #[cfg(windows)]
 use pipe_process::{spawn_browser, stop_browser};
 
@@ -628,6 +628,14 @@ fn extract_archive(archive: &Path, output: &Path, platform: &str) -> Result<(), 
     Ok(())
 }
 
+pub(super) fn canvas_background_rgba(dark: bool) -> [u8; 4] {
+    if dark {
+        [33, 33, 33, 255] // #212121
+    } else {
+        [253, 252, 250, 255] // #fdfcfa
+    }
+}
+
 pub(super) fn theme_css(dark: bool) -> String {
     let (
         scheme,
@@ -734,6 +742,20 @@ fn console_event(method: &str, params: &Value) -> Option<ConsoleMessage> {
                 .as_str()
                 .or_else(|| details["text"].as_str())?;
             ("error", text.chars().take(MAX_CONSOLE_CHARS).collect())
+        }
+        "Log.entryAdded" => {
+            let entry = &params["entry"];
+            let level = match entry["level"].as_str()? {
+                "error" => "error",
+                "warning" => "warning",
+                _ => return None,
+            };
+            let message = entry["text"].as_str()?;
+            let combined = match entry["url"].as_str().filter(|url| !url.is_empty()) {
+                Some(url) => format!("{message} {url}"),
+                None => message.to_owned(),
+            };
+            (level, combined.chars().take(MAX_CONSOLE_CHARS).collect())
         }
         _ => return None,
     };
@@ -1117,6 +1139,7 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     )
     .await?;
     cdp.call("Runtime.enable", json!({}), true).await?;
+    cdp.call("Log.enable", json!({}), true).await?;
     cdp.call(
         "Emulation.setDeviceMetricsOverride",
         json!({
@@ -1133,13 +1156,17 @@ async fn page_capture<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             theme_css(false),
         )
     } else {
+        let [r, g, b, _] = canvas_background_rgba(dark);
         cdp.call(
             "Emulation.setDefaultBackgroundColorOverride",
-            json!({"color":{"r":0,"g":0,"b":0,"a":0}}),
+            json!({"color":{"r":r,"g":g,"b":b,"a":1}}),
             true,
         )
         .await?;
-        theme_css(dark)
+        format!(
+            "{}html{{box-sizing:border-box;padding:8px;background:var(--background)}}",
+            theme_css(dark)
+        )
     };
     let css = serde_json::to_string(&css).map_err(|e| e.to_string())?;
     let source = format!(
@@ -1226,7 +1253,7 @@ pub(super) async fn capture_page<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         );
     }
     let measured = cdp.call("Runtime.evaluate", json!({
-        "expression":"Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)",
+        "expression":"(() => { const root = document.documentElement; if (!root) return 0; return root.scrollHeight > root.clientHeight ? root.scrollHeight : root.getBoundingClientRect().height; })()",
         "returnByValue":true
     }), true).await?;
     let value = measured["result"]["value"]
@@ -1234,7 +1261,7 @@ pub(super) async fn capture_page<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         .filter(|value| value.is_finite() && *value >= 0.0)
         .ok_or("Could not measure preview height")?;
     let content_height = value.ceil().min(u32::MAX as f64) as u32;
-    let captured_height = content_height.clamp(MIN_HEIGHT, MAX_HEIGHT);
+    let captured_height = content_height.clamp(MIN_HEIGHT, MAX_CAPTURE_HEIGHT);
     let mut screenshot = cdp
         .call(
             "Page.captureScreenshot",
@@ -1940,8 +1967,22 @@ mod tests {
             (error.level.as_str(), error.text.as_str()),
             ("error", "Error: broken")
         );
+        let resource_error = console_event(
+            "Log.entryAdded",
+            &json!({"entry":{"level":"error","text":"Failed to load resource: net::ERR_NAME_NOT_RESOLVED","url":"https://cdn.example/chart.js"}}),
+        )
+        .unwrap();
+        assert_eq!(resource_error.level, "error");
+        assert!(resource_error.text.contains("https://cdn.example/chart.js"));
+        assert!(console_event(
+            "Log.entryAdded",
+            &json!({"entry":{"level":"info","text":"ignored"}}),
+        )
+        .is_none());
         assert!(theme_css(true).contains("--foreground:#f0f0f3"));
         assert!(theme_css(false).contains("--foreground:#1d1d1f"));
+        assert_eq!(canvas_background_rgba(true), [33, 33, 33, 255]);
+        assert_eq!(canvas_background_rgba(false), [253, 252, 250, 255]);
     }
 
     #[tokio::test]
@@ -1992,17 +2033,20 @@ mod tests {
     #[ignore = "requires a locally installed Chromium-family browser"]
     async fn captures_real_browser_with_console_theme_transparency_and_height_limit() {
         let browser = system_browser().expect("install a Chromium-family browser to run this test");
-        let html = "<!doctype html><html><body><div style='width:100px;height:3000px;background:var(--accent)'></div><script>console.log('preview ready',matchMedia('(prefers-color-scheme: dark)').matches)</script></body></html>";
-        for (dark, accent) in [(true, [92, 141, 247, 255]), (false, [47, 111, 240, 255])] {
+        let html = "<!doctype html><html><body><div style='width:100px;height:5000px;background:var(--accent)'></div><script>console.log('preview ready',matchMedia('(prefers-color-scheme: dark)').matches)</script></body></html>";
+        for (dark, accent, canvas) in [
+            (true, [92, 141, 247, 255], [33, 33, 33, 255]),
+            (false, [47, 111, 240, 255], [253, 252, 250, 255]),
+        ] {
             let result = capture(&browser, html, 728, dark).await.unwrap();
             let png = STANDARD.decode(&result.png_base64).unwrap();
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
             let image = image::load_from_memory(&png).unwrap().to_rgba8();
-            assert_eq!(image.dimensions(), (728, MAX_HEIGHT));
-            assert_eq!(image.get_pixel(10, 10).0, accent);
-            assert_eq!(image.get_pixel(200, 10).0[3], 0);
-            assert!(result.content_height >= 3000);
-            assert_eq!(result.captured_height, MAX_HEIGHT);
+            assert_eq!(image.dimensions(), (728, MAX_CAPTURE_HEIGHT));
+            assert_eq!(image.get_pixel(16, 16).0, accent);
+            assert_eq!(image.get_pixel(200, 16).0, canvas);
+            assert!(result.content_height >= 5000);
+            assert_eq!(result.captured_height, MAX_CAPTURE_HEIGHT);
             assert!(result
                 .console
                 .iter()

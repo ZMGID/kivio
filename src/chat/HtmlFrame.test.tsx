@@ -55,7 +55,9 @@ describe('HtmlFrame', () => {
     expect(iframe.style.height).toBe('80px')
     expect(container.querySelector('[data-chat-async-pending="true"]')).toBeNull()
     send(iframe.contentWindow, 'height', 5000)
-    expect(iframe.style.height).toBe('2000px')
+    expect(iframe.style.height).toBe('5000px')
+    send(iframe.contentWindow, 'height', 25000)
+    expect(iframe.style.height).toBe('20000px')
   })
 
   it('accepts links only from the inline or fullscreen frame, never resizes from fullscreen', () => {

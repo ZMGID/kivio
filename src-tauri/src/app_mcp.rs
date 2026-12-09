@@ -1861,10 +1861,10 @@ mod tests {
             .iter()
             .find(|tool| tool["name"] == html_render::HTML_RENDER_TOOL)
             .expect("html_render listed");
-        assert_eq!(
-            render["inputSchema"]["required"],
-            json!(["html", "title", "height"])
-        );
+        assert_eq!(render["inputSchema"]["required"], json!(["title"]));
+        assert!(render["inputSchema"]["properties"]["path"]
+            .get("minLength")
+            .is_none());
         assert!(render["inputSchema"]["properties"]["html"]
             .get("minLength")
             .is_none());
@@ -2010,7 +2010,14 @@ mod tests {
             assert!(tool.get("inputSchema").is_none());
             send(&mut input_writer,json!({"jsonrpc":"2.0","id":"refreshed","method":"tools/list"})).await;
             let refreshed=recv(&mut replies).await;
-            assert_eq!(refreshed["result"]["tools"].as_array().unwrap().last().unwrap()["inputSchema"]["required"],json!(["html"]));
+            assert_eq!(
+                refreshed["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()["inputSchema"]["properties"]["path"]["type"],
+                "string"
+            );
             assert_eq!(
                 serde_json::from_str::<Value>(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap(),
                 *discovery
@@ -2196,11 +2203,11 @@ mod tests {
                         let preview;
                         if (dynamic) {
                           assert.equal(tool.inputSchema, undefined);
-                          assert.deepEqual(tools.get('mcp__Kivio-server__html_preview').parameters.required, ['html']);
+                          assert.equal(tools.get('mcp__Kivio-server__html_preview').parameters.properties.path.type, 'string');
                           assert.deepEqual(activeTools, ['mcp__Kivio-server__html_preview']);
                           preview = await tools.get('mcp__Kivio-server__html_preview').execute('preview', { html: '<p>preview</p>' });
                         } else {
-                          assert.deepEqual(tool.inputSchema.required, ['html']);
+                          assert.equal(tool.inputSchema.properties.path.type, 'string');
                           assert.equal(tools.has('mcp__Kivio-server__html_preview'), false);
                           preview = await tools.get('mcp__Kivio-server__tool_call').execute('preview', {
                             name: 'html_preview', arguments: { html: '<p>preview</p>' },
