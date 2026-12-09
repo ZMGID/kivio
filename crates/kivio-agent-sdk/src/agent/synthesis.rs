@@ -207,19 +207,28 @@ pub(crate) async fn synthesis_step(
     }
     let response = sanitize_assistant_text_response(&stream.text);
     if response.trim().is_empty() {
+        let is_length = stream
+            .finish_reason
+            .as_ref()
+            .is_some_and(|reason| reason.kind == crate::model::FinishKind::Length);
         if state.tool_records.is_empty() {
+            if is_length {
+                return Err(AgentFailure::model(
+                    "synthesis",
+                    super::planning::empty_length_stop_error("Chat stream", &stream, 0),
+                ));
+            }
             return Err(AgentFailure::InvalidOutput(empty_assistant_response_error(
                 "Chat stream",
             )));
         }
         log_empty_synthesis_output(config, phase, &stream, state.tool_records.len());
-        let recovered = recover_synthesis(
-            env,
-            state,
-            &ModelError::with_kind("", ModelErrorKind::EmptyResponse),
-            session,
-        )
-        .await?;
+        let error = if is_length {
+            super::planning::empty_length_stop_error("Chat stream", &stream, 0)
+        } else {
+            ModelError::with_kind("", ModelErrorKind::EmptyResponse)
+        };
+        let recovered = recover_synthesis(env, state, &error, session).await?;
         return Ok(SynthesisFlow::Completed(recovered.into_candidate(
             env,
             state,

@@ -54,24 +54,27 @@ pub(crate) struct StreamRequest<'a> {
     )>,
 }
 
-pub(crate) fn is_recoverable_text_length(
+/// Pi's recoverable length case: a length stop ended below the caller/model's
+/// original intended output cap (before any context-based clamping). Includes
+/// empty-text / reasoning-only / zero-output stops so context-clamped or
+/// provider-truncated responses get one bounded compact-and-retry attempt.
+pub(crate) fn is_recoverable_length(
     output: &crate::model::GenerateOutput,
-    max_output_tokens: u32,
+    desired_max_output_tokens: u32,
 ) -> bool {
     !output.cancelled
         && output
             .finish_reason
             .as_ref()
             .is_some_and(|reason| reason.kind == FinishKind::Length)
-        && !output.text.trim().is_empty()
         && output.tool_calls.is_empty()
         && output.images.is_empty()
-        && max_output_tokens > 0
+        && desired_max_output_tokens > 0
         && output
             .usage
             .as_ref()
             .and_then(|usage| usage.output_tokens)
-            .is_some_and(|tokens| tokens < u64::from(max_output_tokens))
+            .is_some_and(|tokens| tokens < u64::from(desired_max_output_tokens))
 }
 
 /// Pi's recoverable length case: output stopped below the intended output cap.
@@ -83,6 +86,7 @@ pub(crate) async fn stream_with_truncation_recovery(
     mut request: StreamRequest<'_>,
     session: &mut dyn super::session::SessionPolicy,
 ) -> Result<crate::model::GenerateOutput, AgentFailure> {
+    let desired_max_output_tokens = request.call.options.max_tokens;
     let mut attempted = false;
     loop {
         let mut call = request.call.clone();
@@ -91,6 +95,7 @@ pub(crate) async fn stream_with_truncation_recovery(
             env.config.provider_runtime,
             env.host,
             call,
+            desired_max_output_tokens,
             request.policy,
             request.text_segment.clone(),
             request.reasoning_segment.clone(),
@@ -108,7 +113,7 @@ pub(crate) async fn stream_with_truncation_recovery(
             }
             Err(error) => return Err(AgentFailure::model("stream", error)),
         };
-        let recoverable = is_recoverable_text_length(&output, request.call.options.max_tokens);
+        let recoverable = is_recoverable_length(&output, desired_max_output_tokens);
         if !recoverable {
             return Ok(output);
         }

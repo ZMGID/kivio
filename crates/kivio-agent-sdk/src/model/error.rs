@@ -13,6 +13,7 @@ pub enum ModelErrorKind {
     Transport,
     ProviderUnavailable,
     EmptyResponse,
+    OutputTruncated,
     TruncationRecoveryFailed,
     Cancelled,
     Other,
@@ -258,6 +259,11 @@ fn classify(status: Option<u16>, message: &str) -> ModelErrorKind {
     }
     if trimmed.starts_with("Truncated response recovery failed") {
         return ModelErrorKind::TruncationRecoveryFailed;
+    }
+    if status.is_none()
+        && trimmed.contains(" hit the output token limit before producing a visible response")
+    {
+        return ModelErrorKind::OutputTruncated;
     }
     let lower = trimmed.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));

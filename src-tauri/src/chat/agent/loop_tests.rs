@@ -6936,6 +6936,89 @@ async fn truncated_text_at_output_cap_or_without_usage_does_not_retry() {
     }
 }
 
+fn truncated_reasoning_only_response(output_tokens: Option<u64>) -> MockResponse {
+    let mut frame = serde_json::json!({
+        "choices": [{
+            "delta": {"reasoning_content": "looping reasoning without visible text"},
+            "finish_reason": "length"
+        }]
+    });
+    if let Some(tokens) = output_tokens {
+        frame["usage"] = serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": tokens,
+            "total_tokens": 100 + tokens
+        });
+    }
+    MockResponse::Sse(vec![frame.to_string(), "[DONE]".into()])
+}
+
+#[tokio::test]
+async fn reasoning_only_length_stop_at_output_cap_fails_once_as_output_truncated() {
+    for with_tools in [false, true] {
+        let host = Arc::new(TestHost::default());
+        let server = MockModelServer::start(vec![truncated_reasoning_only_response(Some(1024))]);
+        let state = test_app_state();
+        let mut config = test_run_config(&state, &server.base_url);
+        if !with_tools {
+            config.tools.clear();
+        }
+        let err = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
+            .await
+            .expect_err("reasoning-only length stop at cap must fail");
+        assert_eq!(
+            server.captured_bodies().len(),
+            1,
+            "with_tools={with_tools} must not burn a second request on length stop"
+        );
+        assert!(
+            err.contains("hit the output token limit before producing a visible response"),
+            "with_tools={with_tools} unexpected error: {err}"
+        );
+        assert!(
+            !host.discarded_attempts.lock().unwrap().is_empty(),
+            "with_tools={with_tools} must withdraw streamed reasoning"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reasoning_only_length_stop_below_output_cap_compacts_and_recovers() {
+    for with_tools in [false, true] {
+        let host = Arc::new(TestHost::default());
+        let server = MockModelServer::start(vec![
+            truncated_reasoning_only_response(Some(16)),
+            MockResponse::Sse(vec![
+                long_summary_sse("REASONING_LENGTH_SUMMARY"),
+                "[DONE]".into(),
+            ]),
+            final_answer_sse("recovered after reasoning length stop"),
+        ]);
+        let state = test_app_state();
+        let mut config = test_run_config(&state, &server.base_url);
+        if !with_tools {
+            config.tools.clear();
+        }
+        for n in 0..6 {
+            config.runtime_messages.push(serde_json::json!({
+                "role": "assistant",
+                "content": format!("historical answer {n} {}", "archived context ".repeat(2000))
+            }));
+            config.runtime_messages.push(serde_json::json!({
+                "role": "user",
+                "content": format!("historical question {n}")
+            }));
+        }
+        let result = run_agent_loop(config, &host, &Arc::new(RecordingExecutor::default()))
+            .await
+            .expect("recoverable reasoning-only length stop should compact and recover");
+        assert_eq!(result.content, "recovered after reasoning length stop");
+        assert!(result.compacted_history.is_some());
+        assert_eq!(server.captured_bodies().len(), 3);
+        assert!(!host.discarded_attempts.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn run_loop_compacted_final_preserves_responses_replay() {
     let reasoning = serde_json::json!({

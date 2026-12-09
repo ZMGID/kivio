@@ -21,6 +21,7 @@ const KIND_META: Record<
   timeout: { Icon: PlugZap, label: 'chatDegradedTimeout', tone: 'amber' },
   moderation: { Icon: Ban, label: 'chatDegradedModeration', tone: 'red' },
   empty_response: { Icon: MessageSquareOff, label: 'chatDegradedEmptyResponse', tone: 'amber' },
+  output_truncated: { Icon: Scissors, label: 'chatDegradedOutputTruncated', tone: 'amber' },
   invalid_image: { Icon: AlertTriangle, label: 'chatDegradedInvalidImage', tone: 'red' },
   invalid_request: { Icon: AlertTriangle, label: 'chatDegradedInvalidRequest', tone: 'red' },
   unknown: { Icon: AlertTriangle, label: 'chatDegradedUnknown', tone: 'red' },

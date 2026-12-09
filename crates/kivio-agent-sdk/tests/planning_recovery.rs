@@ -604,3 +604,79 @@ async fn empty_reply_to_user_input_still_retries() {
     assert_eq!(result.status, AgentRunStatus::Completed);
     assert_eq!(result.content, "follow-up answer");
 }
+
+#[tokio::test]
+async fn reasoning_only_length_stop_at_output_cap_fails_without_empty_retry() {
+    let mut truncated = GenerateOutput::text(String::new(), Some("runaway thought".into()));
+    truncated.finish_reason = Some(FinishReason::from_openai("length"));
+    truncated.usage = Some(ModelUsage {
+        input_tokens: Some(508_060),
+        output_tokens: Some(262_144),
+        ..Default::default()
+    });
+    let model = Model::new(vec![Ok(truncated)]);
+    let mut config = support::config(&model, support::initial_history());
+    config.options.max_tokens = 262_144;
+    let control = Arc::new(support::Control::default());
+    let err = run_agent_loop(
+        config,
+        &support::Host,
+        Arc::new(support::EchoTool::new(true)),
+        &mut NoSessionPolicy,
+        &mut InjectionSources::new(),
+        &|_: &AgentEvent<'_>| EventDelivery::Accepted,
+        support::handle(&control),
+    )
+    .await
+    .expect_err("length stop at output cap must fail instead of succeeding");
+
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        1,
+        "length stop at output cap must not repeat as a flaky empty response"
+    );
+    let AgentRunError::Failed {
+        cause: kivio_agent_sdk::agent::AgentFailure::Model { source, .. },
+        ..
+    } = err
+    else {
+        panic!("expected model failure, got {err:?}");
+    };
+    assert_eq!(source.kind, ModelErrorKind::OutputTruncated);
+    for part in [
+        "hit the output token limit before producing a visible response",
+        "finish_reason=Length",
+        "text_chars=0",
+        "reasoning_chars=15",
+        "input_tokens=508060",
+        "output_tokens=262144",
+    ] {
+        assert!(
+            source.message.contains(part),
+            "{} missing {part}",
+            source.message
+        );
+    }
+}
+
+#[tokio::test]
+async fn reasoning_only_length_stop_after_tools_degrades_without_empty_retry() {
+    let mut truncated = GenerateOutput::text(String::new(), Some("long thinking".into()));
+    truncated.finish_reason = Some(FinishReason::from_openai("length"));
+    truncated.usage = Some(ModelUsage {
+        input_tokens: Some(50_000),
+        output_tokens: Some(8_192),
+        ..Default::default()
+    });
+    let model = Model::new(vec![Ok(tool()), Ok(truncated)]);
+    let mut policy = Recovery::default();
+    let result = run(&model, &mut policy).await;
+    assert_eq!(
+        model.calls.load(Ordering::SeqCst),
+        2,
+        "must not retry empty length stop before entering recovery"
+    );
+    assert_eq!(result.status, AgentRunStatus::Recovered);
+    assert_eq!(policy.errors.len(), 1);
+    assert_eq!(policy.errors[0].kind, ModelErrorKind::OutputTruncated);
+}

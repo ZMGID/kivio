@@ -175,6 +175,7 @@ export interface DegradedAnswer {
     | 'timeout'
     | 'moderation'
     | 'empty_response'
+    | 'output_truncated'
     | 'invalid_image'
     | 'invalid_request'
     | 'unknown'

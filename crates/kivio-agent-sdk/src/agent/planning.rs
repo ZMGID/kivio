@@ -254,25 +254,25 @@ pub(crate) async fn planning_step(
                         eprintln!("Chat tools planning returned empty after a delivered notice; nothing to add");
                         return Ok(PlanningStepOutcome::NothingToAdd);
                     }
+                    if finish_kind == Some(FinishKind::Length) {
+                        // Reached the output token limit (typically runaway reasoning) without
+                        // emitting visible text or tool calls. Unlike flaky empty gateway
+                        // responses, repeating the same request burns another full output cap.
+                        break Err(empty_length_stop_error(
+                            "Chat tools planning",
+                            &stream,
+                            draft_count,
+                        ));
+                    }
                     if !state.planning_empty_retried {
                         state.planning_empty_retried = true;
                         eprintln!("Chat tools planning returned an empty response; retrying once");
                         return Ok(PlanningStepOutcome::RetryEmptyResponse);
                     }
-                    let tokens = |value: Option<u64>| {
-                        value.map_or_else(|| "unknown".into(), |n| n.to_string())
-                    };
-                    break Err(ModelError::with_kind(
-                        format!(
-                            "Chat tools planning returned an empty assistant response (finish_reason={}, text_chars={}, reasoning_chars={}, tool_calls={}, tool_drafts={}, input_tokens={}, output_tokens={})",
-                            finish_kind.map_or_else(|| "unknown".into(), |kind| format!("{kind:?}")),
-                            stream.text.chars().count(),
-                            stream.reasoning.as_deref().map_or(0, |text| text.chars().count()),
-                            stream.tool_calls.len(), draft_count,
-                            tokens(stream.usage.as_ref().and_then(|usage| usage.input_tokens)),
-                            tokens(stream.usage.as_ref().and_then(|usage| usage.output_tokens)),
-                        ),
-                        ModelErrorKind::EmptyResponse,
+                    break Err(empty_assistant_response_diagnostic_error(
+                        "Chat tools planning",
+                        &stream,
+                        draft_count,
                     ));
                 }
                 state.planning_empty_retried = false;
@@ -454,11 +454,58 @@ fn only_notices_since_answer(history: &[super::history::RuntimeMessage]) -> bool
     false
 }
 
+fn format_empty_output_metrics(output: &GenerateOutput, draft_count: usize) -> String {
+    let finish_kind = output.finish_reason.as_ref().map(|reason| reason.kind);
+    let tokens = |value: Option<u64>| value.map_or_else(|| "unknown".into(), |n| n.to_string());
+    format!(
+        "finish_reason={}, text_chars={}, reasoning_chars={}, tool_calls={}, tool_drafts={}, input_tokens={}, output_tokens={}",
+        finish_kind.map_or_else(|| "unknown".into(), |kind| format!("{kind:?}")),
+        output.text.chars().count(),
+        output
+            .reasoning
+            .as_deref()
+            .map_or(0, |text| text.chars().count()),
+        output.tool_calls.len(),
+        draft_count,
+        tokens(output.usage.as_ref().and_then(|usage| usage.input_tokens)),
+        tokens(output.usage.as_ref().and_then(|usage| usage.output_tokens)),
+    )
+}
+
+pub(crate) fn empty_length_stop_error(
+    scope: &str,
+    output: &GenerateOutput,
+    draft_count: usize,
+) -> ModelError {
+    ModelError::with_kind(
+        format!(
+            "{scope} hit the output token limit before producing a visible response ({})",
+            format_empty_output_metrics(output, draft_count)
+        ),
+        ModelErrorKind::OutputTruncated,
+    )
+}
+
+fn empty_assistant_response_diagnostic_error(
+    scope: &str,
+    output: &GenerateOutput,
+    draft_count: usize,
+) -> ModelError {
+    ModelError::with_kind(
+        format!(
+            "{scope} returned an empty assistant response ({})",
+            format_empty_output_metrics(output, draft_count)
+        ),
+        ModelErrorKind::EmptyResponse,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_model_call<'a>(
     runtime: &dyn super::provider_runtime::ModelRuntime,
     host: &'a super::context::AgentContext<'a>,
     call: super::provider_runtime::ModelCall,
+    desired_max_output_tokens: u32,
     policy: AgentStreamPolicy,
     text_segment: Option<ContentBlock>,
     reasoning_segment: Option<ContentBlock>,
@@ -469,7 +516,6 @@ pub(crate) async fn stream_model_call<'a>(
         &'a super::execute::ToolExecutionContext,
     )>,
 ) -> Result<GenerateOutput, ModelError> {
-    let max_output_tokens = call.options.max_tokens;
     let label = call.metadata.label.clone();
     let mut sink = AgentStreamSink::new(
         host,
@@ -515,11 +561,21 @@ pub(crate) async fn stream_model_call<'a>(
     let (snapshot_content, snapshot_reasoning) = sink.snapshot();
     let stream_output =
         normalize_stream_output(output, snapshot_content, snapshot_reasoning, policy);
-    if super::recovery::is_recoverable_text_length(&stream_output, max_output_tokens) {
+    if super::recovery::is_recoverable_length(&stream_output, desired_max_output_tokens) {
         sink.discard_attempt();
+        return Ok(stream_output);
     }
-    validate_stream_output(&label, policy, &stream_output)
-        .map_err(|message| ModelError::with_kind(message, ModelErrorKind::EmptyResponse))?;
+    if let Err(message) = validate_stream_output(&label, policy, &stream_output) {
+        if stream_output
+            .finish_reason
+            .as_ref()
+            .is_some_and(|reason| reason.kind == FinishKind::Length)
+        {
+            sink.discard_attempt();
+            return Err(empty_length_stop_error(&label, &stream_output, 0));
+        }
+        return Err(ModelError::with_kind(message, ModelErrorKind::EmptyResponse));
+    }
     Ok(stream_output)
 }
 
@@ -593,6 +649,7 @@ mod tests {
                 metadata: Default::default(),
                 delivery: ModelDelivery::Streamed,
             },
+            0,
             AgentStreamPolicy::PlanningNoDoneUntilNoTools,
             None,
             None,

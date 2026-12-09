@@ -36,6 +36,7 @@ describe('DegradedAnswerCard', () => {
       ['timeout', '超时 / 连接中断'],
       ['moderation', '内容审核拦截'],
       ['empty_response', '空响应'],
+      ['output_truncated', '输出达上限'],
       ['invalid_image', '图片无效'],
       ['invalid_request', '请求被拒绝'],
     ]
