@@ -75,3 +75,25 @@ export function onDockSubagentRequest(listener: (target: DockSubagent) => void):
 export function requestDockSubagent(target: DockSubagent): void {
   subagentListener?.(target)
 }
+
+// 旁路提问信道：划词浮条「旁路提问 ⌘E/Ctrl+E」或快捷键 → 打开右侧栏「旁路提问」并附带选中引用。
+export type DockSideAskPayload = {
+  quote?: string
+  sourceMessageId?: string
+  /** 没有选区时经快捷键呼出：若旁路提问已是当前打开页签则聚焦输入或收起。 */
+  toggleIfActive?: boolean
+}
+type SideAskListener = (payload: DockSideAskPayload) => void
+
+let sideAskListener: SideAskListener | null = null
+
+export function onDockSideAskRequest(cb: SideAskListener): () => void {
+  sideAskListener = cb
+  return () => {
+    if (sideAskListener === cb) sideAskListener = null
+  }
+}
+
+export function requestDockSideAsk(payload: DockSideAskPayload = {}): void {
+  sideAskListener?.(payload)
+}

@@ -2,7 +2,7 @@
 // 宽度通过 CSS 变量 --chat-dock-width 直写（拖拽过程不触发 React 重渲），松手才持久化。
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, ListTodo, MessageSquare, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
+import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, ListTodo, MessageCircleQuestion, MessageSquare, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
@@ -13,6 +13,7 @@ import { PullRequestsPanel } from './PullRequestsPanel'
 import { BackgroundTasksPanel } from './BackgroundTasksPanel'
 import { DevicePanel } from './DevicePanel'
 import { PreviewPanel } from './PreviewPanel'
+import { SideAskPanel, type DockSideAskRequest } from './SideAskPanel'
 import { BotItemsPanel } from '../bots/BotItemsPanel'
 import { BotSoulMemoryPanel } from '../bots/BotSoulMemoryPanel'
 import { BotChatsPanel } from '../bots/BotChatsPanel'
@@ -28,6 +29,7 @@ export type DockTab =
   | 'bot_memory'
   | 'bot_chats'
   | 'bot_settings'
+  | 'side_ask'
   | 'files'
   | 'git'
   | 'pulls'
@@ -42,6 +44,7 @@ const BOT_PILL_TABS = [
   { tab: 'bot_memory' as const, icon: Brain, zh: '记忆', en: 'Memory' },
   { tab: 'bot_chats' as const, icon: MessageSquare, zh: '聊天', en: 'Chats' },
   { tab: 'files' as const, icon: Files, zh: '文件', en: 'Files' },
+  { tab: 'side_ask' as const, icon: MessageCircleQuestion, zh: '旁路', en: 'Ask' },
 ] as const
 
 const BOT_DOCK_ENTRIES = [
@@ -52,6 +55,7 @@ const BOT_DOCK_ENTRIES = [
 
 // 启动页入口：单键直达（仅启动页可见时生效，输入框内不拦截）。
 const BASE_DOCK_ENTRIES = [
+  { tab: 'side_ask', key: 'e', icon: MessageCircleQuestion, label: 'dockTabSideAsk' },
   { tab: 'files', key: 'f', icon: FolderTree, label: 'dockTabFiles' },
   { tab: 'git', key: 'g', icon: GitBranch, label: 'dockTabGit' },
   { tab: 'pulls', key: 'p', icon: GitPullRequest, label: 'dockTabPullRequests' },
@@ -102,6 +106,9 @@ type RightDockProps = {
   treeExpanded: string[]
   revealRequest: DockRevealRequest
   previewRequest: DockPreviewRequest
+  sideAskRequest?: DockSideAskRequest
+  sideAskProviderId?: string
+  sideAskModel?: string
   conversationTitle?: string
   subagent?: DockSubagent | null
   onBackFromSubagent?: () => void
@@ -188,6 +195,9 @@ export const RightDock = memo(function RightDock({
   treeExpanded,
   revealRequest,
   previewRequest,
+  sideAskRequest = null,
+  sideAskProviderId = '',
+  sideAskModel = '',
   subagent,
   onBackFromSubagent,
   onOpenConversation,
@@ -287,7 +297,7 @@ export const RightDock = memo(function RightDock({
       return [...botOrder, ...rest]
     })
     setLauncher(false)
-    if (!activeTab.startsWith('bot_') && activeTab !== 'files') {
+    if (!activeTab.startsWith('bot_') && activeTab !== 'files' && activeTab !== 'side_ask') {
       onToggleTab('bot_items')
     }
   }, [activeTab, botId, onToggleTab])
@@ -296,7 +306,7 @@ export const RightDock = memo(function RightDock({
   const effectiveActiveTab: DockTab =
     !botId && activeTab.startsWith('bot_')
       ? (visibleOpenTabs[visibleOpenTabs.length - 1] ?? 'files')
-      : botId && !activeTab.startsWith('bot_') && activeTab !== 'files' && !openTabs.includes(activeTab)
+      : botId && !activeTab.startsWith('bot_') && activeTab !== 'files' && activeTab !== 'side_ask' && !openTabs.includes(activeTab)
         ? 'bot_items'
         : activeTab
   const showLauncher = !botId && (launcher || visibleOpenTabs.length === 0)
@@ -562,6 +572,16 @@ export const RightDock = memo(function RightDock({
           onOpenConversation={onOpenConversation}
         />}
       </div>
+      {open && shown === 'side_ask' && (
+        <SideAskPanel
+          active={open && shown === 'side_ask'}
+          lang={lang}
+          conversationId={conversationId}
+          defaultProviderId={sideAskProviderId}
+          defaultModel={sideAskModel}
+          request={sideAskRequest}
+        />
+      )}
       {open && shown === 'devices' && <DevicePanel conversationId={conversationId} lang={lang} />}
       {open && shown === 'preview' && <PreviewPanel conversationId={conversationId} lang={lang} />}
     </aside>

@@ -143,7 +143,7 @@ import { RightDock } from './dock/RightDock'
 import { useRightDock } from './hooks/useRightDock'
 import { insertTextIntoComposer } from './composerInsert'
 import { draftKey, updateComposerDraft, type BotDirectReplyQuote } from './composerDraft'
-import { ChatDockTabContext, requestDockMarkdownPreview } from './dock/dockPreview'
+import { ChatDockTabContext, requestDockMarkdownPreview, requestDockSideAsk } from './dock/dockPreview'
 import { isTauriRuntime } from './utils'
 import { onChatImageViewerOpen, type ChatImageViewerItem } from './imageViewer'
 import {
@@ -1871,6 +1871,10 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         e.preventDefault()
         setSearchOpen((open) => !open)
       }
+      if ((e.key === 'e' || e.key === 'E') && !e.altKey && !e.shiftKey && chatView === 'conversation') {
+        e.preventDefault()
+        requestDockSideAsk({ toggleIfActive: true })
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -3055,7 +3059,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   ])
 
   const showConversationDock = chatView === 'conversation' && !conversationOccupied
-    && (!usesChatRuntime || Boolean(dock.subagent.selection) || (dockOpen && dock.preview?.kind === 'file'))
+    && (!usesChatRuntime || Boolean(dock.subagent.selection) || (dockOpen && (dock.preview?.kind === 'file' || dock.tab === 'side_ask')))
   // 切往设置页或中心页时保留已挂载的 RightDock（折叠态不渲染工具栏、暂停轮询，且不强杀正在运行的 PTY 终端）。
   const [dockMounted, setDockMounted] = useState(showConversationDock)
   if (showConversationDock && !dockMounted) setDockMounted(true)
@@ -3383,6 +3387,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               treeExpanded={dock.treeExpanded}
               revealRequest={dock.reveal}
               previewRequest={dock.preview}
+              sideAskRequest={dock.sideAsk}
+              sideAskProviderId={activeProviderId}
+              sideAskModel={activeModel}
               conversationTitle={currentConversation?.title}
               subagent={dock.subagent.selection}
               onBackFromSubagent={dock.subagent.close}

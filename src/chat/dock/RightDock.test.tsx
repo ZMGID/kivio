@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, type BackgroundTaskInfo } from '../../api/tauri'
 import { subagentsApi } from '../../api/subagents'
 import { useRightDock } from '../hooks/useRightDock'
-import { requestDockDiffPreview, requestDockMarkdownPreview, requestDockPreview, requestDockSubagent } from './dockPreview'
+import { requestDockDiffPreview, requestDockMarkdownPreview, requestDockPreview, requestDockSideAsk, requestDockSubagent } from './dockPreview'
 import { SubagentLifecycleEvent } from '../SubagentTimelineEvents'
 import { ChatMarkdown } from '../ChatMarkdown'
 import { RightDock } from './RightDock'
@@ -55,6 +55,8 @@ vi.mock('./TerminalPanel', () => {
 vi.mock('./api', () => ({ dockApi: { resolveCwd: vi.fn(async () => '/tmp/project') } }))
 vi.mock('../../api/settingsCache', () => ({
   peekSettings: () => null,
+  getSettingsCached: vi.fn(async () => ({ providers: [], favoriteModels: [] })),
+  setFavoriteModelsCached: vi.fn(async () => {}),
   subscribeSettings: () => () => {},
 }))
 vi.mock('../../api/tauri', () => ({ isTauriRuntime: () => false, api: {
@@ -128,6 +130,7 @@ function DockHarness({ mounted = true }: { mounted?: boolean }) {
             treeExpanded: dock.treeExpanded,
             revealRequest: dock.reveal,
             previewRequest: dock.preview,
+            sideAskRequest: dock.sideAsk,
             subagent: dock.subagent.selection,
             onBackFromSubagent: dock.subagent.close,
             onToggleTab: dock.setTab,
@@ -566,5 +569,17 @@ describe('RightDock external requests', () => {
     view.rerender(<DockHarness />)
     expect(screen.getByRole('button', { name: '文件 f' })).toBeVisible()
     expect(screen.getByTestId('files-panel')).not.toBeVisible()
+  })
+
+  it('opens Side Ask with quoted selection and toggles closed when invoked without quote while active', async () => {
+    render(<DockHarness />)
+    await act(async () => {})
+    act(() => requestDockSideAsk({ quote: '空文件夹结构', sourceMessageId: 'm1' }))
+    expect(await screen.findByText('空文件夹结构')).toBeVisible()
+    expect(screen.getByRole('region', { name: '旁路提问' })).toBeVisible()
+
+    // 无选区再次触发 toggleIfActive 时收起侧栏
+    act(() => requestDockSideAsk({ toggleIfActive: true }))
+    expect(screen.queryByRole('region', { name: '旁路提问' })).toBeNull()
   })
 })

@@ -2,6 +2,7 @@ import { sessionTokenUsage } from './sessionTokenUsage'
 import { bundledExperts } from './bundledExperts'
 // Chat API 调用封装
 import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { isPlaceholderTitle, optimisticConversationTitle } from './conversationTitle'
 import { estimateTokens } from '../utils/tokens'
 import { isTauriRuntime } from './utils'
@@ -41,6 +42,43 @@ export type { AgentRuntimeConfig }
 type CompressContextResponse =
   | { status: 'completed'; contextState: ConversationContextState; conversation: Conversation }
   | { status: 'skipped'; message: string }
+export interface SideAskTurnInput {
+  role: 'user' | 'assistant'
+  content: string
+  quotedText?: string
+}
+
+export interface SideAskStreamRequest {
+  requestId: string
+  conversationId?: string | null
+  includeConversationContext?: boolean
+  sourceMessageId?: string | null
+  providerId?: string | null
+  model?: string | null
+  messages: SideAskTurnInput[]
+}
+
+export interface SideAskStreamResult {
+  requestId: string
+  reason: 'done' | 'cancelled' | 'error' | string
+  content: string
+  reasoning: string
+  providerId: string
+  model: string
+}
+
+export interface SideAskStreamEvent {
+  requestId: string
+  kind: 'delta' | 'reasoning' | 'done'
+  delta?: string
+  reason?: 'done' | 'cancelled' | 'error' | string
+  full?: string
+  reasoning?: string
+  error?: string
+  providerId?: string
+  model?: string
+}
+
 export interface ConversationBranch {
   id: string
   label: string
@@ -1998,6 +2036,36 @@ export const chatApi = {
     return invoke<string>('chat_optimize_prompt', {
       text,
       conversationId: conversationId ?? null,
+    })
+  },
+
+  async sideAskStream(request: SideAskStreamRequest): Promise<SideAskStreamResult> {
+    if (!isTauriRuntime()) {
+      const last = [...request.messages].reverse().find((m) => m.role === 'user')
+      const content = last?.quotedText
+        ? `（预览模式）针对引用内容「${last.quotedText.slice(0, 60)}」的回答：${last.content || '这是一段预览回复。'}`
+        : `（预览模式）${last?.content || '这是一段预览回复。'}`
+      return {
+        requestId: request.requestId,
+        reason: 'done',
+        content,
+        reasoning: '',
+        providerId: request.providerId ?? 'preview',
+        model: request.model ?? 'preview',
+      }
+    }
+    return invoke<SideAskStreamResult>('chat_side_ask_stream', { request })
+  },
+
+  async cancelSideAsk(requestId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false
+    return invoke<boolean>('chat_side_ask_cancel', { requestId })
+  },
+
+  async onSideAskStream(cb: (event: SideAskStreamEvent) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {}
+    return listen<SideAskStreamEvent>('chat-side-ask-stream', (event) => {
+      cb(event.payload)
     })
   },
 

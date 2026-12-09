@@ -94,6 +94,8 @@ pub struct AppState {
     native_diagnostics: crate::external_agents::diagnostics::NativeDiagnostics,
     /// 自动化运行生命周期的领域句柄；内部索引与转换只由 automation 模块拥有。
     pub(crate) automation_runs: crate::automation::AutomationRunState,
+    /// 旁路提问流式请求的取消注册表。
+    side_ask: crate::chat::commands::side_ask::SideAskState,
 }
 
 impl AppState {
@@ -170,6 +172,10 @@ impl AppState {
         &self.chat_interactions
     }
 
+    pub(crate) fn side_ask(&self) -> &crate::chat::commands::side_ask::SideAskState {
+        &self.side_ask
+    }
+
     pub(crate) fn external_live_sessions(
         &self,
     ) -> &crate::external_agents::session::live::LiveSessionRegistry {
@@ -236,6 +242,7 @@ impl AppState {
             request_debug,
             native_diagnostics,
             automation_runs: crate::automation::AutomationRunState::default(),
+            side_ask: crate::chat::commands::side_ask::SideAskState::default(),
         }
     }
 

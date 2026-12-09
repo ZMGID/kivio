@@ -252,6 +252,7 @@ export type RememberedDockTab =
   | 'bot_memory'
   | 'bot_chats'
   | 'bot_settings'
+  | 'side_ask'
   | 'files'
   | 'git'
   | 'pulls'
@@ -281,7 +282,7 @@ export function rememberDockWidth(width: number) {
 
 export function getRememberedDockTab(): RememberedDockTab {
   const raw = getLocalStorageItem(CHAT_DOCK_TAB_KEY)
-  return raw === 'git' || raw === 'pulls' || raw === 'terminal' || raw === 'tasks' || raw === 'devices' || raw === 'preview'
+  return raw === 'side_ask' || raw === 'git' || raw === 'pulls' || raw === 'terminal' || raw === 'tasks' || raw === 'devices' || raw === 'preview'
     ? raw
     : 'files'
 }

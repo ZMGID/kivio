@@ -21,6 +21,8 @@ pub(crate) mod title;
 
 pub(crate) mod prompt_optimize;
 
+pub(crate) mod side_ask;
+
 pub(crate) mod worktree;
 
 mod tooling;

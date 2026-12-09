@@ -85,6 +85,8 @@ describe('right dock tab persistence', () => {
     expect(getRememberedDockTab()).toBe('files')
     rememberDockTab('git')
     expect(getRememberedDockTab()).toBe('git')
+    rememberDockTab('side_ask')
+    expect(getRememberedDockTab()).toBe('side_ask')
   })
 })
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { peekSettings, subscribeSettings } from '../../api/settingsCache'
 import { notifyError } from '../../components/appNoticeStore'
 import { useT } from '../../components/i18n'
@@ -10,9 +10,11 @@ import {
   onDockDiffPreviewRequest,
   onDockMarkdownPreviewRequest,
   onDockPreviewRequest,
+  onDockSideAskRequest,
 } from '../dock/dockPreview'
 import { resolveDockPreviewTarget } from '../dock/dockPreviewTarget'
 import type { DockOpenTabRequest, DockPreviewRequest, DockRevealRequest, DockTab } from '../dock/RightDock'
+import type { DockSideAskRequest } from '../dock/SideAskPanel'
 import {
   getRememberedDockOpen,
   getRememberedDockTab,
@@ -71,6 +73,11 @@ export function useRightDock({
   const [treeExpanded, setTreeExpandedState] = useState<string[]>([])
   const [reveal, setReveal] = useState<DockRevealRequest>(null)
   const [preview, setPreview] = useState<DockPreviewRequest>(null)
+  const [sideAsk, setSideAsk] = useState<DockSideAskRequest>(null)
+  const openRef = useRef(open)
+  openRef.current = open
+  const tabRef = useRef(tab)
+  tabRef.current = tab
 
   // 文件树展开状态按 workdir 持久化，workdir 切换时重新载入。
   useEffect(() => {
@@ -196,6 +203,20 @@ export function useRightDock({
     setPreview((prev) => ({ kind: 'markdown', ...payload, nonce: (prev?.nonce ?? 0) + 1 }))
   }), [showTab])
 
+  // 消息区划词「旁路提问」或快捷键 Cmd/Ctrl+E → 打开右侧栏「旁路提问」页签。
+  useEffect(() => onDockSideAskRequest((payload) => {
+    if (payload.toggleIfActive && !payload.quote && openRef.current && tabRef.current === 'side_ask') {
+      close()
+      return
+    }
+    showTab('side_ask')
+    setSideAsk((prev) => ({
+      quote: payload.quote,
+      sourceMessageId: payload.sourceMessageId,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }))
+  }), [close, showTab])
+
   /** 文件树「插入 @ 引用」：经 composerInsert 文本信道注入输入框正文。 */
   const insertMention = useCallback((path: string) => {
     insertTextIntoComposer(`${formatComposerFileMention(path)} `)
@@ -214,6 +235,7 @@ export function useRightDock({
     treeExpanded,
     reveal,
     preview,
+    sideAsk,
     toggle,
     close,
     openGit,

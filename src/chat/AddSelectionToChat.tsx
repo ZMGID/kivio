@@ -1,20 +1,65 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { MessageSquarePlus } from 'lucide-react'
 import { insertIntoComposer } from './composerInsert'
-import type { Lang } from '../components/i18n'
+import { requestDockSideAsk } from './dock/dockPreview'
+import { isMac } from './platform'
+import { i18n, type Lang } from '../components/i18n'
 
-const BTN_WIDTH = 116
+const BAR_FALLBACK_WIDTH = 228
+const BAR_HEIGHT = 36
+const VIEWPORT_MARGIN = 8
+const SELECTION_GAP = 8
+
+type SelectionAnchor = {
+  text: string
+  sourceMessageId?: string
+  anchorX: number
+  top: number
+  bottom: number
+}
+
+function resolveSelectionRect(range: Range): DOMRect | null {
+  if (typeof range.getClientRects === 'function') {
+    const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 || r.height > 0)
+    if (rects.length > 0) return rects[rects.length - 1]
+  }
+  const rect = range.getBoundingClientRect()
+  if (rect.width === 0 && rect.height === 0) return null
+  return rect
+}
 
 /**
- * 划词浮动按钮：在消息区选中文字后，于选区上方浮出「添加到聊天」，
- * 点击把选中文字作为引用追加到输入框。仅对落在消息气泡（[data-message-id]）内的选区生效。
+ * 划词浮动胶囊：在消息区选中文字后，于选区下方浮出「引用 / 旁路提问」双按钮胶囊，
+ * 并支持 Cmd/Ctrl+L 引用、Cmd/Ctrl+E 旁路提问。仅对落在消息气泡（[data-message-id]）内的选区生效。
  */
 export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLElement | null; lang: Lang }) {
-  const [state, setState] = useState<{ text: string; left: number; top: number } | null>(null)
+  const [state, setState] = useState<SelectionAnchor | null>(null)
   const stateRef = useRef(state)
   stateRef.current = state
-  const buttonRef = useRef<HTMLButtonElement>(null)
+  const barRef = useRef<HTMLDivElement>(null)
+  const t = i18n[lang]
+
+  const clearSelectionAndHide = useCallback(() => {
+    window.getSelection()?.removeAllRanges()
+    setState(null)
+  }, [])
+
+  const handleQuote = useCallback(() => {
+    const current = stateRef.current
+    if (!current?.text) return
+    insertIntoComposer(current.text)
+    clearSelectionAndHide()
+  }, [clearSelectionAndHide])
+
+  const handleSideAsk = useCallback(() => {
+    const current = stateRef.current
+    if (!current?.text) return
+    requestDockSideAsk({
+      quote: current.text,
+      sourceMessageId: current.sourceMessageId,
+    })
+    clearSelectionAndHide()
+  }, [clearSelectionAndHide])
 
   useEffect(() => {
     setState(null)
@@ -36,12 +81,19 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
         setState(null)
         return
       }
-      const rect = sel.getRangeAt(0).getBoundingClientRect()
-      if (rect.width === 0 && rect.height === 0) {
+      const rect = resolveSelectionRect(sel.getRangeAt(0))
+      if (!rect) {
         setState(null)
         return
       }
-      setState({ text, left: rect.right, top: rect.top })
+      const sourceMessageId = inMessage.getAttribute('data-message-id') ?? undefined
+      setState({
+        text,
+        sourceMessageId,
+        anchorX: rect.right,
+        top: rect.top,
+        bottom: rect.bottom,
+      })
     }
 
     const cancelResolve = () => {
@@ -53,7 +105,7 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
       setState(null)
     }
     // 浏览器可能在 mouseup 之后才提交选区；键盘选区则根本没有 mouseup。
-    // 两个入口共用下一帧读取，拖选过程中不让按钮挡住鼠标。
+    // 两个入口共用下一帧读取，拖选过程中不让胶囊挡住鼠标。
     const scheduleResolve = () => {
       cancelResolve()
       frame = requestAnimationFrame(() => {
@@ -62,7 +114,7 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
       })
     }
     const onMouseDown = (event: MouseEvent) => {
-      if (event.target instanceof Node && buttonRef.current?.contains(event.target)) return
+      if (event.target instanceof Node && barRef.current?.contains(event.target)) return
       selecting = true
       hide()
     }
@@ -77,10 +129,26 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
       selecting = false
       hide()
     }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!stateRef.current) return
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
+      const key = event.key.toLowerCase()
+      if (key === 'l') {
+        event.preventDefault()
+        event.stopPropagation()
+        handleQuote()
+      } else if (key === 'e') {
+        event.preventDefault()
+        event.stopPropagation()
+        handleSideAsk()
+      }
+    }
 
     document.addEventListener('mousedown', onMouseDown, true)
     document.addEventListener('mouseup', onMouseUp, true)
     document.addEventListener('selectionchange', onSelectionChange)
+    // 捕获阶段优先拦截：有消息选区时 Cmd/Ctrl+E 带着选区进旁路提问，避免冒泡给无选区全局切换。
+    window.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('blur', onBlur)
     // 滚动/切换会话时选区位置失效，直接隐藏。
     containerEl.addEventListener('scroll', hide, true)
@@ -89,34 +157,57 @@ export function AddSelectionToChat({ containerEl, lang }: { containerEl: HTMLEle
       document.removeEventListener('mousedown', onMouseDown, true)
       document.removeEventListener('mouseup', onMouseUp, true)
       document.removeEventListener('selectionchange', onSelectionChange)
+      window.removeEventListener('keydown', onKeyDown, true)
       window.removeEventListener('blur', onBlur)
       containerEl.removeEventListener('scroll', hide, true)
     }
-  }, [containerEl])
+  }, [containerEl, handleQuote, handleSideAsk])
 
   if (!state) return null
 
-  const left = Math.min(Math.max(8, state.left - BTN_WIDTH), window.innerWidth - BTN_WIDTH - 8)
-  const top = Math.max(8, state.top - 38)
+  const barWidth = barRef.current?.offsetWidth || BAR_FALLBACK_WIDTH
+  const preferredLeft = state.anchorX - 18
+  const maxLeft = Math.max(VIEWPORT_MARGIN, window.innerWidth - barWidth - VIEWPORT_MARGIN)
+  const left = Math.min(Math.max(VIEWPORT_MARGIN, preferredLeft), maxLeft)
+
+  const belowTop = state.bottom + SELECTION_GAP
+  const fitsBelow = belowTop + BAR_HEIGHT <= window.innerHeight - VIEWPORT_MARGIN
+  const top = fitsBelow ? belowTop : Math.max(VIEWPORT_MARGIN, state.top - BAR_HEIGHT - SELECTION_GAP)
+
+  const modPrefix = isMac ? '⌘' : 'Ctrl+'
+  const quoteShortcut = `${modPrefix}L`
+  const sideAskShortcut = `${modPrefix}E`
 
   return createPortal(
-    <button
-      ref={buttonRef}
-      type="button"
-      className="kv-add-to-chat"
+    <div
+      ref={barRef}
+      role="toolbar"
+      aria-label={t.chatSelectionActionsLabel}
+      className="kv-selection-bar"
       style={{ position: 'fixed', left, top, zIndex: 60 }}
       // 保住选区：mousedown 默认会清选区并夺焦，阻止它。
       onMouseDown={(e) => e.preventDefault()}
-      onClick={() => {
-        const text = stateRef.current?.text
-        if (text) insertIntoComposer(text)
-        window.getSelection()?.removeAllRanges()
-        setState(null)
-      }}
     >
-      <MessageSquarePlus size={13} />
-      {lang === 'en' ? 'Add to chat' : '添加到聊天'}
-    </button>,
+      <button
+        type="button"
+        className="kv-selection-bar__btn"
+        aria-keyshortcuts={isMac ? 'Meta+L' : 'Control+L'}
+        onClick={handleQuote}
+      >
+        <span className="kv-selection-bar__label">{t.chatSelectionQuote}</span>
+        <kbd className="kv-selection-bar__kbd">{quoteShortcut}</kbd>
+      </button>
+      <span className="kv-selection-bar__divider" aria-hidden="true" />
+      <button
+        type="button"
+        className="kv-selection-bar__btn"
+        aria-keyshortcuts={isMac ? 'Meta+E' : 'Control+E'}
+        onClick={handleSideAsk}
+      >
+        <span className="kv-selection-bar__label">{t.chatSelectionSideAsk}</span>
+        <kbd className="kv-selection-bar__kbd">{sideAskShortcut}</kbd>
+      </button>
+    </div>,
     document.body,
   )
 }

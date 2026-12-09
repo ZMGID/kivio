@@ -774,6 +774,8 @@ pub fn run() {
             chat::workspace_board::workspace_board_update_items,
             chat::workspace_board::workspace_board_create_workspace,
             chat::commands::prompt_optimize::chat_optimize_prompt,
+            chat::commands::side_ask::chat_side_ask_stream,
+            chat::commands::side_ask::chat_side_ask_cancel,
             chat::commands::mutations::chat_bulk_update_conversations,
             chat::commands::mutations::chat_bulk_delete_conversations,
             chat::commands::reasoning::chat_thinking_capabilities_for_model,
