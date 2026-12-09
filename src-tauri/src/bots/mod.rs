@@ -34,7 +34,9 @@ use crate::scheduled_tasks::types::{ScheduledTaskInput, TaskSource, TaskTarget};
 use crate::state::AppState;
 
 use store::BotStore;
-use types::{Bot, BotCreateInput, BotSummary, BotUpdateInput, BOT_KICKOFF_PREFIX};
+use types::{
+    Bot, BotCreateInput, BotSummary, BotUpdateInput, MountedBotKnowledgeBase, BOT_KICKOFF_PREFIX,
+};
 
 pub const CHANGED_EVENT: &str = "bots-changed";
 
@@ -199,9 +201,79 @@ pub struct PreparedBotTurnPrompts {
     pub is_kickoff_turn: bool,
 }
 
-/// Computes both the standing Bot instructions (`SOUL.md` + `MEMORY.md` + optional global L1 +
-/// `first_run` rules) and the SHA-256 differential per-turn context (`Live Work` + idle-item
-/// nudge + `@Bot` mentions) in one fast call for both built-in runtime and external CLIs.
+/// Resolves the effective knowledge base IDs mounted for a conversation:
+/// - For Bot conversations (`conversation.bot_id` present), starts with the Bot's live
+///   `knowledge_base_ids` and appends any extra IDs attached on the conversation.
+/// - For non-Bot conversations, returns `conversation.knowledge_base_ids`.
+pub fn effective_knowledge_base_ids(app: &AppHandle, conversation: &Conversation) -> Vec<String> {
+    let Some(bot_id) = conversation
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return conversation.knowledge_base_ids.clone();
+    };
+    let Some(bot) = try_service(app).and_then(|bots| bots.store.get_bot(bot_id).ok()) else {
+        return conversation.knowledge_base_ids.clone();
+    };
+    let mut combined = bot.knowledge_base_ids;
+    for extra in &conversation.knowledge_base_ids {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() && !combined.iter().any(|existing| existing == trimmed) {
+            combined.push(trimmed.to_string());
+        }
+    }
+    combined
+}
+
+/// Resolves effective knowledge base IDs by conversation ID, supporting both persisted
+/// `Conversation` records and synthetic headless automation Bot runs (`auto_bot_<bot>__<auto>`).
+pub fn effective_knowledge_base_ids_for_id(
+    app: &AppHandle,
+    conversation_id: &str,
+) -> Result<Vec<String>, String> {
+    if let Some((bot_id, _)) = crate::automation::parse_bot_conversation_id(conversation_id) {
+        return Ok(try_service(app)
+            .and_then(|bots| bots.store.get_bot(bot_id).ok())
+            .map(|bot| bot.knowledge_base_ids)
+            .unwrap_or_default());
+    }
+    let conversation = crate::chat::storage::load_conversation(app, conversation_id)?;
+    Ok(effective_knowledge_base_ids(app, &conversation))
+}
+
+/// Resolves mounted knowledge base metadata for Bot prompt injection when `knowledge_search` is enabled.
+pub fn resolve_mounted_knowledge_bases(
+    app: &AppHandle,
+    kb_ids: &[String],
+) -> Vec<MountedBotKnowledgeBase> {
+    if kb_ids.is_empty() {
+        return Vec::new();
+    }
+    let kb_tool_enabled = app
+        .try_state::<AppState>()
+        .map(|state| state.settings_read().chat_tools.native_tools.knowledge_search)
+        .unwrap_or(true);
+    if !kb_tool_enabled {
+        return Vec::new();
+    }
+    let libs = crate::chat::knowledge_base::load_libraries(app).unwrap_or_default();
+    kb_ids
+        .iter()
+        .filter_map(|id| {
+            libs.iter().find(|lib| &lib.id == id).map(|lib| MountedBotKnowledgeBase {
+                id: lib.id.clone(),
+                name: lib.name.clone(),
+                doc_count: lib.doc_count,
+            })
+        })
+        .collect()
+}
+
+/// Computes both the standing Bot instructions (`SOUL.md` + `MEMORY.md` + mounted KBs + optional
+/// global L1 + `first_run` rules) and the SHA-256 differential per-turn context (`Live Work` +
+/// idle-item nudge + `@Bot` mentions) in one fast call for both built-in runtime and external CLIs.
 pub fn prepare_bot_turn_prompts(
     app: &AppHandle,
     conversation: &Conversation,
@@ -216,11 +288,14 @@ pub fn prepare_bot_turn_prompts(
     let bots = try_service(app)?;
     let bot = bots.store.get_bot(bot_id).ok()?;
 
+    let eff_kb_ids = effective_knowledge_base_ids(app, conversation);
+    let mounted_kbs = resolve_mounted_knowledge_bases(app, &eff_kb_ids);
     let standing_instructions = runtime::build_bot_standing_instructions(
         &bots.store,
         &bot,
         &conversation.id,
         global_l1_block,
+        &mounted_kbs,
     );
     let onboarding = runtime::bot_first_run_onboarding_prompt(&bot, &conversation.id);
 

@@ -174,9 +174,23 @@ export function useConversationMetaMutations({
   }, [draft, updateMeta])
 
   const changeKnowledgeBaseIds = useCallback(async (ids: string[]) => {
+    const currentConv = currentConversationRef.current
+    const botId = conversationBotId(currentConv)
+    if (botId) {
+      try {
+        await api.botsUpdate(botId, { knowledgeBaseIds: ids })
+        await refreshBotsSnapshot()
+        if ((currentConv?.knowledge_base_ids ?? currentConv?.knowledgeBaseIds ?? []).length > 0) {
+          await updateMeta({ knowledgeBaseIds: [] }, 'clear legacy bot conversation knowledge bases')
+        }
+      } catch (err) {
+        console.error('Failed to update bot knowledge bases:', err)
+      }
+      return
+    }
     draft.setKnowledgeBaseIds(ids)
     await updateMeta({ knowledgeBaseIds: ids }, 'update knowledge bases')
-  }, [draft, updateMeta])
+  }, [currentConversationRef, draft, updateMeta])
 
   const changeAdditionalDirectories = useCallback(async (directories: AdditionalDirectory[]) => {
     draft.setAdditionalDirectories(directories)

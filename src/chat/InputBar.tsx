@@ -42,7 +42,7 @@ import { isTauriRuntime } from './utils'
 import { isVideoFile } from './attachmentType'
 import { usePopoverMenu } from './usePopoverMenu'
 import { BotAvatar } from './bots/BotAvatar'
-import { useBotsSnapshot } from './bots/botsStore'
+import { findBotById, useBotsSnapshot } from './bots/botsStore'
 import { chatSettingsHash } from './chatSettingsRoute'
 import {
   formatComposerPluginMention,
@@ -710,6 +710,13 @@ export const InputBar = memo(function InputBar({
   }, [cliPickerOpen, conversationId, externalAgentName, projectId, slashScope, t.chatCliCommandsLoadFailed])
   const { bots: allBots } = useBotsSnapshot()
   const zh = useLang() === 'zh'
+  const currentBot = useMemo(() => findBotById(allBots, botId), [allBots, botId])
+  const effectiveKnowledgeBaseIds = useMemo(() => {
+    if (!currentBot) return knowledgeBaseIds
+    const botKbIds = currentBot.knowledgeBaseIds ?? []
+    if (knowledgeBaseIds.length === 0) return botKbIds
+    return [...new Set([...botKbIds, ...knowledgeBaseIds])]
+  }, [currentBot, knowledgeBaseIds])
   const mentionableBots = useMemo(
     () => allBots.filter((b) => b.id !== botId),
     [allBots, botId],
@@ -2134,7 +2141,7 @@ export const InputBar = memo(function InputBar({
               sourcesPanel={
                 onChangeKnowledgeBaseIds && onSetWebSearchMode ? (
                   <SourcesButton
-                    knowledgeBaseIds={knowledgeBaseIds}
+                    knowledgeBaseIds={effectiveKnowledgeBaseIds}
                     onChangeKnowledgeBaseIds={onChangeKnowledgeBaseIds}
                     forceKnowledgeSearch={forceKnowledgeSearch}
                     onToggleForceKnowledgeSearch={onToggleForceKnowledgeSearch}
@@ -2147,7 +2154,7 @@ export const InputBar = memo(function InputBar({
                   />
                 ) : undefined
               }
-              sourcesActive={knowledgeBaseIds.length > 0 || webSearchMode !== 'off'}
+              sourcesActive={effectiveKnowledgeBaseIds.length > 0 || webSearchMode !== 'off'}
             />
             {showAssistantEntry && onOpenAssistantCenter && (
               <AssistantPicker

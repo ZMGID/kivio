@@ -6,7 +6,7 @@ use tauri::AppHandle;
 
 use super::memory::format_memory_prompt_block;
 use super::store::{hex_prefix, BotStore};
-use super::types::{is_bot_kickoff_message, Bot};
+use super::types::{is_bot_kickoff_message, Bot, MountedBotKnowledgeBase};
 
 const MAX_CONTEXT_CACHE_SESSIONS: usize = 500;
 
@@ -217,9 +217,10 @@ pub fn build_bot_standing_instructions(
     bot: &Bot,
     _conversation_id: &str,
     global_l1_block: Option<&str>,
+    mounted_kbs: &[MountedBotKnowledgeBase],
 ) -> String {
     let home_dir = store.bot_home_dir(bot);
-    let mut sections = Vec::with_capacity(6);
+    let mut sections = Vec::with_capacity(7);
 
     sections.push(format!(
         "## 你的数字员工身份\n\
@@ -252,6 +253,25 @@ pub fn build_bot_standing_instructions(
 
     if let Some(mem_block) = format_memory_prompt_block(store, &bot.id) {
         sections.push(format!("## 你的长期记忆（MEMORY.md）\n{mem_block}"));
+    }
+
+    if !mounted_kbs.is_empty() {
+        let kb_lines: Vec<String> = mounted_kbs
+            .iter()
+            .map(|kb| {
+                format!(
+                    "- 「{}」(kb_id: `{}`，{} 篇文档)",
+                    kb.name, kb.id, kb.doc_count
+                )
+            })
+            .collect();
+        sections.push(format!(
+            "## 你挂载的专属知识库\n\
+             当前已为你挂载以下知识库（文档均已完成索引，切勿要求主人重新上传文件）：\n\
+             {}\n\
+             回答可能涉及上述知识库的问题时，请优先调用知识库检索工具（内置运行时直接调用 `knowledge_search`；外部 CLI 代理经 `Kivio-server` 调用 `kivio_knowledge_search`，即先 `tool_search` 查询 `kivio_knowledge_search` 再 `tool_call` 执行）。检索支持传入 `query`、`top_k` 及可选 `kb_ids` 限定具体知识库；引用检索到的片段时，必须在正文中原样保留其 `[kb:…]` 引用标记；若检索无相关内容，如实告知知识库未收录，不要凭空猜测。",
+            kb_lines.join("\n")
+        ));
     }
 
     let mut guidelines =
@@ -440,7 +460,13 @@ pub fn build_cli_bots_instructions_for_session(
 ) -> Option<String> {
     if let Some(bot_id) = caller_bot_id.map(str::trim).filter(|s| !s.is_empty()) {
         let mut hint = super::tools::CLI_BOT_TOOLS_HINT.to_string();
-        if let Ok(home_dir) = store.bot_home_dir_by_id(bot_id) {
+        if let Ok(bot) = store.get_bot(bot_id) {
+            if !bot.knowledge_base_ids.is_empty() {
+                hint.push_str(
+                    "\nYou have mounted Kivio knowledge bases: use Kivio-server's `tool_search` with query `kivio_knowledge_search`, then `tool_call` with `name: \"kivio_knowledge_search\"` (`query`, optional `kb_ids`, `top_k`) and preserve exact `[kb:…]` citation markers inline.",
+                );
+            }
+            let home_dir = store.bot_home_dir(&bot);
             let skills = super::store::list_home_skill_paths(&home_dir);
             if !skills.is_empty() {
                 let paths: Vec<String> = skills
@@ -611,16 +637,53 @@ mod tests {
             .unwrap();
         assert!(bot.first_run);
         assert!(bot_first_run_onboarding_prompt(&bot, "conv_home").is_some());
-        let before = build_bot_standing_instructions(&store, &bot, "conv_home", None);
+        let before = build_bot_standing_instructions(&store, &bot, "conv_home", None, &[]);
 
         assert!(store.end_first_run(&bot.id).unwrap());
         let after_bot = store.get_bot(&bot.id).unwrap();
         assert!(!after_bot.first_run);
         assert!(bot_first_run_onboarding_prompt(&after_bot, "conv_home").is_none());
-        let after = build_bot_standing_instructions(&store, &after_bot, "conv_home", None);
+        let after = build_bot_standing_instructions(&store, &after_bot, "conv_home", None, &[]);
         assert_eq!(
             before, after,
             "ending first_run must not mutate standing_instructions or restart external CLIs"
         );
+    }
+
+    #[test]
+    fn standing_and_cli_instructions_surface_mounted_knowledge_bases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().to_path_buf()).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "产品顾问".into(),
+                knowledge_base_ids: Some(vec!["kb_product".into(), "kb_faq".into()]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mounted = vec![
+            MountedBotKnowledgeBase {
+                id: "kb_product".into(),
+                name: "产品设计规范".into(),
+                doc_count: 14,
+            },
+            MountedBotKnowledgeBase {
+                id: "kb_faq".into(),
+                name: "常见售后问答".into(),
+                doc_count: 32,
+            },
+        ];
+        let prompt = build_bot_standing_instructions(&store, &bot, "conv_home", None, &mounted);
+        assert!(prompt.contains("## 你挂载的专属知识库"));
+        assert!(prompt.contains("「产品设计规范」(kb_id: `kb_product`，14 篇文档)"));
+        assert!(prompt.contains("「常见售后问答」(kb_id: `kb_faq`，32 篇文档)"));
+        assert!(prompt.contains("knowledge_search"));
+        assert!(prompt.contains("kivio_knowledge_search"));
+        assert!(prompt.contains("[kb:…]"));
+
+        let cli_hint = build_cli_bots_instructions_for_session(&store, Some(&bot.id), true)
+            .expect("bot session should emit CLI bot hint");
+        assert!(cli_hint.contains("kivio_knowledge_search"));
     }
 }

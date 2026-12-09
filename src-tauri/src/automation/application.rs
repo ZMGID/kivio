@@ -666,6 +666,11 @@ async fn run_builtin_agent_node(
 
     let catalog = crate::mcp::registry::list_enabled_tool_catalog(app, state).await;
     let mut tools = catalog.tools;
+    let bot_kb_ids: &[String] = bot_ctx
+        .as_ref()
+        .map(|ctx| ctx.bot.knowledge_base_ids.as_slice())
+        .unwrap_or(&[]);
+    crate::chat::commands::apply_knowledge_base_tool_filter(&mut tools, bot_kb_ids);
     let is_chat = bot_ctx.is_none() && spec.runtime_kind == AgentRuntimeKind::Chat;
     if is_chat {
         crate::chat::commands::apply_chat_mode_tool_filter(
@@ -731,13 +736,16 @@ async fn run_builtin_agent_node(
             .enabled
             .then(|| crate::chat::memory::l1_prompt_block(app).ok().flatten())
             .flatten();
+        let mounted_kbs = crate::bots::resolve_mounted_knowledge_bases(app, bot_kb_ids);
         Some(crate::bots::runtime::build_bot_standing_instructions(
             &bots.store,
             ctx.bot,
             &conversation_id,
             global_l1.as_deref(),
+            &mounted_kbs,
         ))
     });
+    let kb_prompt = crate::chat::knowledge_base::mount_system_prompt(app, bot_kb_ids, false);
     let additional_directories: [crate::chat::types::AdditionalDirectory; 0] = [];
     let mut system_prompt = build_chat_prompt(
         &language,
@@ -758,7 +766,7 @@ async fn run_builtin_agent_node(
         None,
         None,
         workdir_str.as_deref(),
-        None,
+        kb_prompt.as_deref(),
         &additional_directories,
     );
     if bot_ctx.is_none() {

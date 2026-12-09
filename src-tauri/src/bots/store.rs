@@ -281,6 +281,8 @@ impl BotStore {
             .map(str::to_string);
         let runtime = input.runtime.unwrap_or_default();
         let inherit_global_l1 = input.inherit_global_l1.unwrap_or(true);
+        let knowledge_base_ids =
+            normalize_knowledge_base_ids(input.knowledge_base_ids.as_deref().unwrap_or(&[]));
 
         // Step 1: Reserve unique name, atomically claim an exclusive home directory, and insert inside DB lock
         // so concurrent `create_bot` calls can never collide or delete another Bot's directory on rollback.
@@ -327,6 +329,7 @@ impl BotStore {
                 home_conversation_id: None,
                 runtime,
                 inherit_global_l1,
+                knowledge_base_ids,
                 paused: false,
                 first_run: true,
                 template_id: template.as_ref().map(|t| t.id.clone()),
@@ -474,6 +477,9 @@ impl BotStore {
             }
             if let Some(inherit_l1) = patch.inherit_global_l1 {
                 bot.inherit_global_l1 = inherit_l1;
+            }
+            if let Some(ref kb_ids) = patch.knowledge_base_ids {
+                bot.knowledge_base_ids = normalize_knowledge_base_ids(kb_ids);
             }
             if let Some(paused) = patch.paused {
                 bot.paused = paused;
@@ -1236,6 +1242,23 @@ pub fn list_home_skill_paths(home_dir: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
+pub(crate) fn normalize_knowledge_base_ids(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn build_managed_agents_md(home_dir: &Path, bot: &Bot) -> String {
     let skill_items = list_home_skill_paths(home_dir);
     let skills_bullet = if skill_items.is_empty() {
@@ -1250,12 +1273,26 @@ fn build_managed_agents_md(home_dir: &Path, bot: &Bot) -> String {
             refs.join("、")
         )
     };
+    let kb_bullet = if bot.knowledge_base_ids.is_empty() {
+        String::new()
+    } else {
+        let ids: Vec<String> = bot
+            .knowledge_base_ids
+            .iter()
+            .map(|id| format!("`{id}`"))
+            .collect();
+        format!(
+            "- 已为你挂载专属知识库（{}）：回答相关问题时优先调用知识库检索工具（内置 `knowledge_search` 或 `Kivio-server` 的 `kivio_knowledge_search`），并原样保留 `[kb:…]` 引用标记。\n",
+            ids.join("、")
+        )
+    };
     format!(
         "# {name}\n\n\
          你是 {name}，运行在 Kivio 中的常驻全能数字员工，当前目录是你的专属家目录。\n\n\
          - `SOUL.md` 定义你的职责、工作方式以及边界与禁忌；除非主人明确要求调整（或处于首轮建档引导），不要随意改写。\n\
          - `MEMORY.md` 是你的常驻长期记忆：每行一条带 `YYYY-MM-DD` 日期的关键事实，最新在前；长篇专题细节放入 `memory/<topic>.md`。\n\
          {skills_bullet}\
+         {kb_bullet}\
          - 删除或替换 `MEMORY.md` 中的旧行时，必须先调用 `bot_memory_forget` 登记要移除的原句；未经登记直接删除的行会在回合结束时被自动还原。严禁把任何密钥、Token 或密码写入记忆。\n\n\
          *(本文件与 `CLAUDE.md`、`bot.json` 由 Kivio 自动维护，手动编辑会被覆盖。)*\n",
         name = bot.name
@@ -1347,6 +1384,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             home_conversation_id  TEXT,
             runtime_json          TEXT NOT NULL,
             inherit_global_l1     INTEGER NOT NULL DEFAULT 1,
+            knowledge_base_ids_json TEXT NOT NULL DEFAULT '[]',
             paused                INTEGER NOT NULL DEFAULT 0,
             first_run             INTEGER NOT NULL DEFAULT 1,
             template_id           TEXT,
@@ -1465,6 +1503,31 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("initialize bots.sqlite schema: {e}"))?;
 
+    let has_kb_col = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(bots)")
+            .map_err(|e| format!("inspect bots schema: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("query bots schema: {e}"))?;
+        let mut found = false;
+        while let Some(row) = rows.next().map_err(|e| format!("read bots schema: {e}"))? {
+            let name: String = row.get(1).unwrap_or_default();
+            if name == "knowledge_base_ids_json" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_kb_col {
+        conn.execute(
+            "ALTER TABLE bots ADD COLUMN knowledge_base_ids_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .map_err(|e| format!("migrate bots knowledge_base_ids_json column: {e}"))?;
+    }
+
     let links_sql: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'bot_item_links'",
@@ -1511,14 +1574,16 @@ fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| format!("serialize connector: {e}"))?;
+    let kb_ids_json = serde_json::to_string(&bot.knowledge_base_ids)
+        .map_err(|e| format!("serialize knowledge_base_ids: {e}"))?;
 
     conn.execute(
         "INSERT INTO bots (
             id, slug, name, avatar_json, color, home_conversation_id, runtime_json,
-            inherit_global_l1, paused, first_run, template_id, tidy_up_json,
+            inherit_global_l1, knowledge_base_ids_json, paused, first_run, template_id, tidy_up_json,
             items_stale_days, items_seen_event_id, connector_json, sort_order,
             created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             bot.id,
             bot.slug,
@@ -1528,6 +1593,7 @@ fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             bot.home_conversation_id,
             runtime_json,
             i64::from(bot.inherit_global_l1),
+            kb_ids_json,
             i64::from(bot.paused),
             i64::from(bot.first_run),
             bot.template_id,
@@ -1557,6 +1623,8 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| format!("serialize connector: {e}"))?;
+    let kb_ids_json = serde_json::to_string(&bot.knowledge_base_ids)
+        .map_err(|e| format!("serialize knowledge_base_ids: {e}"))?;
 
     conn.execute(
         "UPDATE bots SET
@@ -1566,14 +1634,15 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             home_conversation_id = ?4,
             runtime_json = ?5,
             inherit_global_l1 = ?6,
-            paused = ?7,
-            first_run = ?8,
-            tidy_up_json = ?9,
-            items_stale_days = ?10,
-            items_seen_event_id = ?11,
-            connector_json = ?12,
-            updated_at = ?13
-         WHERE id = ?14",
+            knowledge_base_ids_json = ?7,
+            paused = ?8,
+            first_run = ?9,
+            tidy_up_json = ?10,
+            items_stale_days = ?11,
+            items_seen_event_id = ?12,
+            connector_json = ?13,
+            updated_at = ?14
+         WHERE id = ?15",
         params![
             bot.name,
             avatar_json,
@@ -1581,6 +1650,7 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             bot.home_conversation_id,
             runtime_json,
             i64::from(bot.inherit_global_l1),
+            kb_ids_json,
             i64::from(bot.paused),
             i64::from(bot.first_run),
             tidy_up_json,
@@ -1601,7 +1671,7 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
             "SELECT id, slug, name, avatar_json, color, home_conversation_id, runtime_json,
                     inherit_global_l1, paused, first_run, template_id, tidy_up_json,
                     items_stale_days, items_seen_event_id, connector_json, sort_order,
-                    created_at, updated_at
+                    created_at, updated_at, knowledge_base_ids_json
              FROM bots
              ORDER BY sort_order ASC, created_at DESC",
         )
@@ -1612,6 +1682,7 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
             let runtime_raw: String = row.get(6)?;
             let tidy_raw: String = row.get(11)?;
             let connector_raw: Option<String> = row.get(14)?;
+            let kb_ids_raw: Option<String> = row.get(18).ok();
 
             let avatar: BotAvatar = serde_json::from_str(&avatar_raw).unwrap_or_default();
             let runtime: BotRuntimeSelection =
@@ -1620,6 +1691,11 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
             let connector: Option<BotConnectorSlot> = connector_raw
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok());
+            let knowledge_base_ids: Vec<String> = kb_ids_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .map(|ids| normalize_knowledge_base_ids(&ids))
+                .unwrap_or_default();
 
             let raw_slug: String = row.get(1)?;
             let slug = if is_safe_slug(&raw_slug) {
@@ -1637,6 +1713,7 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
                 home_conversation_id: row.get(5)?,
                 runtime,
                 inherit_global_l1: row.get::<_, i64>(7)? != 0,
+                knowledge_base_ids,
                 paused: row.get::<_, i64>(8)? != 0,
                 first_run: row.get::<_, i64>(9)? != 0,
                 template_id: row.get(10)?,
@@ -1893,5 +1970,89 @@ mod tests {
         reopened.delete_bot(&bot.id).unwrap();
         assert!(reopened.get_bot(&bot.id).is_err());
         assert!(!reopened.has_retired_home(&bot.id));
+    }
+
+    #[test]
+    fn bot_knowledge_bases_persist_normalize_sync_agents_md_and_migrate_legacy_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("bots");
+        fs::create_dir_all(&root).unwrap();
+
+        // Simulate legacy bots.sqlite created before `knowledge_base_ids_json` existed.
+        {
+            let conn = Connection::open(root.join("bots.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE bots (
+                    id                    TEXT PRIMARY KEY,
+                    slug                  TEXT NOT NULL UNIQUE,
+                    name                  TEXT NOT NULL,
+                    avatar_json           TEXT NOT NULL,
+                    color                 TEXT NOT NULL,
+                    home_conversation_id  TEXT,
+                    runtime_json          TEXT NOT NULL,
+                    inherit_global_l1     INTEGER NOT NULL DEFAULT 1,
+                    paused                INTEGER NOT NULL DEFAULT 0,
+                    first_run             INTEGER NOT NULL DEFAULT 1,
+                    template_id           TEXT,
+                    tidy_up_json          TEXT NOT NULL,
+                    items_stale_days      INTEGER NOT NULL DEFAULT 5,
+                    items_seen_event_id   INTEGER NOT NULL DEFAULT 0,
+                    connector_json        TEXT,
+                    sort_order            INTEGER NOT NULL DEFAULT 0,
+                    created_at            INTEGER NOT NULL,
+                    updated_at            INTEGER NOT NULL
+                );
+                INSERT INTO bots VALUES (
+                    'bot_legacy', 'legacy', '旧版员工', '{\"kind\":\"mascot\",\"id\":\"seahorse\"}',
+                    '#1d6bf0', NULL, '{\"followDefault\":true,\"agentRuntime\":{\"kind\":\"builtin\"}}',
+                    1, 0, 0, NULL, '{\"enabled\":true,\"every\":\"night\"}', 5, 0, NULL, 0, 1, 1
+                );",
+            )
+            .unwrap();
+        }
+
+        let store = BotStore::open(root.clone()).unwrap();
+        let legacy = store.get_bot("bot_legacy").unwrap();
+        assert!(legacy.knowledge_base_ids.is_empty());
+
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "知识顾问".into(),
+                knowledge_base_ids: Some(vec![
+                    " kb_docs ".into(),
+                    "kb_faq".into(),
+                    "kb_docs".into(),
+                    "   ".into(),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(bot.knowledge_base_ids, vec!["kb_docs", "kb_faq"]);
+
+        let home = store.bot_home_dir(&bot);
+        let agents_md = fs::read_to_string(home.join("AGENTS.md")).unwrap();
+        assert!(agents_md.contains("`kb_docs`、`kb_faq`"));
+        assert!(agents_md.contains("kivio_knowledge_search"));
+
+        let updated = store
+            .update_bot(
+                &bot.id,
+                BotUpdateInput {
+                    knowledge_base_ids: Some(vec!["kb_ops".into()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.knowledge_base_ids, vec!["kb_ops"]);
+        let updated_agents_md = fs::read_to_string(home.join("AGENTS.md")).unwrap();
+        assert!(updated_agents_md.contains("`kb_ops`"));
+        assert!(!updated_agents_md.contains("`kb_docs`"));
+
+        drop(store);
+        let reopened = BotStore::open(root).unwrap();
+        assert_eq!(
+            reopened.get_bot(&bot.id).unwrap().knowledge_base_ids,
+            vec!["kb_ops"]
+        );
     }
 }

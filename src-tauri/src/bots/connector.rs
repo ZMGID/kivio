@@ -111,6 +111,7 @@ mod tests {
             home_conversation_id: Some("conv_home".into()),
             runtime: BotRuntimeSelection::default(),
             inherit_global_l1: true,
+            knowledge_base_ids: Vec::new(),
             paused,
             first_run: false,
             template_id: None,

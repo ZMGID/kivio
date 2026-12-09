@@ -169,6 +169,8 @@ pub struct Bot {
     #[serde(default = "default_true")]
     pub inherit_global_l1: bool,
     #[serde(default)]
+    pub knowledge_base_ids: Vec<String>,
+    #[serde(default)]
     pub paused: bool,
     #[serde(default = "default_true")]
     pub first_run: bool,
@@ -211,6 +213,13 @@ pub struct BotsSnapshot {
     pub bots: Vec<BotSummary>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedBotKnowledgeBase {
+    pub id: String,
+    pub name: String,
+    pub doc_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BotCreateInput {
@@ -225,6 +234,8 @@ pub struct BotCreateInput {
     pub runtime: Option<BotRuntimeSelection>,
     #[serde(default)]
     pub inherit_global_l1: Option<bool>,
+    #[serde(default)]
+    pub knowledge_base_ids: Option<Vec<String>>,
     #[serde(default)]
     pub template_id: Option<String>,
     /// Selected skill IDs when instantiating from a template (defaults to all template skills).
@@ -248,6 +259,8 @@ pub struct BotUpdateInput {
     pub runtime: Option<BotRuntimeSelection>,
     #[serde(default)]
     pub inherit_global_l1: Option<bool>,
+    #[serde(default)]
+    pub knowledge_base_ids: Option<Vec<String>>,
     #[serde(default)]
     pub paused: Option<bool>,
     #[serde(default)]

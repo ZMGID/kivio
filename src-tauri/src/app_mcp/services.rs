@@ -93,6 +93,7 @@ impl Service {
 
     fn definition(
         self,
+        app: &AppHandle,
         settings: &Settings,
         conversation: &Conversation,
         writable: bool,
@@ -108,7 +109,8 @@ impl Service {
             }
             Self::WebFetch if native.web_fetch => types::native_web_fetch_tool(),
             Self::KnowledgeSearch
-                if native.knowledge_search && !conversation.knowledge_base_ids.is_empty() =>
+                if native.knowledge_search
+                    && !crate::bots::effective_knowledge_base_ids(app, conversation).is_empty() =>
             {
                 types::native_knowledge_search_tool()
             }
@@ -157,7 +159,7 @@ impl Service {
         let state = app.state::<AppState>();
         let settings = state.settings_read().clone();
         let tool = self
-            .definition(&settings, &conversation, writing)
+            .definition(app, &settings, &conversation, writing)
             .ok_or_else(|| format!("{} is unavailable for this Kivio conversation", self.name()))?;
         crate::chat::tools::schema::validate_arguments(&tool.input_schema, args)?;
         let output = match self {
@@ -249,7 +251,7 @@ pub(super) fn definitions(
     let state = app.state::<AppState>();
     let settings = state.settings_read();
     Service::ALL.into_iter().filter_map(|service| {
-        let tool = service.definition(&settings, conversation, writable)?;
+        let tool = service.definition(app, &settings, conversation, writable)?;
         Some(json!({"name":service.name(),"description":tool.description,"inputSchema":tool.input_schema}))
     }).collect()
 }

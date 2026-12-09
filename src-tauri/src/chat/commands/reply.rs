@@ -806,7 +806,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         };
         let unavailable_mcp_servers = tool_list.unavailable_mcp_servers;
         let mut tools = tool_list.tools;
-        super::apply_knowledge_base_tool_filter(&mut tools, &conversation.knowledge_base_ids);
+        let effective_kb_ids = crate::bots::effective_knowledge_base_ids(app, conversation);
+        super::apply_knowledge_base_tool_filter(&mut tools, &effective_kb_ids);
         if video_plan.model.is_some() {
             tools.push(crate::chat::video_analysis::tool_definition());
         }
@@ -968,7 +969,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         };
         let knowledge_base_prompt = crate::chat::knowledge_base::mount_system_prompt(
             app,
-            &conversation.knowledge_base_ids,
+            &effective_kb_ids,
             conversation.force_knowledge_search,
         );
         let mut prepared_prompt = agent_prepare::build_chat_prompt(

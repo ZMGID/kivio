@@ -1,5 +1,6 @@
 import { useRefreshContextOnSettingsChange } from '../hooks/useConversationContext'
-import { isPlainBlankConversation } from '../conversationFields'
+import { conversationBotId, isPlainBlankConversation } from '../conversationFields'
+import { refreshBotsSnapshot } from '../bots/botsStore'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import {
   api,
@@ -434,12 +435,22 @@ export function usePopoutComposer({
 
   const handleChangeKnowledgeBaseIds = useCallback(async (ids: string[]) => {
     try {
+      const targetBotId = conversationBotId(conversation)
+      if (targetBotId) {
+        await api.botsUpdate(targetBotId, { knowledgeBaseIds: ids })
+        await refreshBotsSnapshot()
+        if ((conversation?.knowledge_base_ids ?? conversation?.knowledgeBaseIds ?? []).length > 0) {
+          const next = await chatApi.updateConversation(conversationId, { knowledgeBaseIds: [] })
+          applyConversationMeta(setConversation, next)
+        }
+        return
+      }
       const next = await chatApi.updateConversation(conversationId, { knowledgeBaseIds: ids })
       applyConversationMeta(setConversation, next)
     } catch (err) {
       notifyError(err instanceof Error ? err.message : String(err))
     }
-  }, [conversationId, setConversation])
+  }, [conversation, conversationId, setConversation])
 
   const handleToggleForceKnowledgeSearch = useCallback(async () => {
     try {

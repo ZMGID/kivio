@@ -304,6 +304,11 @@ pub fn bot_send_definition() -> ChatToolDefinition {
                     "type": "string",
                     "description": "action=create 时可选：指定思考/推理档位。"
                 },
+                "knowledge_base_ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "action=create 时可选：挂载给新 Bot 的知识库 ID 或精确名称列表。"
+                },
                 "task": {
                     "type": "string",
                     "maxLength": 8000,
@@ -494,6 +499,8 @@ pub(super) struct BotSendCallArgs {
     #[serde(default)]
     pub(super) task: Option<String>,
     #[serde(default)]
+    pub(super) knowledge_base_ids: Option<Vec<String>>,
+    #[serde(default)]
     pub(super) to: Option<String>,
     #[serde(default)]
     pub(super) include_closed: Option<bool>,
@@ -665,6 +672,47 @@ fn prepare_create_initial_task(
     )))
 }
 
+fn resolve_requested_knowledge_base_ids(
+    app: &AppHandle,
+    requested: Option<&[String]>,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(raw_list) = requested else {
+        return Ok(None);
+    };
+    let cleaned: Vec<&str> = raw_list
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let libraries = crate::chat::knowledge_base::load_libraries(app)?;
+    let mut resolved = Vec::with_capacity(cleaned.len());
+    for needle in cleaned {
+        let Some(matched) = libraries
+            .iter()
+            .find(|lib| lib.id == needle || lib.name.eq_ignore_ascii_case(needle))
+        else {
+            let available: Vec<String> = libraries
+                .iter()
+                .map(|lib| format!("{} ({})", lib.name, lib.id))
+                .collect();
+            let hint = if available.is_empty() {
+                "当前应用尚未创建任何知识库".to_string()
+            } else {
+                format!("可用知识库：{}", available.join("、"))
+            };
+            return Err(format!("找不到知识库「{needle}」；{hint}"));
+        };
+        if !resolved.iter().any(|id| id == &matched.id) {
+            resolved.push(matched.id.clone());
+        }
+    }
+    Ok(Some(resolved))
+}
+
 fn build_bot_created_receipt(summary: &BotSummary, delivery: Option<Value>) -> Value {
     let runtime_agent = if summary.bot.runtime.follow_default {
         "default"
@@ -694,6 +742,7 @@ fn build_bot_created_receipt(summary: &BotSummary, delivery: Option<Value>) -> V
             "soulSummary": summary.soul_summary,
             "followDefaultRuntime": summary.bot.runtime.follow_default,
             "agent": runtime_agent,
+            "knowledgeBaseIds": summary.bot.knowledge_base_ids,
         },
     });
     if let Some(delivery_val) = delivery {
@@ -1004,6 +1053,10 @@ pub async fn execute_bot_tool(
                         _ => None,
                     };
 
+                    let knowledge_base_ids = resolve_requested_knowledge_base_ids(
+                        app,
+                        args.knowledge_base_ids.as_deref(),
+                    )?;
                     let (summary, _home_conv) = super::create_bot_and_home_chat_with_kickoff(
                         app,
                         BotCreateInput {
@@ -1012,6 +1065,7 @@ pub async fn execute_bot_tool(
                             template_id,
                             include_schedules: args.include_schedules,
                             runtime: Some(runtime_selection),
+                            knowledge_base_ids,
                             ..Default::default()
                         },
                         initial_task.is_none(),
@@ -1042,6 +1096,7 @@ pub async fn execute_bot_tool(
                                 model: None,
                                 reasoning: None,
                                 task: None,
+                                knowledge_base_ids: None,
                                 to: Some(summary.bot.id.clone()),
                                 include_closed: None,
                                 purpose: Some(delivery_purpose),
@@ -1122,6 +1177,7 @@ pub async fn execute_bot_tool(
                                 "paused": s.bot.paused,
                                 "soulSummary": s.soul_summary,
                                 "homeConversationId": s.bot.home_conversation_id,
+                                "knowledgeBaseIds": s.bot.knowledge_base_ids,
                                 "needsYouCount": s.needs_you_count,
                                 "workingCount": s.working_count,
                                 "waitingCount": s.waiting_count,
@@ -1359,6 +1415,8 @@ pub async fn execute_voice_bot_tool(app: &AppHandle, arguments: &Value) -> Resul
                 _ => None,
             };
 
+            let knowledge_base_ids =
+                resolve_requested_knowledge_base_ids(app, args.knowledge_base_ids.as_deref())?;
             let (summary, _home_conv) = super::create_bot_and_home_chat_with_kickoff(
                 app,
                 BotCreateInput {
@@ -1367,6 +1425,7 @@ pub async fn execute_voice_bot_tool(app: &AppHandle, arguments: &Value) -> Resul
                     template_id,
                     include_schedules: args.include_schedules,
                     runtime: Some(runtime_selection),
+                    knowledge_base_ids,
                     ..Default::default()
                 },
                 initial_task.is_none(),

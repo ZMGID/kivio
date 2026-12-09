@@ -267,6 +267,7 @@ export interface BotSummary {
   homeConversationId?: string | null
   runtime: BotRuntimeSelection
   inheritGlobalL1: boolean
+  knowledgeBaseIds?: string[]
   paused: boolean
   firstRun: boolean
   templateId?: string | null
@@ -367,6 +368,7 @@ export interface BotCreateInput {
   color?: string | null
   runtime?: BotRuntimeSelection | null
   inheritGlobalL1?: boolean
+  knowledgeBaseIds?: string[] | null
   templateId?: string | null
   selectedSkills?: string[] | null
   includeSchedules?: boolean
@@ -378,6 +380,7 @@ export interface BotUpdateInput {
   color?: string
   runtime?: BotRuntimeSelection
   inheritGlobalL1?: boolean
+  knowledgeBaseIds?: string[]
   paused?: boolean
   tidyUp?: BotTidyUpConfig
   itemsStaleDays?: number

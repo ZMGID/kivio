@@ -23,6 +23,12 @@ import { BotSoulMemoryPanel } from './BotSoulMemoryPanel'
 import { NewBotModal } from './NewBotModal'
 import { SidebarBotsSection } from './SidebarBotsSection'
 import { setBotsSnapshotLocal } from './botsStore'
+import { kbListLibraries } from '../knowledgeBase'
+
+vi.mock('../knowledgeBase', () => ({
+  kbListLibraries: vi.fn(async () => []),
+  onKbIndex: vi.fn(async () => () => {}),
+}))
 
 vi.mock('../../api/tauri', () => ({
   isTauriRuntime: () => false,
@@ -1064,5 +1070,80 @@ describe('BotsWorkbench', () => {
       expect.objectContaining({ id: 'conv_xiaod_topic' }),
       { project: null, set: null },
     )
+  })
+
+  it('mounts and updates knowledge bases in BotSettingsPanel and NewBotModal', async () => {
+    vi.mocked(kbListLibraries).mockResolvedValue([
+      {
+        id: 'kb_product',
+        name: '产品知识库',
+        embeddingProviderId: 'openai',
+        embeddingModel: 'text-embedding-3-small',
+        embeddingDim: 1536,
+        createdAt: 1,
+        updatedAt: 2,
+        docCount: 12,
+        chunkCount: 140,
+      },
+      {
+        id: 'kb_faq',
+        name: '售后 FAQ',
+        embeddingProviderId: 'openai',
+        embeddingModel: 'text-embedding-3-small',
+        embeddingDim: 1536,
+        createdAt: 1,
+        updatedAt: 2,
+        docCount: 8,
+        chunkCount: 64,
+      },
+    ])
+
+    const botWithKb: BotSummary = {
+      ...sampleBot,
+      knowledgeBaseIds: ['kb_product', 'kb_deleted_stale'],
+    }
+    setBotsSnapshotLocal({ bots: [botWithKb] })
+    vi.mocked(api.botsGetSnapshot).mockResolvedValue({ bots: [botWithKb] })
+    vi.mocked(api.botsUpdate).mockResolvedValue({
+      ...botWithKb,
+      knowledgeBaseIds: ['kb_product', 'kb_faq'],
+    })
+
+    const { unmount } = render(<BotSettingsPanel botId="bot_1" active lang="zh" />)
+    const productToggle = await screen.findByRole('switch', { name: '挂载知识库 产品知识库' })
+    const faqToggle = await screen.findByRole('switch', { name: '挂载知识库 售后 FAQ' })
+    expect(productToggle).toHaveAttribute('aria-checked', 'true')
+    expect(faqToggle).toHaveAttribute('aria-checked', 'false')
+
+    fireEvent.click(faqToggle)
+    await waitFor(() => {
+      expect(api.botsUpdate).toHaveBeenCalledWith('bot_1', {
+        knowledgeBaseIds: ['kb_product', 'kb_faq'],
+      })
+    })
+    unmount()
+
+    vi.mocked(api.botsCreate).mockResolvedValue({
+      bot: { ...sampleBot, id: 'bot_new_kb', name: '客服专员', knowledgeBaseIds: ['kb_faq'] },
+      homeConversation: { id: 'conv_new_kb', title: '客服专员', bot_id: 'bot_new_kb' },
+    })
+    const onCreated = vi.fn()
+    render(<NewBotModal open onClose={() => {}} onCreated={onCreated} />)
+
+    const createFaqToggle = await screen.findByRole('switch', { name: '挂载知识库 售后 FAQ' })
+    fireEvent.click(createFaqToggle)
+    fireEvent.change(screen.getByPlaceholderText('给它起个名字…'), {
+      target: { value: '客服专员' },
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /创建/ }))
+    })
+    expect(api.botsCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: '客服专员',
+        knowledgeBaseIds: ['kb_faq'],
+      }),
+    )
+    expect(onCreated).toHaveBeenCalledTimes(1)
   })
 })

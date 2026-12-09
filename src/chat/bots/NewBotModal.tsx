@@ -7,7 +7,7 @@ import {
   type DragEvent,
   type FormEvent,
 } from 'react'
-import { Clock, ImagePlus, LayoutGrid, Sparkles, X } from 'lucide-react'
+import { Clock, ImagePlus, LayoutGrid, Library, Sparkles, X } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type {
   BotAvatar as BotAvatarType,
@@ -18,6 +18,7 @@ import type {
 import { Button, IconButton } from '../../components/Button'
 import { KeyBadge, TextArea, Toggle } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
+import { kbListLibraries, type KnowledgeLibrary } from '../knowledgeBase'
 import { BotAvatarEditor } from './BotAvatar'
 import { readAvatarImageFile } from './botAvatarUtils'
 import { BotRuntimeFields } from './BotRuntimeFields'
@@ -57,6 +58,8 @@ export function NewBotModal({
   const { avatar, color } = chosenLook ?? initialLook
   const [keptSkills, setKeptSkills] = useState<Set<string>>(() => new Set())
   const [includeSchedules, setIncludeSchedules] = useState(true)
+  const [libraries, setLibraries] = useState<KnowledgeLibrary[]>([])
+  const [selectedKbIds, setSelectedKbIds] = useState<Set<string>>(() => new Set())
   const [templatesOpen, setTemplatesOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [nameError, setNameError] = useState(false)
@@ -73,6 +76,19 @@ export function NewBotModal({
     }
   }, [open])
 
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    void kbListLibraries()
+      .then((items) => {
+        if (!cancelled) setLibraries(items)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [open])
+
   const resetForm = () => {
     setName('')
     setPurpose('')
@@ -81,6 +97,7 @@ export function NewBotModal({
     setTemplate(null)
     setKeptSkills(new Set())
     setIncludeSchedules(true)
+    setSelectedKbIds(new Set())
     setNameError(false)
     setDragActive(false)
     dragDepthRef.current = 0
@@ -126,6 +143,7 @@ export function NewBotModal({
         color,
         runtime,
         inheritGlobalL1: true,
+        knowledgeBaseIds: selectedKbIds.size > 0 ? [...selectedKbIds] : null,
         templateId: template?.id ?? null,
         selectedSkills: template ? [...keptSkills] : null,
         includeSchedules: template ? includeSchedules : true,
@@ -303,6 +321,46 @@ export function NewBotModal({
               onChange={setRuntime}
               compact
             />
+
+            {/* 关联知识库（仅当本机已有知识库时展示，零套娃平铺行） */}
+            {libraries.length > 0 && (
+              <div className="space-y-1.5 border-t border-[var(--theme-surface-border)] pt-3.5">
+                <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
+                  <span>挂载知识库</span>
+                  {selectedKbIds.size > 0 && (
+                    <span className="tabular-nums">已选 {selectedKbIds.size} 个</span>
+                  )}
+                </div>
+                <div className="custom-scrollbar max-h-36 divide-y divide-[var(--theme-surface-border)]/60 overflow-y-auto">
+                  {libraries.map((lib) => (
+                    <div
+                      key={lib.id}
+                      className="flex items-center justify-between gap-3 py-2 text-[12.5px]"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <Library size={13.5} className="shrink-0 text-[var(--text-muted)]" />
+                        <span className="truncate text-[var(--text)]">{lib.name}</span>
+                        <span className="shrink-0 text-[11.5px] tabular-nums text-[var(--text-muted)]">
+                          · {lib.docCount} 篇
+                        </span>
+                      </div>
+                      <Toggle
+                        ariaLabel={`挂载知识库 ${lib.name}`}
+                        checked={selectedKbIds.has(lib.id)}
+                        onChange={(checked) => {
+                          setSelectedKbIds((prev) => {
+                            const next = new Set(prev)
+                            if (checked) next.add(lib.id)
+                            else next.delete(lib.id)
+                            return next
+                          })
+                        }}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* 模板随附项：扁平分割行，零卡片嵌套 */}
             {template && (template.skills.length > 0 || template.schedules.length > 0) && (

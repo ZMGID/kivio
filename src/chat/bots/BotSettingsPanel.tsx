@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Check, Copy, FolderOpen, Pause, Plug, Save, Sparkles, Trash2 } from 'lucide-react'
+import { ArrowLeft, Check, Copy, FolderOpen, Library, Pause, Plug, Save, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type { TidyUpFrequency } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
@@ -7,6 +7,7 @@ import { Select, Toggle } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
+import { kbListLibraries, onKbIndex, type KnowledgeLibrary } from '../knowledgeBase'
 import { BotAvatarEditor } from './BotAvatar'
 import { BotRuntimeFields } from './BotRuntimeFields'
 import { SmoothCollapse } from './SmoothCollapse'
@@ -36,9 +37,29 @@ export function BotSettingsPanel({
   const [savingName, setSavingName] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
   const [runningTidyNow, setRunningTidyNow] = useState(false)
+  const [libraries, setLibraries] = useState<KnowledgeLibrary[]>([])
 
   useEffect(() => {
-    if (active) void refreshBotsSnapshot()
+    if (!active) return
+    void refreshBotsSnapshot()
+    let cancelled = false
+    const load = () => {
+      void kbListLibraries()
+        .then((items) => {
+          if (!cancelled) setLibraries(items)
+        })
+        .catch(() => {})
+    }
+    load()
+    let unlisten: (() => void) | undefined
+    void onKbIndex(() => load()).then((fn) => {
+      if (cancelled) fn()
+      else unlisten = fn
+    }).catch(() => {})
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
   }, [active, botId])
 
   // 只有用户没在编辑名称时才跟随服务端同步草稿：快照刷新会重建 bot 对象，
@@ -217,6 +238,75 @@ export function BotSettingsPanel({
             ? '切换后同步至主对话与全部活跃子话题；SOUL.md、MEMORY.md、技能与事项原样保留。'
             : 'Switching brains syncs Home & Topic chats while preserving memory, skills, and items.'}
         </p>
+      </section>
+
+      {/* 2.5 专属关联知识库（RAG） */}
+      <section className="space-y-2.5 py-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="text-[12px] font-medium text-[var(--text)]">
+              {zh ? '关联知识库' : 'Knowledge Bases'}
+            </span>
+            {(bot.knowledgeBaseIds?.length ?? 0) > 0 && (
+              <span className="shrink-0 text-[11px] tabular-nums text-[var(--text-muted)]">
+                · {zh ? `已挂载 ${bot.knowledgeBaseIds?.length ?? 0} 个` : `${bot.knowledgeBaseIds?.length ?? 0} mounted`}
+              </span>
+            )}
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              window.location.hash = '#chat/knowledge'
+            }}
+          >
+            <Library size={12} />
+            <span>{zh ? '管理知识库' : 'Manage'}</span>
+          </Button>
+        </div>
+        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+          {zh
+            ? '挂载后自动为该 Bot 开启知识库检索工具，并在主对话、子话题与自动化执行中告知已挂载的知识库。'
+            : 'Exposes knowledge search and informs this Bot of its mounted libraries across Home, Topic, and workflow runs.'}
+        </p>
+        {libraries.length === 0 ? (
+          <p className="text-[11.5px] text-[var(--text-muted)]">
+            {zh ? '尚未创建知识库，点击右上角「管理知识库」添加文档。' : 'No knowledge bases yet. Click Manage to create one.'}
+          </p>
+        ) : (
+          <div className="custom-scrollbar max-h-48 divide-y divide-[var(--theme-surface-border)]/60 overflow-y-auto">
+            {libraries.map((lib) => {
+              const currentIds = (bot.knowledgeBaseIds ?? []).filter((id) =>
+                libraries.some((item) => item.id === id),
+              )
+              const checked = currentIds.includes(lib.id)
+              return (
+                <div
+                  key={lib.id}
+                  className="flex items-center justify-between gap-3 py-2 text-[12px]"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Library size={13} className="shrink-0 text-[var(--text-muted)]" />
+                    <span className="truncate font-medium text-[var(--text)]">{lib.name}</span>
+                    <span className="shrink-0 text-[11px] tabular-nums text-[var(--text-muted)]">
+                      {zh ? `${lib.docCount} 篇` : `${lib.docCount} docs`}
+                    </span>
+                  </div>
+                  <Toggle
+                    ariaLabel={zh ? `挂载知识库 ${lib.name}` : `Mount knowledge base ${lib.name}`}
+                    checked={checked}
+                    onChange={(nextChecked) => {
+                      const nextIds = nextChecked
+                        ? [...currentIds, lib.id]
+                        : currentIds.filter((id) => id !== lib.id)
+                      void savePatch({ knowledgeBaseIds: nextIds })
+                    }}
+                  />
+                </div>
+              )
+            })}
+          </div>
+        )}
       </section>
 
       {/* 3. 记忆边界与夜间整理 */}

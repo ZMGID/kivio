@@ -1446,8 +1446,7 @@ pub(crate) fn search_knowledge<'a>(
         let Some(conversation_id) = conversation_id else {
             return Err("Knowledge search requires a conversation.".to_string());
         };
-        let conversation = crate::chat::storage::load_conversation(app, conversation_id)?;
-        let kb_ids = conversation.knowledge_base_ids;
+        let kb_ids = crate::bots::effective_knowledge_base_ids_for_id(app, conversation_id)?;
         if kb_ids.is_empty() {
             return Ok(text_tool_result(
                 "No knowledge base is attached to this conversation. Ask the user to attach one before searching.".to_string(),

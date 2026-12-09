@@ -2936,10 +2936,8 @@ async fn prepare(
         ))
         .await?
         .tools;
-    crate::chat::commands::apply_knowledge_base_tool_filter(
-        &mut tools,
-        &conversation.knowledge_base_ids,
-    );
+    let effective_kb_ids = crate::bots::effective_knowledge_base_ids(app, &conversation);
+    crate::chat::commands::apply_knowledge_base_tool_filter(&mut tools, &effective_kb_ids);
     retain_mcp_grants(&mut tools, &host.mcp_tool_ids, &host.mcp_server_ids);
     super::append_tool_definitions(&mut tools, &settings, &resources.agents);
     if let Some(tool) = tools
@@ -3209,15 +3207,11 @@ async fn execute(
         ))
         .await?
         .tools;
-    crate::chat::commands::apply_knowledge_base_tool_filter(
-        &mut available,
-        crate::chat::storage::load_conversation(app, &host.record.root)
-            .ok()
-            .as_ref()
-            .map_or(&[], |conversation| {
-                conversation.knowledge_base_ids.as_slice()
-            }),
-    );
+    let root_kb_ids = crate::chat::storage::load_conversation(app, &host.record.root)
+        .ok()
+        .map(|conversation| crate::bots::effective_knowledge_base_ids(app, &conversation))
+        .unwrap_or_default();
+    crate::chat::commands::apply_knowledge_base_tool_filter(&mut available, &root_kb_ids);
     super::append_tool_definitions(&mut available, &settings, &[]);
     tools.retain(|tool| {
         (tool.source == "eval"
