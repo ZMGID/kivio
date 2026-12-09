@@ -186,6 +186,43 @@ describe('sub-agent result receipts in the parent timeline', () => {
     expect(screen.queryByText('Internal receipt')).not.toBeInTheDocument()
   })
 
+  it('preserves a substantive primary answer when a late subagent wake produces a supplementary reply', () => {
+    const event = { agentId: 'wakescout', name: 'WakeScout', parentToolCallId: 'task',
+      afterSegmentId: null, afterOrder: null, textChars: null }
+    const primaryTable = [
+      '枳萌，我把这个项目的 Bot 相关代码翻了一遍，一共有 5 类唤醒路径：',
+      '',
+      '### 会唤醒 Bot 的方式',
+      '',
+      '| 唤醒方式 | 具体入口 | 说明 |',
+      '| --- | --- | --- |',
+      '| 主人直接发消息 | Bot 对话输入框 | 最基础的手动唤醒 |',
+    ].join('\n')
+    render(<MessageList conversationId="substantive-continuation" messages={[
+      { id: 'user', role: 'user', content: '现在Bot都支持什么方式唤醒', timestamp: 1 },
+      { id: 'primary', role: 'assistant', content: primaryTable, timestamp: 2, stream_outcome: 'completed',
+        tool_calls: [{ id: 'task', name: 'task', source: 'native', status: 'success' }],
+        segments: [
+          { id: 'start', kind: { subagent: { ...event, status: 'started' } }, phase: 'auxiliary', order: 1 },
+          { id: 'wait-note', kind: 'text', phase: 'tool_loop', order: 2, text: 'I have enough primary evidence; let me wait for the scout.' },
+          { id: 'task-seg', kind: 'tool', phase: 'tool_loop', order: 3, tool_call_id: 'task' },
+          { id: 'primary-body', kind: 'text', phase: 'plain', order: 4, text: primaryTable },
+        ] },
+      { id: 'subagent-result-wakescout', role: 'assistant', content: 'Raw scout report', timestamp: 3 },
+      { id: 'supplement', role: 'assistant', content: '枳萌，补两条我上一轮漏掉的唤醒路径。', timestamp: 4, stream_outcome: 'completed',
+        segments: [
+          { id: 'finish', kind: { subagent: { ...event, status: 'completed' } }, phase: 'auxiliary', order: 1 },
+          { id: 'supplement-body', kind: 'text', phase: 'answer', order: 2, text: '枳萌，补两条我上一轮漏掉的唤醒路径。' },
+        ] },
+    ]} />)
+    expect(screen.getByRole('button', { name: /^Worked/ })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByText('会唤醒 Bot 的方式')).toBeVisible()
+    expect(screen.getByText('主人直接发消息')).toBeVisible()
+    expect(screen.getByText('枳萌，补两条我上一轮漏掉的唤醒路径。')).toBeVisible()
+    expect(screen.queryByText(/let me wait for the scout/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Raw scout report')).not.toBeInTheDocument()
+  })
+
   it('does not hide user or assistant text just because it quotes a worker header', () => {
     render(<MessageList conversationId="subagent-quote" messages={[
       { id: 'question', role: 'user', content: '[Sub-agent: A · Completed] 是什么？', timestamp: 1 },

@@ -346,10 +346,7 @@ mod tests {
 
     #[test]
     fn actual_templates_switch_between_sync_async_and_plan_content() {
-        let guidance = render(
-            TASK_ASYNC_CONTRACT,
-            &json!({"waitTool": true, "ircEnabled": false}),
-        );
+        let guidance = render(TASK_ASYNC_CONTRACT, &json!({"waitTool": true}));
         let async_text = render(
             TASK_TOOL,
             &json!({
@@ -358,18 +355,36 @@ mod tests {
             }),
         );
         assert!(async_text.contains("BLOCKING agents return inline"));
-        assert!(async_text.contains("Call `wait`"));
-        assert!(!async_text.contains("automatically resume the conversation"));
-        let main_guidance = render(
-            TASK_ASYNC_CONTRACT,
-            &json!({"mainAgent": true, "waitTool": true}),
-        );
-        assert!(main_guidance.contains("automatically resume the conversation"));
-        assert!(main_guidance.contains("need the result within this same turn"));
-        assert!(!main_guidance.contains("Completely blocked? Call `wait`"));
+        assert!(async_text.contains("Completely blocked? Call `wait`"));
         assert!(!async_text.contains("proc://"));
         assert!(!async_text.contains("write agent://"));
+        assert!(!async_text.contains("agent://<id>"));
         assert!(!async_text.contains("local://"));
+        let first_spawn = render(
+            TASK_SPAWN_FEEDBACK,
+            &json!({
+                "count": 1, "mixed": false, "singular": true, "singleCall": true,
+                "agentId": "WakeScout", "jobId": "WakeScout", "agentLabel": "scout",
+                "scheduleFailureSummary": "", "showListing": false, "started": [],
+                "lifecycle": true, "ircEnabled": true,
+            }),
+        );
+        assert!(first_spawn.starts_with("Spawned agent `WakeScout` (job `WakeScout`)."));
+        assert!(first_spawn.contains("agent://<id>"));
+        assert!(first_spawn.contains("write agent://<id>"));
+        let second_spawn = render(
+            TASK_SPAWN_FEEDBACK,
+            &json!({
+                "count": 1, "mixed": false, "singular": true, "singleCall": true,
+                "agentId": "Second", "jobId": "Second", "agentLabel": "scout",
+                "scheduleFailureSummary": "", "showListing": false, "started": [],
+                "lifecycle": false, "ircEnabled": true,
+            }),
+        );
+        assert_eq!(
+            second_spawn.trim(),
+            "Spawned agent `Second` (job `Second`)."
+        );
         let sync_text = render(
             TASK_TOOL,
             &json!({"asyncEnabled": false, "defaultAgent": "task"}),
@@ -409,14 +424,15 @@ mod tests {
 /// `ircEnabled`, and `agentList`.
 /// `agentList` is preformatted OMP agent-list text, including its trailing newline.
 pub const TASK_TOOL: &str = include_str!("prompts/task.md");
-/// Async guidance: `waitTool` and `ircEnabled`.
+/// Async delivery rule: `waitTool`.
 pub const TASK_ASYNC_CONTRACT: &str = include_str!("prompts/task-async-contract.md");
-/// Main-agent `# Delegation` section (OMP system prompt, by model delegation bias):
-/// exactly one of `eager`/`restrained`/`gated`, plus `eagerScout` and `maxConcurrency`.
+/// Main-agent `# Delegation` section (by model delegation bias):
+/// exactly one of `eager`/`balanced`/`restrained`/`gated`, plus `scoutAvailable`,
+/// `eagerScout`, and `maxConcurrency`.
 pub const DELEGATION: &str = include_str!("prompts/delegation.md");
 /// Spawn feedback: `mixed`, `count`, `singular`, `scheduleFailureSummary`,
-/// `singleCall`, `agentId`, `jobId`, `agentLabel`, `showListing`, and `started`
-/// (items have `agentId` and `jobId`).
+/// `singleCall`, `agentId`, `jobId`, `agentLabel`, `showListing`, `started`
+/// (items have `agentId` and `jobId`), `lifecycle`, and `ircEnabled`.
 pub const TASK_SPAWN_FEEDBACK: &str = include_str!("prompts/task-spawn-feedback.md");
 /// Result envelope: `id`, `agentName`, `status`, `duration`, `truncated`,
 /// `meta.lineCount`, `meta.charSize`, `abortReason`, `resumable`, `error`,

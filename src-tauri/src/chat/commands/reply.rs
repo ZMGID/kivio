@@ -1473,6 +1473,32 @@ fn finish_prepared_reply<'a, 'state: 'a>(
         segments.extend(projected_blocks);
         let mut tool_records = auxiliary_tool_records;
         tool_records.extend(projected_tools);
+        let promoted_answer_segments = if arm.is_none()
+            && matches!(
+                result.status,
+                crate::chat::agent::types::AgentRunStatus::Completed
+            )
+            && result.degraded.is_none()
+        {
+            segments = super::messages::normalize_assistant_segments(
+                &result.content,
+                result.reasoning.as_deref(),
+                &tool_records,
+                segments,
+            );
+            let pending_main_work = crate::chat::sub_agent::delivery::has_pending_main_work(
+                state.inner(),
+                &conversation.id,
+            );
+            super::messages::promote_completed_answer_segments(
+                &mut segments,
+                &tool_records,
+                &result.content,
+                pending_main_work,
+            )
+        } else {
+            Vec::new()
+        };
         // 模型原生生成的图片（Gemini native image gen，任务 07-24）→ assistant 消息级 artifacts，
         // 前端答案下方图片画廊直接展示（消费 message.artifacts）。空则无开销。
         let artifacts = generated_image_artifacts(&result.images);
@@ -1591,6 +1617,16 @@ fn finish_prepared_reply<'a, 'state: 'a>(
                 &run_id,
                 crate::chat::protocol::ChatRunEvent::PlanUpdated {
                     plan_state: (&plan_state).into(),
+                },
+            );
+        }
+        for segment in &promoted_answer_segments {
+            crate::chat::protocol::emit_run_event(
+                app,
+                &run_id,
+                crate::chat::protocol::ChatRunEvent::TextDelta {
+                    delta: String::new(),
+                    segment: Some(crate::chat::protocol::ChatSegmentPayload::from(segment)),
                 },
             );
         }

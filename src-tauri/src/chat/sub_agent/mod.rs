@@ -1,5 +1,5 @@
 //! OMP-style subagents (ADR-0007, docs/prd/omp-subagents-plan.md).
-//! Behaviour follows oh-my-pi commit 5dec65e; see each module for its source.
+//! Behaviour tracks upstream oh-my-pi (baseline 5dec65e + 2026-12 updates); see ADR-0007.
 //! Identity, run, job, call aggregate and delivery states remain separate.
 
 use serde_json::Value;

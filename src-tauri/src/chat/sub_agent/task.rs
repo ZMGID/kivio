@@ -39,6 +39,7 @@ struct AdmissionState {
     active: usize,
     next_ticket: u64,
     retired: bool,
+    lifecycle_shown: bool,
     queue: VecDeque<(u64, oneshot::Sender<Permit>, Option<tauri::AppHandle>)>,
 }
 
@@ -159,6 +160,11 @@ impl SessionAdmission {
             state.grants()
         };
         self.send_grants(grants);
+    }
+
+    fn take_lifecycle_notice(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !std::mem::replace(&mut state.lifecycle_shown, true)
     }
 }
 
@@ -282,12 +288,17 @@ impl<'a> SpawnPolicy<'a> {
     }
 }
 
-/// How hard the main prompt pushes fan-out for a model lineage (OMP catalog
-/// `delegation-bias`). Unassigned lineages are `Eager`.
+/// How hard the main prompt pushes fan-out for a model lineage.
+/// Unassigned lineages default to `Balanced` so models read known files inline
+/// without duplicating a lone scout's work while still fanning out unfamiliar
+/// subsystems or independent slices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelegationBias {
     /// Actively pushes fan-out.
     Eager,
+    /// Explores unfamiliar subsystems via subagents while keeping direct questions
+    /// and single known slices inline.
+    Balanced,
     /// Keeps fan-out for genuinely parallel slices; forbids reflexive scouts and
     /// single-agent delegation.
     Restrained,
@@ -296,10 +307,10 @@ pub enum DelegationBias {
 }
 
 impl DelegationBias {
-    /// OMP `rules/classes/openai.kdl`: GPT-5.6 was trained on "no subagents unless
-    /// asked" (gated); GPT-6+ over-delegates under Claude-calibrated prompts
-    /// (restrained). Matches the `gpt-<major>[.<minor>]` id, with or without a
-    /// provider prefix.
+    /// GPT-5.6 was trained on "no subagents unless asked" (gated); GPT-6+
+    /// over-delegates under Claude-calibrated prompts (restrained); all other
+    /// lineages use `Balanced`. Matches the `gpt-<major>[.<minor>]` id, with or
+    /// without a provider prefix.
     pub fn for_model(model: &str) -> Self {
         let model = model.to_ascii_lowercase();
         let Some(version) = model.match_indices("gpt-").find_map(|(at, tag)| {
@@ -309,7 +320,7 @@ impl DelegationBias {
                 .is_none_or(|c| !c.is_ascii_alphanumeric());
             starts_word.then(|| &model[at + tag.len()..])
         }) else {
-            return Self::Eager;
+            return Self::Balanced;
         };
         let number = |text: &str| -> Option<u32> {
             let end = text
@@ -318,46 +329,52 @@ impl DelegationBias {
             text[..end].parse().ok()
         };
         let Some(major) = number(version) else {
-            return Self::Eager;
+            return Self::Balanced;
         };
         let minor = version
             .trim_start_matches(|c: char| c.is_ascii_digit())
             .strip_prefix('.')
             .and_then(number);
         match (major, minor) {
-            (6.., _) => Self::Restrained,
+            // `< 10` keeps separator-collapsed ids (`gpt-35-turbo`, `gpt-52-codex`) off GPT-6+.
+            (6..10, _) => Self::Restrained,
             (5, Some(6)) => Self::Gated,
-            _ => Self::Eager,
+            _ => Self::Balanced,
         }
     }
 }
 
-/// Main-agent `# Delegation` section for Act mode (OMP system prompt), rendered
-/// for the model that runs this turn.
+/// Main-agent `# Delegation` section for Act mode, rendered for the model that
+/// runs this turn.
 pub fn delegation_prompt(model: &str, tools: &ChatToolsConfig) -> String {
-    let bias = DelegationBias::for_model(model);
+    delegation_prompt_for_bias(DelegationBias::for_model(model), tools)
+}
+
+pub fn delegation_prompt_for_bias(bias: DelegationBias, tools: &ChatToolsConfig) -> String {
     let eager = bias == DelegationBias::Eager;
+    let scout_available = tools.ensure_subagent_role_enabled("scout").is_ok();
     prompts::render(
         prompts::DELEGATION,
         &json!({
             "eager": eager,
+            "balanced": bias == DelegationBias::Balanced,
             "restrained": bias == DelegationBias::Restrained,
             "gated": bias == DelegationBias::Gated,
-            "eagerScout": eager && tools.ensure_subagent_role_enabled("scout").is_ok(),
+            "scoutAvailable": scout_available,
+            "eagerScout": eager && scout_available,
             "maxConcurrency": tools.task_max_concurrency,
         }),
     )
 }
 
 pub fn tool_definition(defs: &[AgentDefinition], settings: &Settings) -> ChatToolDefinition {
-    tool_definition_with_policy(defs, settings, None, true)
+    tool_definition_with_policy(defs, settings, None)
 }
 
 pub(crate) fn tool_definition_with_policy(
     defs: &[AgentDefinition],
     settings: &Settings,
     spawns: Option<&str>,
-    main_agent: bool,
 ) -> ChatToolDefinition {
     let policy = SpawnPolicy::new(spawns);
     let available: Vec<_> = defs
@@ -411,12 +428,7 @@ pub(crate) fn tool_definition_with_policy(
             )
         })
         .collect::<String>();
-    let async_guidance = prompts::render(
-        prompts::TASK_ASYNC_CONTRACT,
-        &json!({
-            "waitTool": true, "ircEnabled": true, "mainAgent": main_agent
-        }),
-    );
+    let async_guidance = prompts::render(prompts::TASK_ASYNC_CONTRACT, &json!({"waitTool": true}));
     let mut description = prompts::render(
         prompts::TASK_TOOL,
         &json!({
@@ -1040,11 +1052,40 @@ pub(crate) struct SpeculativeRun {
 impl Drop for SpeculativeRun {
     fn drop(&mut self) {
         if !self.adopted {
-            self.app
-                .state::<crate::state::AppState>()
+            let state = self.app.state::<crate::state::AppState>();
+            state
                 .sub_agents
                 .jobs
                 .discard_inline(&self.record.root, &self.job_id);
+            if !state
+                .sub_agents
+                .registry
+                .is_published(&self.record.root, &self.record.id)
+            {
+                let app = self.app.clone();
+                let record = self.record.clone();
+                let handle = self.handle.take();
+                let retire = async move {
+                    let _ =
+                        super::lifecycle::kill(&app, &record.root, &record.id, record.generation)
+                            .await;
+                    if let Some(handle) = handle {
+                        let _ = handle.await;
+                    }
+                    if !super::registry::is_accepted(&record.session_file, &record.root, &record.id)
+                        .unwrap_or(true)
+                    {
+                        let _ = tokio::fs::remove_file(&record.session_file).await;
+                        let _ = tokio::fs::remove_file(&record.output_file).await;
+                        let _ = tokio::fs::remove_file(super::lifecycle::tombstone(&record)).await;
+                    }
+                };
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(retire);
+                } else {
+                    tauri::async_runtime::spawn(retire);
+                }
+            }
         }
     }
 }
@@ -1371,6 +1412,13 @@ fn dispatch_with_mode(
             .collect::<Vec<_>>()
             .join("\n\n");
         if !started.is_empty() {
+            let lifecycle = ctx
+                .state
+                .sub_agents
+                .admission
+                .root(&ctx.native_ctx.conversation_id)
+                .session(&owner)
+                .take_lifecycle_notice();
             let labels = started
                 .iter()
                 .filter_map(|v| v["agent"].as_str())
@@ -1384,6 +1432,7 @@ fn dispatch_with_mode(
                     "agentId": started[0]["agentId"], "jobId": started[0]["jobId"],
                     "agentLabel": labels, "scheduleFailureSummary": "",
                     "showListing": started.len() > 1, "started": started,
+                    "lifecycle": lifecycle, "ircEnabled": true,
                 }),
             );
             if !content.is_empty() {
@@ -1511,13 +1560,16 @@ mod tests {
             ("gpt-6.1-sol", Restrained),
             ("openai/gpt-6", Restrained),
             ("GPT-7-mini", Restrained),
+            ("gpt-52-codex", Balanced),
+            ("gpt-35-turbo", Balanced),
             ("gpt-5.6", Gated),
             ("gpt-5.6-codex", Gated),
-            ("gpt-5.5", Eager),
-            ("gpt-5", Eager),
-            ("chatgpt-4o-latest", Eager),
-            ("claude-opus-4-7", Eager),
-            ("", Eager),
+            ("gpt-5.5", Balanced),
+            ("gpt-5", Balanced),
+            ("chatgpt-4o-latest", Balanced),
+            ("claude-opus-4-7", Balanced),
+            ("qwen4-35b-a3b", Balanced),
+            ("", Balanced),
         ] {
             assert_eq!(DelegationBias::for_model(model), bias, "{model}");
         }
@@ -1531,6 +1583,7 @@ mod tests {
         assert!(restrained.contains("NEVER open with a scout"));
         assert!(restrained.contains("NEVER delegate one slice"));
         assert!(!restrained.contains("Map unknown code"));
+        assert!(!restrained.contains("Unfamiliar subsystem?"));
         assert!(!restrained.contains("one read-only scout while working allowed"));
         assert!(restrained.contains("## Delegation gates"));
         assert!(restrained.contains("Max 32 concurrent subagents"));
@@ -1538,15 +1591,26 @@ mod tests {
         let gated = delegation_prompt("gpt-5.6", &tools);
         assert!(gated.contains("No subagents unless user"));
         assert!(!gated.contains("Inline first") && !gated.contains("Map unknown code"));
+        assert!(!gated.contains("Unfamiliar subsystem?"));
 
-        let eager = delegation_prompt("claude-opus-4-7", &tools);
+        let balanced = delegation_prompt("qwen4-35b-a3b", &tools);
+        assert!(balanced.contains(
+            "Unfamiliar subsystem? Explore it with a read-only `scout` while you keep working; read known files yourself."
+        ));
+        assert!(!balanced.contains("Map unknown code via `task`"));
+        assert!(!balanced.contains("one read-only scout while working allowed"));
+        assert!(!balanced.contains("Inline first") && !balanced.contains("No subagents unless"));
+
+        let eager = delegation_prompt_for_bias(DelegationBias::Eager, &tools);
         assert!(eager.contains("Map unknown code via `task`"));
         assert!(eager.contains("one read-only scout while working allowed"));
+        assert!(!eager.contains("Unfamiliar subsystem?"));
         assert!(!eager.contains("Inline first") && !eager.contains("No subagents unless"));
 
         tools.task_max_concurrency = 0;
         tools.task_disabled_agents = vec!["scout".into()];
         let unlimited = delegation_prompt("claude-opus-4-7", &tools);
+        assert!(unlimited.contains("Unfamiliar subsystem? Explore it with a `task` subagent"));
         assert!(!unlimited.contains("concurrent subagents"));
         assert!(!unlimited.contains("one read-only scout while working allowed"));
         assert!(!unlimited.contains("{{"), "{unlimited}");
@@ -1823,5 +1887,18 @@ mod tests {
         tx.send(true).unwrap();
         assert!(ticket.wait(&mut cancel).await.is_none());
         assert_eq!(root.state.lock().unwrap().active, 0);
+    }
+
+    #[test]
+    fn first_spawn_lifecycle_notice_is_emitted_once_per_session() {
+        let admission = Admission::default();
+        let main = admission.root("root").session(MAIN_AGENT_ID);
+        let child = admission.root("root").session("Child");
+        let other = admission.root("other").session(MAIN_AGENT_ID);
+        assert!(main.take_lifecycle_notice());
+        assert!(!main.take_lifecycle_notice());
+        assert!(child.take_lifecycle_notice());
+        assert!(!child.take_lifecycle_notice());
+        assert!(other.take_lifecycle_notice());
     }
 }

@@ -81,7 +81,6 @@ fn sub_agent_tools(settings: &Settings, role: &str) -> Vec<ChatToolDefinition> {
             &agents,
             settings,
             definition.spawns.as_deref(),
-            false,
         );
     }
     crate::chat::tool_filter::filter_tools_for_agent(

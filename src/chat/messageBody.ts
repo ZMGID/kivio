@@ -9,8 +9,7 @@ export function messageBodySegments(message: Pick<ChatMessage, 'content' | 'segm
   const segments = [...(message.segments ?? [])].sort(compareTimelineSegments).filter(segment => {
     if (segment.kind !== 'text') return true
     const text = segment.text?.trim() ?? ''
-    const bodyPhase = segment.phase === 'plain' || segment.phase === 'synthesis'
-      || segment.phase === 'answer' || segment.phase === 'partial_answer'
+    const bodyPhase = isBodyPhase(segment.phase)
     // normalize_assistant_segments appended this known fallback when there was no
     // Plain/Synthesis text. Only suppress a proven copy of preceding body text.
     if (bodyPhase && /^seg_\d+_synthesis_text$/.test(segment.id)
@@ -55,4 +54,58 @@ export function messageBodyText(message: Pick<ChatMessage, 'role' | 'content' | 
     && /^seg_\d+_cancelled_synthesis$/.test(segment.id)
     && segment.text?.trim() === message.content.trim())) return ''
   return message.content
+}
+
+function isBodyPhase(phase: ChatMessageSegment['phase']): boolean {
+  return phase === 'plain' || phase === 'synthesis' || phase === 'answer' || phase === 'partial_answer'
+}
+
+function isMarkdownTableSeparatorLine(trimmed: string): boolean {
+  if (!trimmed.includes('|')) return false
+  const inner = trimmed.replace(/^\|+|\|+$/g, '').trim()
+  if (!inner) return false
+  const cells = inner.split('|')
+  const validCells = cells.every(cell => /^:?-{3,}:?$/.test(cell.trim()))
+  return validCells && (cells.length >= 2 || (trimmed.startsWith('|') && trimmed.endsWith('|')))
+}
+
+/**
+ * Read-side compatibility counterpart to backend `promote_completed_answer_segments`:
+ * new Kivio Agent replies stamp `phase: 'answer'` at turn completion, while already-saved
+ * conversations and unphased CLI transcripts still rely on structural answer detection so
+ * full reports/tables are never collapsed as brief interim handoffs.
+ */
+export function isSubstantiveAnswerText(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  if (Array.from(trimmed).length >= 360) return true
+  let listItems = 0
+  for (const rawLine of trimmed.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    if (line.startsWith('```') || line.startsWith('~~~')) return true
+    if (/^#{1,6}\s+\S/.test(line)) return true
+    if (isMarkdownTableSeparatorLine(line)) return true
+    if (/^(?:[-*+]|\d+[.)])\s+\S/.test(line)) {
+      listItems += 1
+      if (listItems >= 2) return true
+    }
+  }
+  return false
+}
+
+export function hasExplicitOrSubstantiveAnswer(
+  message: Pick<ChatMessage, 'content' | 'segments'>,
+): boolean {
+  if (message.segments?.some(segment => segment.kind === 'text'
+    && segment.phase === 'answer' && Boolean(segment.text?.trim()))) return true
+  const projected = messageBodySegments(message)
+  const finalReply = projected.length > 0 || (message.segments?.length ?? 0) > 0
+    ? projected
+      .filter(segment => segment.kind === 'text' && isBodyPhase(segment.phase))
+      .map(segment => (segment.text ?? '').trim())
+      .filter(Boolean)
+      .join('\n\n')
+    : message.content.trim()
+  return isSubstantiveAnswerText(finalReply)
 }

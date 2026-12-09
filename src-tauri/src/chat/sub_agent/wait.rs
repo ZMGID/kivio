@@ -15,9 +15,11 @@ use crate::mcp::types::{ChatToolDefinition, McpToolCallResult};
 use super::jobs::{JobManager, JobSnapshot, JobStatus};
 use super::{prompts, SubAgentCallCtx, WAIT_TOOL_NAME};
 
-const WAIT_LADDER: [u64; 5] = [5, 10, 30, 60, 300];
+const WAIT_LADDER: [u64; 2] = [5, 240];
+const WAIT_TOP_RUNG: usize = WAIT_LADDER.len() - 1;
 const WAIT_IDLE_NOTICE: &str = "<system-notice>\nNothing new after {{waited}} of back-to-back waits. Waiting is not progress: each response MUST advance the task. Make as much progress as you can on everything that does not need what you are waiting on; call `wait` again only once nothing else is left. Results and messages arrive on their own.\n</system-notice>";
 const SETTLE_WINDOW: Duration = Duration::from_millis(1500);
+const PROGRESS_COALESCE: Duration = Duration::from_millis(500);
 const NOTHING_TO_WAIT_FOR: &str =
     "Nothing to wait for: no background subagent job you started is running.";
 
@@ -27,7 +29,6 @@ pub(crate) struct WaitState {
 }
 
 struct IdleStreak {
-    rung: usize,
     ended_at: Instant,
     waited: Duration,
 }
@@ -41,14 +42,13 @@ impl WaitState {
             .filter(|streak| streak.ended_at.elapsed() < Duration::from_secs(60))
     }
 
-    fn elapsed(&self, root: &str, owner: &str, rung: usize, waited: Duration) {
+    fn elapsed(&self, root: &str, owner: &str, waited: Duration) {
         self.idle
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(
                 (root.into(), owner.into()),
                 IdleStreak {
-                    rung,
                     ended_at: Instant::now(),
                     waited,
                 },
@@ -173,49 +173,109 @@ async fn coordinated_wait(
     cancelled: impl Future<Output = ()>,
     steering: impl Future<Output = ()>,
 ) -> Result<McpToolCallResult, String> {
-    wait_for_events(manager, root, owner, job_wait, cancelled, steering, CoordinationIo {
-        services: super::services::subscribe(app),
-        service_ids: super::services::running(app, root, owner)?,
-        completed_services: |ids: &[String]| super::services::completed(app, root, owner, ids),
-        persist_message: |message| async move { super::irc::persist_message(app, &message).await },
-    }).await
+    use tauri::Manager as _;
+    wait_for_events(
+        manager,
+        root,
+        owner,
+        job_wait,
+        cancelled,
+        steering,
+        CoordinationIo {
+            services: super::services::subscribe(app),
+            service_ids: super::services::running(app, root, owner)?,
+            has_external_wake: || {
+                app.state::<crate::state::AppState>()
+                    .runtime_injections
+                    .has_waking_input(root)
+            },
+            completed_services: |ids: &[String]| super::services::completed(app, root, owner, ids),
+            persist_message: |message| async move { super::irc::persist_message(app, &message).await },
+        },
+    )
+    .await
 }
 
-struct CoordinationIo<C, P> {
+struct CoordinationIo<W, C, P> {
     services: tokio::sync::watch::Receiver<u64>,
     service_ids: Vec<String>,
+    has_external_wake: W,
     completed_services: C,
     persist_message: P,
 }
 
-async fn wait_for_events<C, P, F>(
+fn stalled_waiters_on_main(
+    manager: &super::SubAgentManager,
+    root: &str,
+    owner: &str,
+    jobs: &[JobSnapshot],
+    service_ids: &[String],
+    has_external_wake: bool,
+) -> Vec<String> {
+    if owner != super::MAIN_AGENT_ID
+        || !service_ids.is_empty()
+        || has_external_wake
+        || !manager
+            .jobs
+            .undelivered(root, super::MAIN_AGENT_ID)
+            .is_empty()
+        || manager.irc.has_pending_main(root)
+        || jobs.iter().any(|job| {
+            !manager
+                .awaits
+                .blocks_on(root, &job.agent_id, super::MAIN_AGENT_ID, 0)
+        })
+    {
+        return Vec::new();
+    }
+    manager
+        .registry
+        .list_visible_to(root, super::MAIN_AGENT_ID)
+        .into_iter()
+        .filter(|agent| {
+            manager
+                .awaits
+                .blocks_on(root, &agent.id, super::MAIN_AGENT_ID, 0)
+        })
+        .map(|agent| agent.id)
+        .collect()
+}
+
+async fn wait_for_events<W, C, P, F>(
     manager: &super::SubAgentManager,
     root: &str,
     owner: &str,
     job_wait: impl Future<Output = McpToolCallResult>,
     cancelled: impl Future<Output = ()>,
     steering: impl Future<Output = ()>,
-    mut io: CoordinationIo<C, P>,
+    mut io: CoordinationIo<W, C, P>,
 ) -> Result<McpToolCallResult, String>
 where
+    W: Fn() -> bool,
     C: Fn(&[String]) -> Result<Vec<Value>, String>,
     P: Fn(super::irc::Message) -> F,
     F: Future<Output = Result<(), String>>,
 {
     let streak = manager.waits.take(root, owner);
-    let rung = streak
-        .as_ref()
-        .map_or(0, |streak| (streak.rung + 1).min(WAIT_LADDER.len() - 1));
-    let window = Duration::from_secs(WAIT_LADDER[rung]);
     let mut incoming = manager.irc.subscribe();
     let mut changed_jobs = manager.jobs.subscribe();
     let mut changed_awaits = manager.awaits.subscribe();
     let jobs = manager.jobs.running(root, owner);
     let mut has_jobs = !jobs.is_empty() || !manager.jobs.undelivered(root, owner).is_empty();
+    let reply_wait = !has_jobs && io.service_ids.is_empty();
+    // Top-level job/service waits skip the 5s floor: an early empty return can
+    // only burn another full-prompt turn or nudge the main agent to finalize
+    // prematurely while its subagents are still running.
+    let rung = if streak.is_some() || (owner == super::MAIN_AGENT_ID && !reply_wait) {
+        WAIT_TOP_RUNG
+    } else {
+        0
+    };
+    let window = Duration::from_secs(WAIT_LADDER[rung]);
     let mut asked = manager.irc.pending_replies(root, owner);
     let mut targets: Vec<_> = jobs.iter().map(|job| job.agent_id.clone()).collect();
     targets.extend(asked.iter().map(|debt| debt.target.clone()));
-    let _hold = io.service_ids.is_empty().then(|| {
+    let mut hold = io.service_ids.is_empty().then(|| {
         manager
             .awaits
             .hold(root, owner, targets, manager.irc.mark(), true)
@@ -315,11 +375,51 @@ where
             changed = io.services.changed() => if changed.is_err() { return Err("Background service manager stopped".into()); },
             output = &mut job_wait, if has_jobs => return Ok(output),
             _ = &mut deadline => {
+                drop(hold.take());
                 let waited = streak.as_ref().map_or(Duration::ZERO, |streak| streak.waited) + window;
-                let _ = manager.admission.with_active_root(root, || manager.waits.elapsed(root, owner, rung, waited));
+                let _ = manager.admission.with_active_root(root, || manager.waits.elapsed(root, owner, waited));
                 let jobs = manager.jobs.running(root, owner);
-                let mut output = result("No result or reply arrived before the wait limit. Background updates arrive automatically.".into(), &jobs.iter().collect::<Vec<_>>());
-                if rung > 0 {
+                let job_refs: Vec<_> = jobs.iter().collect();
+                let top = format_duration(WAIT_LADDER[WAIT_TOP_RUNG] * 1_000);
+                let blocking = stalled_waiters_on_main(
+                    manager,
+                    root,
+                    owner,
+                    &jobs,
+                    &io.service_ids,
+                    (io.has_external_wake)(),
+                );
+                let next = if !blocking.is_empty() {
+                    let (verb, pronoun) = if blocking.len() == 1 {
+                        ("is", "it")
+                    } else {
+                        ("are", "them")
+                    };
+                    let names = blocking
+                        .iter()
+                        .map(|id| format!("`{id}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{names} {verb} waiting on you, and nothing will wake you once your turn ends: message {pronoun} first.")
+                } else if owner == super::MAIN_AGENT_ID {
+                    "Nothing else left? End your turn: results and messages start your next one.".into()
+                } else {
+                    format!("Nothing else left? Call `wait` again right away: it then blocks up to {top}.")
+                };
+                let mut body = String::new();
+                write_still_running(&mut body, job_refs.iter().copied());
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                write!(
+                    body,
+                    "No result or reply arrived within {}. {next}",
+                    format_duration(window.as_millis() as u64),
+                )
+                .unwrap();
+                let mut output = result(body, &job_refs);
+                // One idle wait is patience; a second back-to-back elapsed wait is a loop.
+                if streak.is_some() {
                     output.content.push_str("\n\n");
                     output.content.push_str(&prompts::render(WAIT_IDLE_NOTICE, &json!({ "waited": format_duration(waited.as_millis() as u64) })));
                 }
@@ -382,10 +482,8 @@ async fn wait_for_jobs(
         on_progress(&snapshots);
     };
     emit_progress();
-    let progress_interval = Duration::from_millis(500);
-    let mut progress =
-        tokio::time::interval_at(Instant::now() + progress_interval, progress_interval);
-    progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_allowed = Instant::now() + PROGRESS_COALESCE;
+    let mut progress_deadline: Option<Instant> = None;
     let mut settle_deadline = None;
     loop {
         let mut any_running = false;
@@ -409,10 +507,27 @@ async fn wait_for_jobs(
                     None => std::future::pending().await,
                 }
             } => break,
-            _ = progress.tick() => emit_progress(),
+            _ = async {
+                match progress_deadline {
+                    Some(until) => tokio::time::sleep_until(until).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                progress_deadline = None;
+                emit_progress();
+                next_allowed = Instant::now() + PROGRESS_COALESCE;
+            },
             changed = changed.changed() => {
                 if changed.is_err() {
                     break;
+                }
+                let now = Instant::now();
+                if now >= next_allowed {
+                    progress_deadline = None;
+                    emit_progress();
+                    next_allowed = now + PROGRESS_COALESCE;
+                } else if progress_deadline.is_none() {
+                    progress_deadline = Some(next_allowed);
                 }
             }
         }
@@ -523,31 +638,38 @@ fn snapshot(
             }
         }
     }
-    let running = rows.len() - completed;
-    if running > 0 {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        write!(text, "## Still Running ({running})\n").unwrap();
-        for (job, _) in rows
-            .iter()
+    write_still_running(
+        &mut text,
+        rows.iter()
             .filter(|(job, _)| job.status == JobStatus::Running)
-        {
-            write!(
-                text,
-                "\n- `{}` [task] — {}{}",
-                job.id,
-                job.label,
-                progress_suffix(job)
-            )
-            .unwrap();
-        }
-    }
+            .map(|(job, _)| job),
+    );
     if text.is_empty() {
         text.push_str("No background jobs.");
     }
     let snapshots: Vec<_> = rows.iter().map(|(job, _)| job).collect();
     result(text.trim_end().to_string(), &snapshots)
+}
+
+fn write_still_running<'a>(text: &mut String, running: impl IntoIterator<Item = &'a JobSnapshot>) {
+    let running: Vec<_> = running.into_iter().collect();
+    if running.is_empty() {
+        return;
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    write!(text, "## Still Running ({})\n", running.len()).unwrap();
+    for job in running {
+        write!(
+            text,
+            "\n- `{}` [task] — {}{}",
+            job.id,
+            job.label,
+            progress_suffix(job)
+        )
+        .unwrap();
+    }
 }
 
 fn progress_suffix(job: &JobSnapshot) -> String {
@@ -720,6 +842,7 @@ mod tests {
             CoordinationIo {
                 services: changed,
                 service_ids: Vec::new(),
+                has_external_wake: || false,
                 completed_services: |_: &[String]| Ok(Vec::new()),
                 persist_message: |_| std::future::ready(Ok(())),
             },
@@ -754,6 +877,7 @@ mod tests {
                 CoordinationIo {
                     services: changed,
                     service_ids: Vec::new(),
+                    has_external_wake: || false,
                     completed_services: |_: &[String]| Ok(Vec::new()),
                     persist_message: |_| std::future::ready(Ok(())),
                 },
@@ -780,23 +904,74 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn first_idle_wait_returns_after_five_seconds() {
+    async fn first_idle_wait_skips_floor_for_main_jobs_and_keeps_floor_for_children_and_replies() {
         let manager = SubAgentManager::default();
+        manager.jobs.register("root", "Child", "Scout", "research");
+        let (_services, changed) = tokio::sync::watch::channel(0);
+        let mut child_waiting = Box::pin(wait_for_events(
+            &manager,
+            "root",
+            "Child",
+            wait_for_jobs(&manager.jobs, "root", "Child", &|_| {}),
+            pending(),
+            pending(),
+            CoordinationIo {
+                services: changed,
+                service_ids: Vec::new(),
+                has_external_wake: || false,
+                completed_services: |_: &[String]| Ok(Vec::new()),
+                persist_message: |_| std::future::ready(Ok(())),
+            },
+        ));
+        assert!(futures::poll!(&mut child_waiting).is_pending());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(futures::poll!(&mut child_waiting).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let std::task::Poll::Ready(child_out) = futures::poll!(&mut child_waiting) else {
+            panic!("child first idle wait must return after five seconds");
+        };
+        let child_out = child_out.unwrap();
+        assert_eq!(child_out.raw["useless"], true);
+        assert!(!child_out.content.contains("<system-notice>"));
+
+        let reply_manager = SubAgentManager::default();
+        seed_reply_wait(&reply_manager);
+        let mut reply_waiting = Box::pin(test_coordinated_wait(
+            &reply_manager,
+            pending(),
+            pending(),
+            |_| {},
+        ));
+        assert!(futures::poll!(&mut reply_waiting).is_pending());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(futures::poll!(&mut reply_waiting).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let std::task::Poll::Ready(reply_out) = futures::poll!(&mut reply_waiting) else {
+            panic!("reply-only wait must start at five seconds");
+        };
+        assert!(!reply_out.unwrap().content.contains("<system-notice>"));
+
         manager.jobs.register("root", "Main", "Scout", "research");
-        let mut waiting = Box::pin(test_coordinated_wait(
+        let mut main_waiting = Box::pin(test_coordinated_wait(
             &manager,
             pending(),
             pending(),
             |_| {},
         ));
-        assert!(futures::poll!(&mut waiting).is_pending());
-        tokio::time::advance(Duration::from_secs(4)).await;
-        assert!(futures::poll!(&mut waiting).is_pending());
+        assert!(futures::poll!(&mut main_waiting).is_pending());
+        tokio::time::advance(Duration::from_secs(239)).await;
+        assert!(
+            futures::poll!(&mut main_waiting).is_pending(),
+            "top-level job wait must not kick the main agent out after 5s"
+        );
         tokio::time::advance(Duration::from_secs(1)).await;
-        let std::task::Poll::Ready(output) = futures::poll!(&mut waiting) else {
-            panic!("first idle wait must return after five seconds");
+        let std::task::Poll::Ready(output) = futures::poll!(&mut main_waiting) else {
+            panic!("main job wait must return at the four-minute top window");
         };
-        assert_eq!(output.unwrap().raw["useless"], true);
+        let output = output.unwrap();
+        assert_eq!(output.raw["useless"], true);
+        assert!(output.content.contains("## Still Running (1)"));
+        assert!(!output.content.contains("<system-notice>"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -811,7 +986,7 @@ mod tests {
         ));
         assert!(futures::poll!(&mut waiting).is_pending());
 
-        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::time::advance(Duration::from_secs(240)).await;
         let std::task::Poll::Ready(output) = futures::poll!(&mut waiting) else {
             panic!("idle wait must yield without consuming running work");
         };
@@ -830,17 +1005,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn idle_wait_ladder_reminds_and_resets_after_work() {
+    async fn idle_wait_ladder_reminds_on_back_to_back_waits_and_resets_after_work() {
         let manager = SubAgentManager::default();
-        manager.jobs.register("root", "Main", "Scout", "research");
+        manager.jobs.register("root", "Child", "Scout", "research");
         let mut total = 0;
-        for seconds in [5, 10, 30, 60, 300, 300] {
+        for (index, seconds) in [5u64, 240, 240].into_iter().enumerate() {
             let updates = Mutex::new(0);
-            let mut waiting = Box::pin(test_coordinated_wait(
+            let on_progress = |_: &[JobSnapshot]| *updates.lock().unwrap() += 1;
+            let (_services, changed) = tokio::sync::watch::channel(0);
+            let mut waiting = Box::pin(wait_for_events(
                 &manager,
+                "root",
+                "Child",
+                wait_for_jobs(&manager.jobs, "root", "Child", &on_progress),
                 pending(),
                 pending(),
-                |_| *updates.lock().unwrap() += 1,
+                CoordinationIo {
+                    services: changed,
+                    service_ids: Vec::new(),
+                    has_external_wake: || false,
+                    completed_services: |_: &[String]| Ok(Vec::new()),
+                    persist_message: |_| std::future::ready(Ok(())),
+                },
             ));
             assert!(futures::poll!(&mut waiting).is_pending());
             tokio::time::advance(Duration::from_secs(seconds - 1)).await;
@@ -855,8 +1041,8 @@ mod tests {
             );
             total += seconds;
             let output = output.unwrap();
-            assert_eq!(output.content.contains("<system-notice>"), seconds != 5);
-            if seconds != 5 {
+            assert_eq!(output.content.contains("<system-notice>"), index > 0);
+            if index > 0 {
                 assert!(output.content.contains(&format!(
                     "Nothing new after {}",
                     format_duration(total * 1000)
@@ -864,11 +1050,21 @@ mod tests {
             }
         }
         tokio::time::advance(Duration::from_secs(60)).await;
-        let mut waiting = Box::pin(test_coordinated_wait(
+        let (_services, changed) = tokio::sync::watch::channel(0);
+        let mut waiting = Box::pin(wait_for_events(
             &manager,
+            "root",
+            "Child",
+            wait_for_jobs(&manager.jobs, "root", "Child", &|_| {}),
             pending(),
             pending(),
-            |_| {},
+            CoordinationIo {
+                services: changed,
+                service_ids: Vec::new(),
+                has_external_wake: || false,
+                completed_services: |_: &[String]| Ok(Vec::new()),
+                persist_message: |_| std::future::ready(Ok(())),
+            },
         ));
         assert!(futures::poll!(&mut waiting).is_pending());
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -876,12 +1072,39 @@ mod tests {
             panic!("60 seconds outside wait must reset the ladder");
         };
         assert!(!output.unwrap().content.contains("<system-notice>"));
+
+        manager.jobs.register("root", "Main", "Scout", "research");
+        for (index, expected_total) in [(0usize, 240u64), (1, 480)] {
+            let mut main_wait = Box::pin(test_coordinated_wait(
+                &manager,
+                pending(),
+                pending(),
+                |_| {},
+            ));
+            assert!(futures::poll!(&mut main_wait).is_pending());
+            tokio::time::advance(Duration::from_secs(240)).await;
+            let std::task::Poll::Ready(output) = futures::poll!(&mut main_wait) else {
+                panic!("main job wait must settle at 240s");
+            };
+            let output = output.unwrap();
+            assert_eq!(output.content.contains("<system-notice>"), index > 0);
+            if index > 0 {
+                assert!(output.content.contains(&format!(
+                    "Nothing new after {}",
+                    format_duration(expected_total * 1000)
+                )));
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
     async fn idle_wait_state_is_owner_scoped_and_drop_resets_it() {
         let manager = SubAgentManager::default();
-        for (root, owner) in [("root", "Main"), ("root", "Child"), ("other", "Main")] {
+        for (root, owner, expected_secs) in [
+            ("root", "Main", 240u64),
+            ("root", "Child", 5),
+            ("other", "Main", 240),
+        ] {
             manager.jobs.register(root, owner, "Scout", "research");
             let (_services, changed) = tokio::sync::watch::channel(0);
             let mut waiting = Box::pin(wait_for_events(
@@ -894,14 +1117,15 @@ mod tests {
                 CoordinationIo {
                     services: changed,
                     service_ids: Vec::new(),
+                    has_external_wake: || false,
                     completed_services: |_: &[String]| Ok(Vec::new()),
                     persist_message: |_| std::future::ready(Ok(())),
                 },
             ));
             assert!(futures::poll!(&mut waiting).is_pending());
-            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::advance(Duration::from_secs(expected_secs)).await;
             let std::task::Poll::Ready(output) = futures::poll!(&mut waiting) else {
-                panic!("each owner must start at five seconds");
+                panic!("{owner} must return after {expected_secs} seconds");
             };
             assert!(!output.unwrap().content.contains("<system-notice>"));
         }
@@ -920,8 +1144,11 @@ mod tests {
             |_| {},
         ));
         assert!(futures::poll!(&mut waiting).is_pending());
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert!(futures::poll!(&mut waiting).is_ready());
+        tokio::time::advance(Duration::from_secs(240)).await;
+        let std::task::Poll::Ready(output) = futures::poll!(&mut waiting) else {
+            panic!("dropped wait must restart cleanly");
+        };
+        assert!(!output.unwrap().content.contains("<system-notice>"));
         drop(waiting);
         let (_services, changed) = tokio::sync::watch::channel(0);
         let mut deleting = Box::pin(wait_for_events(
@@ -934,13 +1161,14 @@ mod tests {
             CoordinationIo {
                 services: changed,
                 service_ids: vec!["running-service".into()],
+                has_external_wake: || false,
                 completed_services: |_: &[String]| Ok(Vec::new()),
                 persist_message: |_| std::future::ready(Ok(())),
             },
         ));
         assert!(futures::poll!(&mut deleting).is_pending());
         manager.forget_conversation("root");
-        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::advance(Duration::from_secs(240)).await;
         assert!(futures::poll!(&mut deleting).is_ready());
         assert!(manager
             .waits
@@ -969,7 +1197,7 @@ mod tests {
                 |_| {},
             ));
             assert!(futures::poll!(&mut first).is_pending());
-            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::advance(Duration::from_secs(240)).await;
             assert!(futures::poll!(&mut first).is_ready());
             drop(first);
             if outcome != "cancel" {
@@ -988,6 +1216,7 @@ mod tests {
                 CoordinationIo {
                     services: changed,
                     service_ids: Vec::new(),
+                    has_external_wake: || false,
                     completed_services: |_: &[String]| Ok(Vec::new()),
                     persist_message: |_| {
                         std::future::ready(if outcome == "error" {
@@ -1016,7 +1245,7 @@ mod tests {
                 |_| {},
             ));
             assert!(futures::poll!(&mut next).is_pending());
-            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::advance(Duration::from_secs(240)).await;
             let std::task::Poll::Ready(output) = futures::poll!(&mut next) else {
                 panic!("{outcome} must reset the idle ladder");
             };
@@ -1196,6 +1425,7 @@ mod tests {
             CoordinationIo {
                 services: changed,
                 service_ids: Vec::new(),
+                has_external_wake: || false,
                 completed_services: |_: &[String]| Ok(Vec::new()),
                 persist_message: |_| std::future::ready(Ok(())),
             },
@@ -1334,10 +1564,10 @@ mod tests {
         ));
         assert!(futures::poll!(&mut waiting).is_pending());
 
-        tokio::time::advance(Duration::from_secs(300)).await;
+        tokio::time::advance(Duration::from_secs(240)).await;
         let output = tokio::time::timeout(Duration::from_millis(10), waiting)
             .await
-            .expect("wait must return at the five-minute limit")
+            .expect("wait must return at the four-minute limit")
             .unwrap();
         assert_eq!(output.raw["useless"], true);
         assert_eq!(manager.jobs.get(&job).unwrap().status, JobStatus::Running);
@@ -1522,5 +1752,100 @@ mod tests {
             .unwrap()
             .get("wait")
             .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_progress_coalesces_job_changes_and_stays_silent_when_idle() {
+        let manager = Arc::new(SubAgentManager::default());
+        let jobs = &manager.jobs;
+        let updates = Arc::new(Mutex::new(Vec::<Vec<JobSnapshot>>::new()));
+        let (job, _) = jobs.register("root", "Main", "Scout", "inspect");
+        let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let task = {
+            let manager = manager.clone();
+            let updates = updates.clone();
+            tokio::spawn(async move {
+                test_coordinated_wait(
+                    &manager,
+                    async {
+                        let _ = cancelled.await;
+                    },
+                    pending(),
+                    |snapshot| updates.lock().unwrap().push(snapshot.to_vec()),
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(updates.lock().unwrap().len(), 1);
+
+        // Idle wait emits zero extra snapshots when no job changes occur.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(updates.lock().unwrap().len(), 1);
+
+        // First update after an idle stretch emits immediately; rapid follow-ups within
+        // 500ms coalesce into a single trailing snapshot with the latest state.
+        jobs.report_progress(&job, json!({ "stage": "step-1" }));
+        tokio::task::yield_now().await;
+        assert_eq!(updates.lock().unwrap().len(), 2);
+        jobs.report_progress(&job, json!({ "stage": "step-2" }));
+        jobs.report_progress(&job, json!({ "stage": "step-3" }));
+        tokio::time::advance(Duration::from_millis(499)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(updates.lock().unwrap().len(), 2);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(updates.lock().unwrap().len(), 3);
+        assert_eq!(
+            updates.lock().unwrap()[2][0].progress.as_ref().unwrap()["stage"],
+            "step-3"
+        );
+        cancel.send(()).unwrap();
+        assert_eq!(task.await.unwrap().unwrap_err(), "cancelled");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn main_elapsed_wait_names_stalled_waiter_instead_of_ending_turn() {
+        let manager = SubAgentManager::default();
+        manager.registry.register(
+            serde_json::from_value(json!({
+                "id":"WorkerA", "root":"root", "parentId":"Main", "generation":0,
+                "displayName":"WorkerA", "agentType":"task", "status":"running", "depth":1,
+                "childConversationId":"subagent-root-WorkerA", "runId":null,
+                "sessionFile":"WorkerA.jsonl", "outputFile":"WorkerA.md", "lastActivity":0,
+                "activity":null, "published":true,
+            }))
+            .unwrap(),
+        );
+        manager
+            .jobs
+            .register("root", "Main", "WorkerA", "implement");
+        let mut waiting = Box::pin(test_coordinated_wait(
+            &manager,
+            pending(),
+            pending(),
+            |_| {},
+        ));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        // WorkerA becomes blocked waiting on Main while Main's wait is already in flight.
+        let child_hold = manager.awaits.hold(
+            "root",
+            "WorkerA",
+            vec!["Main".into()],
+            manager.irc.mark(),
+            false,
+        );
+        tokio::time::advance(Duration::from_secs(240)).await;
+        let std::task::Poll::Ready(output) = futures::poll!(&mut waiting) else {
+            panic!("main wait must return at 4m");
+        };
+        let content = output.unwrap().content;
+        assert!(
+            content.contains("`WorkerA` is waiting on you, and nothing will wake you once your turn ends: message it first."),
+            "unexpected elapsed report: {content}"
+        );
+        assert!(!content.contains("End your turn"));
+        drop(child_hold);
     }
 }

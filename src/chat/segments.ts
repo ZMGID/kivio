@@ -970,6 +970,12 @@ function segmentDisplayRank(segment: ChatMessageSegment): number {
   return 2
 }
 
+function segmentStepPhaseKey(phase: ChatMessageSegment['phase']): string {
+  return phase === 'plain' || phase === 'synthesis' || phase === 'answer' || phase === 'partial_answer'
+    ? 'answer'
+    : phase
+}
+
 export function compareTimelineSegments(
   a: ChatMessageSegment,
   b: ChatMessageSegment,
@@ -980,7 +986,7 @@ export function compareTimelineSegments(
     aStepNumber != null &&
     aStepNumber === bStepNumber &&
     (a.round ?? null) === (b.round ?? null) &&
-    a.phase === b.phase
+    segmentStepPhaseKey(a.phase) === segmentStepPhaseKey(b.phase)
   if (sameModelStep) {
     const rankDelta = segmentDisplayRank(a) - segmentDisplayRank(b)
     if (rankDelta !== 0) return rankDelta

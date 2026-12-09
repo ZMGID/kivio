@@ -84,7 +84,7 @@ pub fn builtin_agent_definitions() -> Vec<AgentDefinition> {
         AgentDefinition {
             id: "scout".into(),
             name: "scout".into(),
-            description: "MUST be used for exploratory codebase research, rapid code analysis, and broad pattern searches. Fast read-only scout returning compressed context for handoff.".into(),
+            description: "Fast scout for exploratory codebase research, rapid code analysis, and broad pattern searches; returns compressed context for handoff.".into(),
             system_prompt: AGENT_SCOUT.into(),
             model: Some("@smol".into()),
             models: Vec::new(), structured: false, output: Some(serde_json::from_str(include_str!("../chat/sub_agent/prompts/agents/scout.schema.json")).expect("builtin OMP output schema")),

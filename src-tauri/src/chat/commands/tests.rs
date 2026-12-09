@@ -5503,3 +5503,153 @@ fn explicit_answer_survives_storage_normalization() {
     let restored: Vec<ChatMessageSegment> = serde_json::from_str(&saved).unwrap();
     assert_eq!(restored[0].phase, ChatMessageSegmentPhase::Answer);
 }
+
+#[test]
+fn completed_answer_promotion_distinguishes_handoffs_from_settled_or_substantive_answers() {
+    use super::messages::{is_substantive_answer_text, promote_completed_answer_segments};
+
+    assert!(!is_substantive_answer_text("Audit handed off."));
+    assert!(!is_substantive_answer_text(
+        "我已派出两个子代理分别检查前端和后端，等结果返回后统一汇总。"
+    ));
+    assert!(is_substantive_answer_text(
+        "### 会唤醒 Bot 的方式\n\n| 唤醒方式 | 说明 |\n| --- | --- |\n| 手动消息 | 直接唤醒 |"
+    ));
+    assert!(is_substantive_answer_text(
+        "共有两类：\n- 主人直接发消息\n- 跨 Bot 提问或移交"
+    ));
+
+    let make_segments = |text: &str| {
+        vec![
+            ChatMessageSegment {
+                id: "seg_1000".into(),
+                kind: ChatMessageSegmentKind::Text,
+                phase: ChatMessageSegmentPhase::ToolLoop,
+                order: 1000,
+                step_number: Some(1),
+                round: Some(1),
+                text: Some("Let me check the scout results.".into()),
+                tool_call_id: None,
+            },
+            ChatMessageSegment {
+                id: "seg_1001".into(),
+                kind: ChatMessageSegmentKind::Text,
+                phase: ChatMessageSegmentPhase::Plain,
+                order: 1001,
+                step_number: Some(2),
+                round: Some(2),
+                text: Some(text.into()),
+                tool_call_id: None,
+            },
+        ]
+    };
+
+    // Brief interim handoff while background jobs still run stays Plain so UI folds it later.
+    let mut handoff = make_segments("Audit handed off.");
+    let promoted = promote_completed_answer_segments(&mut handoff, &[], "Audit handed off.", true);
+    assert!(promoted.is_empty());
+    assert_eq!(handoff[0].phase, ChatMessageSegmentPhase::ToolLoop);
+    assert_eq!(handoff[1].phase, ChatMessageSegmentPhase::Plain);
+
+    // Settled turn with no background jobs pending becomes Answer even when concise.
+    let mut settled = make_segments("Done.");
+    let promoted = promote_completed_answer_segments(&mut settled, &[], "Done.", false);
+    assert_eq!(promoted.len(), 1);
+    assert!(promoted[0].text.is_none());
+    assert_eq!(settled[0].phase, ChatMessageSegmentPhase::ToolLoop);
+    assert_eq!(settled[1].phase, ChatMessageSegmentPhase::Answer);
+
+    // Substantive structured report while a background job still runs is also preserved as Answer.
+    let table_reply =
+        "枳萌，一共有 5 类路径：\n\n| 唤醒方式 | 具体入口 |\n| --- | --- |\n| 发消息 | 输入框 |";
+    let mut substantive = make_segments(table_reply);
+    let promoted = promote_completed_answer_segments(&mut substantive, &[], table_reply, true);
+    assert_eq!(promoted.len(), 1);
+    assert_eq!(substantive[0].phase, ChatMessageSegmentPhase::ToolLoop);
+    assert_eq!(substantive[1].phase, ChatMessageSegmentPhase::Answer);
+
+    // A candidate Plain draft superseded by a later tool round stays Plain so Worked folds it,
+    // while an answer separated by user_follow_up is preserved alongside the final answer.
+    let mut grep = test_tool_record("call_grep", "native", 2, ToolCallStatus::Success);
+    grep.name = "grep".into();
+    let mut follow_up = test_tool_record("call_follow_up", "native", 3, ToolCallStatus::Success);
+    follow_up.name = crate::chat::agent_presentation::FOLLOW_UP_TOOL_NAME.into();
+    let mut edit = test_tool_record("call_edit", "native", 4, ToolCallStatus::Success);
+    edit.name = "edit".into();
+    let mut multi_part = vec![
+        ChatMessageSegment {
+            id: "seg_1".into(),
+            kind: ChatMessageSegmentKind::Text,
+            phase: ChatMessageSegmentPhase::Plain,
+            order: 1,
+            step_number: Some(1),
+            round: Some(1),
+            text: Some("Superseded pre-tool draft".into()),
+            tool_call_id: None,
+        },
+        ChatMessageSegment {
+            id: "seg_2".into(),
+            kind: ChatMessageSegmentKind::Tool,
+            phase: ChatMessageSegmentPhase::ToolLoop,
+            order: 2,
+            step_number: Some(2),
+            round: Some(2),
+            text: None,
+            tool_call_id: Some("call_grep".into()),
+        },
+        ChatMessageSegment {
+            id: "seg_3".into(),
+            kind: ChatMessageSegmentKind::Text,
+            phase: ChatMessageSegmentPhase::Plain,
+            order: 3,
+            step_number: Some(2),
+            round: Some(2),
+            text: Some("文件看过了。".into()),
+            tool_call_id: None,
+        },
+        ChatMessageSegment {
+            id: "seg_4".into(),
+            kind: ChatMessageSegmentKind::Tool,
+            phase: ChatMessageSegmentPhase::ToolLoop,
+            order: 4,
+            step_number: Some(3),
+            round: Some(3),
+            text: None,
+            tool_call_id: Some("call_follow_up".into()),
+        },
+        ChatMessageSegment {
+            id: "seg_5".into(),
+            kind: ChatMessageSegmentKind::Tool,
+            phase: ChatMessageSegmentPhase::ToolLoop,
+            order: 5,
+            step_number: Some(4),
+            round: Some(4),
+            text: None,
+            tool_call_id: Some("call_edit".into()),
+        },
+        ChatMessageSegment {
+            id: "seg_6".into(),
+            kind: ChatMessageSegmentKind::Text,
+            phase: ChatMessageSegmentPhase::Plain,
+            order: 6,
+            step_number: Some(4),
+            round: Some(4),
+            text: Some("README 也改了。".into()),
+            tool_call_id: None,
+        },
+    ];
+    let promoted = promote_completed_answer_segments(
+        &mut multi_part,
+        &[grep, follow_up, edit],
+        "README 也改了。",
+        false,
+    );
+    assert_eq!(promoted.len(), 2);
+    assert_eq!(
+        multi_part[0].phase,
+        ChatMessageSegmentPhase::Plain,
+        "superseded pre-tool draft must stay Plain so UI folds it into Worked"
+    );
+    assert_eq!(multi_part[2].phase, ChatMessageSegmentPhase::Answer);
+    assert_eq!(multi_part[5].phase, ChatMessageSegmentPhase::Answer);
+}

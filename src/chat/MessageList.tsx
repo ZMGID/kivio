@@ -32,7 +32,7 @@ import {
   parseBotSystemTurnMessage,
   parseBotWorkRequestId,
 } from '../api/botContracts'
-import { messageBodyText } from './messageBody'
+import { hasExplicitOrSubstantiveAnswer, messageBodyText } from './messageBody'
 import { kivioMcpInvocation } from './kivioMcpTool'
 import {
   BotDirectReceiptOwners,
@@ -731,7 +731,7 @@ function MessageListBase({
           open,
           showHeader: index === 0,
           foldAnswer: message.role === 'assistant' && !active && !includeLive && message !== lastAnswer
-            && !message.segments?.some(segment => segment.kind === 'text' && segment.phase === 'answer')
+            && !hasExplicitOrSubstantiveAnswer(message)
             && (!outcome || outcome === 'completed'),
           onOpenChange,
           reveal,

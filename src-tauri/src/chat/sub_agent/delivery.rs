@@ -282,13 +282,7 @@ pub(crate) fn schedule_idle_flush(app: &AppHandle, root: &str) {
             || crate::chat::commands::send::resume_subagents_when_idle(&app, &root),
             || {
                 let state = app.state::<AppState>();
-                !state
-                    .sub_agents
-                    .jobs
-                    .undelivered(&root, MAIN_AGENT_ID)
-                    .is_empty()
-                    || state.sub_agents.irc.has_pending_main(&root)
-                    || state.runtime_injections.has_waking_input(&root)
+                has_undelivered_main_wake(state.inner(), &root)
             },
         )
         .await;
@@ -339,15 +333,31 @@ pub fn install(app: &AppHandle) {
         }));
 }
 
+pub(crate) fn has_undelivered_main_wake(state: &AppState, root: &str) -> bool {
+    !state
+        .sub_agents
+        .jobs
+        .undelivered(root, MAIN_AGENT_ID)
+        .is_empty()
+        || state.sub_agents.irc.has_pending_main(root)
+        || state.runtime_injections.has_waking_input(root)
+}
+
+/// True when `Main` still has running background jobs or ready wake inputs that
+/// will automatically continue this user request in a follow-up turn.
+pub fn has_pending_main_work(state: &AppState, root: &str) -> bool {
+    !state
+        .sub_agents
+        .jobs
+        .running(root, MAIN_AGENT_ID)
+        .is_empty()
+        || has_undelivered_main_wake(state, root)
+}
+
 /// Recheck after the answer boundary, including completions racing with run end.
 pub fn on_main_run_ended(app: &AppHandle, root: &str) {
     let state = app.state::<AppState>();
-    let jobs = &state.sub_agents.jobs;
-    if !jobs.running(root, MAIN_AGENT_ID).is_empty()
-        || !jobs.undelivered(root, MAIN_AGENT_ID).is_empty()
-        || state.sub_agents.irc.has_pending_main(root)
-        || state.runtime_injections.has_waking_input(root)
-    {
+    if has_pending_main_work(state.inner(), root) {
         schedule_idle_flush(app, root);
     }
 }

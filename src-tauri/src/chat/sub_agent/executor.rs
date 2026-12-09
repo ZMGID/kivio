@@ -59,6 +59,8 @@ pub(crate) struct Request {
 }
 
 const EMPTY_FINAL: &str = "SYSTEM WARNING: Subagent ended without a final message.";
+const UNANSWERED_TOOL_FINAL: &str =
+    "SYSTEM WARNING: Subagent ended after a tool result without answering.";
 const PREVIEW_CHARS: usize = 5_000;
 const INLINE_CHARS: usize = 11_500;
 
@@ -2033,8 +2035,32 @@ fn result_summary(
     format!("{}\n\n{}", summary.trim(), follow_up.trim())
 }
 
-fn empty_final_error(detail: &str) -> String {
-    format!("{EMPTY_FINAL}\n{}", detail.trim())
+fn final_missing_error(ended_after_tool: bool, detail: Option<&str>) -> String {
+    let header = if ended_after_tool {
+        UNANSWERED_TOOL_FINAL
+    } else {
+        EMPTY_FINAL
+    };
+    match detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+        Some(detail) => format!("{header}\n{detail}"),
+        None => header.into(),
+    }
+}
+
+fn turn_answer_from_history(history: &[Value]) -> (String, bool) {
+    let after_input = history
+        .iter()
+        .rposition(|message| message["role"] != "assistant")
+        .map_or(0, |index| index + 1);
+    let ended_after_tool = after_input > 0 && history[after_input - 1]["role"] == "tool";
+    let output = history[after_input..]
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "assistant")
+        .filter(|message| message["tool_calls"].as_array().is_none_or(Vec::is_empty))
+        .and_then(crate::chat::model::openai_message_text_content)
+        .unwrap_or_default();
+    (output, ended_after_tool)
 }
 
 fn terminal_preview(id: &str, output: &str, error: Option<&str>, output_available: bool) -> String {
@@ -2924,7 +2950,6 @@ async fn prepare(
             &resources.agents,
             &settings,
             definition.spawns.as_deref(),
-            false,
         );
     }
     crate::chat::tool_filter::filter_tools_for_agent(
@@ -3531,10 +3556,16 @@ async fn execute(
                 config.tools.clear();
                 continue;
             }
-            let result = attempt.map_err(|error| {
-                let error = error.to_string();
+            let result = attempt.map_err(|run_error| {
+                let ended_after_tool = match &run_error {
+                    crate::chat::session_policy::ApplicationRunError::Failed {
+                        partial, ..
+                    } => turn_answer_from_history(&export_history(partial.history.context())).1,
+                    _ => turn_answer_from_history(&export_history(&host.lock().history)).1,
+                };
+                let error = run_error.to_string();
                 if error.contains("empty assistant response") {
-                    empty_final_error(&error)
+                    final_missing_error(ended_after_tool, Some(&error))
                 } else if error == "cancelled"
                     || error.starts_with("Cannot ")
                     || error.starts_with("Subagent transcript")
@@ -3553,6 +3584,7 @@ async fn execute(
                 return Err("cancelled".into());
             }
             if let Some(degraded) = &result.degraded {
+                let ended_after_tool = turn_answer_from_history(&history).1;
                 host.lock().history = import_history(history);
                 let detail = degraded
                     .detail
@@ -3563,7 +3595,7 @@ async fn execute(
                     |detail| format!("{}: {detail}", degraded.reason),
                 );
                 if degraded.kind == "empty_response" {
-                    return Err(empty_final_error(&error));
+                    return Err(final_missing_error(ended_after_tool, Some(&error)));
                 }
                 return Err(attribute_model_error(
                     &error,
@@ -3630,14 +3662,7 @@ async fn execute(
                     &config.model,
                 ));
             }
-            let last = history
-                .iter()
-                .rev()
-                .find(|message| message["role"] == "assistant");
-            let output = last
-                .filter(|message| message["tool_calls"].as_array().is_none_or(Vec::is_empty))
-                .and_then(crate::chat::model::openai_message_text_content)
-                .unwrap_or_default();
+            let (output, ended_after_tool) = turn_answer_from_history(&history);
             if let Some(error) = host
                 .yielded_error
                 .lock()
@@ -3658,7 +3683,7 @@ async fn execute(
                 return serde_json::to_string(&result).map_err(|error| error.to_string());
             }
             return if output.trim().is_empty() {
-                Err(EMPTY_FINAL.into())
+                Err(final_missing_error(ended_after_tool, None))
             } else {
                 Ok(output)
             };
@@ -5151,9 +5176,12 @@ mod tests {
     #[test]
     fn empty_final_failure_keeps_partial_output_and_detail() {
         let detail = "empty assistant response (finish_reason=Stop, output_tokens=42)";
-        let error = empty_final_error(detail);
+        let error = final_missing_error(false, Some(detail));
         assert!(error.starts_with(EMPTY_FINAL));
         assert!(error.contains(detail));
+        let post_tool_error = final_missing_error(true, Some(detail));
+        assert!(post_tool_error.starts_with(UNANSWERED_TOOL_FINAL));
+        assert!(post_tool_error.contains(detail));
         assert_eq!(
             terminal_output(
                 Err(EMPTY_FINAL.into()),
@@ -5171,6 +5199,56 @@ mod tests {
         let preview = terminal_preview("A", "wrote draft; unchecked", Some(&error), false);
         assert!(preview.contains(detail));
         assert_eq!(preview.matches(EMPTY_FINAL).count(), 1);
+    }
+
+    #[test]
+    fn turn_answer_rejects_unanswered_tool_results_and_stale_prior_turn_output() {
+        let answered = vec![
+            json!({"role": "user", "content": "check file"}),
+            json!({"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "c1"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "contents"}),
+            json!({"role": "assistant", "content": "Found 3 items."}),
+        ];
+        assert_eq!(
+            turn_answer_from_history(&answered),
+            ("Found 3 items.".into(), true)
+        );
+
+        // Stopped right after a tool result without emitting an assistant answer.
+        let unanswered_tool = vec![
+            json!({"role": "user", "content": "check file"}),
+            json!({"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "c1"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "contents"}),
+        ];
+        let (output, ended_after_tool) = turn_answer_from_history(&unanswered_tool);
+        assert!(output.is_empty());
+        assert!(ended_after_tool);
+        assert_eq!(
+            final_missing_error(ended_after_tool, None),
+            UNANSWERED_TOOL_FINAL
+        );
+
+        // Reasoning-only stop after a tool result still counts as unanswered tool result.
+        let reasoning_only = vec![
+            json!({"role": "user", "content": "check file"}),
+            json!({"role": "assistant", "content": "Checking.", "tool_calls": [{"id": "c1"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "contents"}),
+            json!({"role": "assistant", "content": "", "reasoning_content": "I read it."}),
+        ];
+        let (output, ended_after_tool) = turn_answer_from_history(&reasoning_only);
+        assert!(output.is_empty());
+        assert!(ended_after_tool);
+
+        // Resumed wake turn with no assistant reply must not reuse Turn 1's assistant text.
+        let stale_wake = vec![
+            json!({"role": "user", "content": "task 1"}),
+            json!({"role": "assistant", "content": "Turn 1 answer"}),
+            json!({"role": "user", "content": "follow-up question"}),
+        ];
+        assert_eq!(
+            turn_answer_from_history(&stale_wake),
+            (String::new(), false)
+        );
     }
 
     #[test]

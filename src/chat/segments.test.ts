@@ -66,6 +66,25 @@ describe('compareTimelineSegments', () => {
     })
     expect(compareTimelineSegments(reasoning, text)).toBeLessThan(0)
     expect(compareTimelineSegments(text, reasoning)).toBeGreaterThan(0)
+
+    const answerReasoning = segment({
+      id: 'r2',
+      kind: 'reasoning',
+      order: 2,
+      step_number: 2,
+      round: 1,
+      phase: 'plain',
+    })
+    const promotedAnswer = segment({
+      id: 't2',
+      kind: 'text',
+      order: 1,
+      step_number: 2,
+      round: 1,
+      phase: 'answer',
+    })
+    expect(compareTimelineSegments(answerReasoning, promotedAnswer)).toBeLessThan(0)
+    expect(compareTimelineSegments(promotedAnswer, answerReasoning)).toBeGreaterThan(0)
   })
 
   it('falls back to order when model steps differ', () => {
