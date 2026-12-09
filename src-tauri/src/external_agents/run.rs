@@ -368,6 +368,11 @@ async fn run_external_cli_reply_owned(
     let latest_user_message = inline_prompt.as_deref().unwrap_or(latest_user_message);
     let is_slash = codex_goal || is_cli_slash_input(latest_user_message);
 
+    let bot_skills_changed = if is_slash {
+        false
+    } else {
+        crate::bots::check_and_refresh_bot_skills(app, conversation)
+    };
     // Kivio-attached skills share the conversation catalog; native CLI command
     // discovery and native session history remain owned by the CLI.
     let resources = if !is_slash && active_skill_id.is_some_and(|id| !id.is_empty()) {
@@ -379,7 +384,7 @@ async fn run_external_cli_reply_owned(
                     &conversation.id,
                     &settings.chat_tools.skill_scan_paths,
                     Some(&cwd),
-                    false,
+                    bot_skills_changed,
                 )
                 .await?,
         )

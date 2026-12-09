@@ -190,6 +190,15 @@ pub struct Bot {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotExclusiveSkill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub path: String,
+}
+
 /// Enriched snapshot entry delivered to Sidebar and RightDock in one O(1) batch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,6 +206,9 @@ pub struct BotSummary {
     #[serde(flatten)]
     pub bot: Bot,
     pub home_path: String,
+    pub skills_path: String,
+    #[serde(default)]
+    pub exclusive_skills: Vec<BotExclusiveSkill>,
     pub soul_summary: Option<String>,
     pub soul_signature: String,
     pub memory_signature: String,

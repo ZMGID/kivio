@@ -1100,6 +1100,15 @@ describe('BotsWorkbench', () => {
 
     const botWithKb: BotSummary = {
       ...sampleBot,
+      skillsPath: '/tmp/bots/chief/skills',
+      exclusiveSkills: [
+        {
+          id: 'daily-briefing',
+          name: 'daily-briefing',
+          description: '按高信噪比格式输出每日重点简报卡',
+          path: '/tmp/bots/chief/skills/daily-briefing/SKILL.md',
+        },
+      ],
       knowledgeBaseIds: ['kb_product', 'kb_deleted_stale'],
     }
     setBotsSnapshotLocal({ bots: [botWithKb] })
@@ -1110,6 +1119,12 @@ describe('BotsWorkbench', () => {
     })
 
     const { unmount } = render(<BotSettingsPanel botId="bot_1" active lang="zh" />)
+    expect(await screen.findByText('按高信噪比格式输出每日重点简报卡')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /daily-briefing/ }))
+    expect(api.openLocalFile).toHaveBeenCalledWith('/tmp/bots/chief/skills/daily-briefing/SKILL.md')
+    fireEvent.click(screen.getByRole('button', { name: /打开 skills 目录/ }))
+    expect(api.openLocalFile).toHaveBeenCalledWith('/tmp/bots/chief/skills')
+
     const productToggle = await screen.findByRole('switch', { name: '挂载知识库 产品知识库' })
     const faqToggle = await screen.findByRole('switch', { name: '挂载知识库 售后 FAQ' })
     expect(productToggle).toHaveAttribute('aria-checked', 'true')

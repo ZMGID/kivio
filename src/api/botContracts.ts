@@ -258,6 +258,13 @@ export interface BotConnectorSlot {
   requireApprovalForUnknown: boolean
 }
 
+export interface BotExclusiveSkill {
+  id: string
+  name: string
+  description: string
+  path: string
+}
+
 export interface BotSummary {
   id: string
   slug: string
@@ -279,6 +286,8 @@ export interface BotSummary {
   createdAt: number
   updatedAt: number
   homePath: string
+  skillsPath?: string
+  exclusiveSkills?: BotExclusiveSkill[]
   soulSummary?: string | null
   soulSignature?: string
   memorySignature?: string

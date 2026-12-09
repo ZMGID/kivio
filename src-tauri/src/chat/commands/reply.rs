@@ -663,6 +663,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             &settings.chat_tools.native_tools.working_directory,
         )
         .ok();
+        let bot_skills_changed = crate::bots::check_and_refresh_bot_skills(app, conversation);
         let resources = state
             .chat_runtime()
             .resource_catalog(
@@ -670,7 +671,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 &conversation.id,
                 &settings.chat_tools.skill_scan_paths,
                 skill_cwd.as_deref(),
-                false,
+                bot_skills_changed,
             )
             .await?;
         let builder_mode = is_builder_conversation(conversation);

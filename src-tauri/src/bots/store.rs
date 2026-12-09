@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use super::templates::find_template;
 use super::types::{
-    Bot, BotAvatar, BotConnectorSlot, BotCreateInput, BotHomeDocument, BotRuntimeSelection,
-    BotSummary, BotTemplate, BotTidyUpConfig, BotUpdateInput, BotsSnapshot,
+    Bot, BotAvatar, BotConnectorSlot, BotCreateInput, BotExclusiveSkill, BotHomeDocument,
+    BotRuntimeSelection, BotSummary, BotTemplate, BotTidyUpConfig, BotUpdateInput, BotsSnapshot,
 };
 
 #[path = "direct_store.rs"]
@@ -37,6 +37,7 @@ struct BotHotCache {
     by_id: HashMap<String, usize>,
     files: HashMap<(String, &'static str), CachedHomeFile>,
     verified_owners: HashMap<String, (u128, String)>,
+    exclusive_skills: HashMap<String, (String, Vec<BotExclusiveSkill>)>,
 }
 
 impl BotHotCache {
@@ -45,6 +46,8 @@ impl BotHotCache {
         self.files
             .retain(|(id, _), _| valid_ids.contains(id.as_str()));
         self.verified_owners
+            .retain(|id, _| valid_ids.contains(id.as_str()));
+        self.exclusive_skills
             .retain(|id, _| valid_ids.contains(id.as_str()));
         self.by_id = bots
             .iter()
@@ -217,6 +220,8 @@ impl BotStore {
         let mut summaries = Vec::with_capacity(bots.len());
         for bot in bots {
             let home_path = self.bot_home_dir(&bot);
+            let skills_path = home_path.join("skills");
+            let (_, exclusive_skills, _) = self.read_exclusive_skills_cached(&bot);
             let soul_entry = self
                 .read_cached_entry(&bot, "SOUL.md", || default_blank_soul(&bot.name))
                 .ok();
@@ -235,6 +240,8 @@ impl BotStore {
             let unseen_item_activity = max_event_id > bot.items_seen_event_id;
             summaries.push(BotSummary {
                 home_path: home_path.to_string_lossy().into_owned(),
+                skills_path: skills_path.to_string_lossy().into_owned(),
+                exclusive_skills,
                 soul_summary,
                 soul_signature,
                 memory_signature,
@@ -247,6 +254,55 @@ impl BotStore {
             });
         }
         Ok(BotsSnapshot { bots: summaries })
+    }
+
+    /// Returns `(fingerprint, skills, changed_from_previous_cache)` using O(1) directory mtime/len stats,
+    /// re-reading `SKILL.md` files and re-syncing `AGENTS.md` only when `<home>/skills/*/SKILL.md` changed.
+    pub fn read_exclusive_skills_cached(&self, bot: &Bot) -> (String, Vec<BotExclusiveSkill>, bool) {
+        let home_dir = self.bot_home_dir(bot);
+        let paths = list_home_skill_paths(&home_dir);
+        let mut hasher = Sha256::new();
+        for (id, md_path) in &paths {
+            let (mtime_ns, len) = fs::metadata(md_path)
+                .map(|meta| {
+                    let ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    (ns, meta.len())
+                })
+                .unwrap_or((0, 0));
+            hasher.update(id.as_bytes());
+            hasher.update(b":");
+            hasher.update(mtime_ns.to_le_bytes());
+            hasher.update(len.to_le_bytes());
+            hasher.update(b"\n");
+        }
+        let fingerprint = hex_prefix(&hasher.finalize(), 12);
+
+        let had_previous = {
+            let cache = self.cache.read();
+            if let Some((cached_fp, cached_skills)) = cache.exclusive_skills.get(&bot.id) {
+                if cached_fp == &fingerprint {
+                    return (fingerprint, cached_skills.clone(), false);
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        let parsed = parse_home_exclusive_skills(&paths);
+        self.cache
+            .write()
+            .exclusive_skills
+            .insert(bot.id.clone(), (fingerprint.clone(), parsed.clone()));
+        if had_previous && home_dir.exists() {
+            let _ = sync_managed_home_files(&home_dir, bot);
+        }
+        (fingerprint, parsed, had_previous)
     }
 
     pub fn validate_new_bot_name(&self, raw: &str) -> Result<String, String> {
@@ -1259,18 +1315,80 @@ pub(crate) fn normalize_knowledge_base_ids(raw: &[String]) -> Vec<String> {
     out
 }
 
+fn truncate_skill_desc(raw: &str, max_chars: usize) -> String {
+    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn parse_one_exclusive_skill(id: &str, md_path: &Path) -> BotExclusiveSkill {
+    let path_str = md_path.to_string_lossy().into_owned();
+    let raw = fs::read_to_string(md_path).unwrap_or_default();
+    if let Ok(detail) =
+        crate::skills::parse_skill_markdown(&raw, "project", Some(path_str.clone()), Vec::new())
+    {
+        let name = if detail.meta.name.trim().is_empty() {
+            id.to_string()
+        } else {
+            detail.meta.name.trim().to_string()
+        };
+        let description = truncate_skill_desc(&detail.meta.description, 140);
+        return BotExclusiveSkill {
+            id: id.to_string(),
+            name,
+            description,
+            path: path_str,
+        };
+    }
+    let fallback_desc = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#') && *line != "---")
+        .map(|line| truncate_skill_desc(line, 140))
+        .unwrap_or_default();
+    BotExclusiveSkill {
+        id: id.to_string(),
+        name: id.to_string(),
+        description: fallback_desc,
+        path: path_str,
+    }
+}
+
+pub fn parse_home_exclusive_skills(paths: &[(String, PathBuf)]) -> Vec<BotExclusiveSkill> {
+    paths
+        .iter()
+        .map(|(id, path)| parse_one_exclusive_skill(id, path))
+        .collect()
+}
+
+pub fn list_home_exclusive_skills(home_dir: &Path) -> Vec<BotExclusiveSkill> {
+    let paths = list_home_skill_paths(home_dir);
+    parse_home_exclusive_skills(&paths)
+}
+
 fn build_managed_agents_md(home_dir: &Path, bot: &Bot) -> String {
-    let skill_items = list_home_skill_paths(home_dir);
+    let skill_items = list_home_exclusive_skills(home_dir);
     let skills_bullet = if skill_items.is_empty() {
-        String::new()
+        "- `skills/<skill-id>/SKILL.md` 是你的专属技能目录（仅你独享，日常按需读取）：`SOUL.md` 保持精炼只写核心定位与边界红线，可反复复用的专项工作流、长步骤 SOP 或配套脚本请沉淀为 `skills/<skill-id>/SKILL.md`（顶部带 `name` 与一句话触发 `description` 的 YAML frontmatter）。\n".to_string()
     } else {
         let refs: Vec<String> = skill_items
             .iter()
-            .map(|(id, _)| format!("`skills/{id}/SKILL.md`"))
+            .map(|s| {
+                if s.description.is_empty() {
+                    format!("`skills/{}/SKILL.md`", s.id)
+                } else {
+                    format!("`skills/{}/SKILL.md`（{}）", s.id, s.description)
+                }
+            })
             .collect();
         format!(
-            "- 家目录预置了你的专属技能（{}）：遇到对应任务时先读取该 `SKILL.md` 再按步骤执行。\n",
-            refs.join("、")
+            "- 家目录 `skills/` 已配备你的专属技能（{}）：遇到对应任务时先读取该 `SKILL.md` 按步骤执行；新增可复用长流程 SOP 也请沉淀到 `skills/<skill-id>/SKILL.md`，避免堆进 `SOUL.md`。\n",
+            refs.join("；")
         )
     };
     let kb_bullet = if bot.knowledge_base_ids.is_empty() {
@@ -1291,6 +1409,7 @@ fn build_managed_agents_md(home_dir: &Path, bot: &Bot) -> String {
          你是 {name}，运行在 Kivio 中的常驻全能数字员工，当前目录是你的专属家目录。\n\n\
          - `SOUL.md` 定义你的职责、工作方式以及边界与禁忌；除非主人明确要求调整（或处于首轮建档引导），不要随意改写。\n\
          - `MEMORY.md` 是你的常驻长期记忆：每行一条带 `YYYY-MM-DD` 日期的关键事实，最新在前；长篇专题细节放入 `memory/<topic>.md`。\n\
+         - **文件归属边界（家目录 · 项目 · 临时工作空间）**：属于你自身跨任务长期复用的参考资料、持续积累的资料库、自用脚本与模板统一放在家目录内（如 `references/` 或自建子目录）；收到位于通用临时工作空间（如 `~/Kivio/workspace`）或临时目录且需长期复用的参考材料时，先拷入家目录再引用，严禁在 `SOUL.md`、`MEMORY.md` 或定时任务中依赖通用临时工作空间路径。具体业务项目的源码与项目文档留在原项目目录（不搬回家目录）；一次性查看的外部草稿或临时测试产物原地处理/用完即清，不往家目录囤积。\n\
          {skills_bullet}\
          {kb_bullet}\
          - 删除或替换 `MEMORY.md` 中的旧行时，必须先调用 `bot_memory_forget` 登记要移除的原句；未经登记直接删除的行会在回合结束时被自动还原。严禁把任何密钥、Token 或密码写入记忆。\n\n\
@@ -1302,6 +1421,9 @@ fn build_managed_agents_md(home_dir: &Path, bot: &Bot) -> String {
 fn sync_managed_home_files(home_dir: &Path, bot: &Bot) -> Result<(), String> {
     verify_home_ownership(home_dir, &bot.id)?;
     fs::create_dir_all(home_dir.join("memory")).map_err(|e| format!("create memory dir: {e}"))?;
+    fs::create_dir_all(home_dir.join("skills")).map_err(|e| format!("create skills dir: {e}"))?;
+    fs::create_dir_all(home_dir.join("references"))
+        .map_err(|e| format!("create references dir: {e}"))?;
     let bot_json = serde_json::to_string_pretty(&serde_json::json!({
         "id": bot.id,
         "name": bot.name,
@@ -2030,9 +2152,37 @@ mod tests {
         assert_eq!(bot.knowledge_base_ids, vec!["kb_docs", "kb_faq"]);
 
         let home = store.bot_home_dir(&bot);
+        assert!(home.join("skills").is_dir());
+        assert!(home.join("references").is_dir());
         let agents_md = fs::read_to_string(home.join("AGENTS.md")).unwrap();
+        assert!(agents_md.contains("skills/<skill-id>/SKILL.md"));
+        assert!(agents_md.contains("references/"));
         assert!(agents_md.contains("`kb_docs`、`kb_faq`"));
         assert!(agents_md.contains("kivio_knowledge_search"));
+
+        // Prime cache with 0 exclusive skills, then drop a new SKILL.md into <home>/skills/ and verify
+        // snapshot() parses frontmatter description AND automatically refreshes managed AGENTS.md!
+        let snap0 = store.snapshot().unwrap();
+        let sum0 = snap0.bots.iter().find(|s| s.bot.id == bot.id).unwrap();
+        assert!(sum0.exclusive_skills.is_empty());
+
+        let new_skill_md = home.join("skills/landing-audit/SKILL.md");
+        atomic_write_text(
+            &new_skill_md,
+            "---\nname: landing-audit\ndescription: 审查品牌落地页的视觉字阶、对比度与动效节奏\n---\n\n# Steps\n1. Check contrast.\n",
+        )
+        .unwrap();
+        let snap1 = store.snapshot().unwrap();
+        let sum1 = snap1.bots.iter().find(|s| s.bot.id == bot.id).unwrap();
+        assert_eq!(sum1.exclusive_skills.len(), 1);
+        assert_eq!(sum1.exclusive_skills[0].id, "landing-audit");
+        assert_eq!(
+            sum1.exclusive_skills[0].description,
+            "审查品牌落地页的视觉字阶、对比度与动效节奏"
+        );
+        let refreshed_agents_md = fs::read_to_string(home.join("AGENTS.md")).unwrap();
+        assert!(refreshed_agents_md.contains("skills/landing-audit/SKILL.md"));
+        assert!(refreshed_agents_md.contains("审查品牌落地页的视觉字阶、对比度与动效节奏"));
 
         let updated = store
             .update_bot(

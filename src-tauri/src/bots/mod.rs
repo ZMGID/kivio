@@ -201,6 +201,29 @@ pub struct PreparedBotTurnPrompts {
     pub is_kickoff_turn: bool,
 }
 
+/// Checks whether a Bot conversation's `<home>/skills/*/SKILL.md` fingerprint changed since that
+/// conversation last checked (and refreshes managed `AGENTS.md` when changed). Returns `true` when
+/// the conversation's cached `SkillRegistry` / `resource_catalog` should reload.
+pub fn check_and_refresh_bot_skills(app: &AppHandle, conversation: &Conversation) -> bool {
+    let Some(bot_id) = conversation
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    let Some(bots) = try_service(app) else {
+        return false;
+    };
+    let Ok(bot) = bots.store.get_bot(bot_id) else {
+        return false;
+    };
+    let (fp, _, _) = bots.store.read_exclusive_skills_cached(&bot);
+    bots.context_cache
+        .observe_skills_fingerprint(&conversation.id, &fp)
+}
+
 /// Resolves the effective knowledge base IDs mounted for a conversation:
 /// - For Bot conversations (`conversation.bot_id` present), starts with the Bot's live
 ///   `knowledge_base_ids` and appends any extra IDs attached on the conversation.

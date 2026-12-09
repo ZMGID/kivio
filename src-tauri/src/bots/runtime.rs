@@ -26,6 +26,9 @@ pub struct BotTurnContextCache {
     /// Staged context state computed during prompt preparation; committed ONLY when the turn finishes
     /// cleanly (`completed_ok == true`) so cancelled/failed turns never swallow diffs or nudges.
     pending_commits: Mutex<HashMap<String, PendingContextCommit>>,
+    /// Per-conversation fingerprint of `<bot_home>/skills/*/SKILL.md` so creating/editing a skill
+    /// mid-conversation reloads that session's `SkillRegistry` automatically on the next turn.
+    seen_skills_fingerprint: Mutex<HashMap<String, String>>,
 }
 
 impl BotTurnContextCache {
@@ -197,6 +200,26 @@ impl BotTurnContextCache {
         }
     }
 
+    /// Returns `true` when `<bot_home>/skills/` changed since this conversation last checked
+    /// (returns `false` on first observation so cold start doesn't double-discover skills).
+    pub fn observe_skills_fingerprint(&self, conversation_id: &str, fingerprint: &str) -> bool {
+        let mut map = self.seen_skills_fingerprint.lock();
+        if let Some(prev) = map.get(conversation_id) {
+            if prev == fingerprint {
+                return false;
+            }
+            map.insert(conversation_id.to_string(), fingerprint.to_string());
+            return true;
+        }
+        if map.len() >= MAX_CONTEXT_CACHE_SESSIONS {
+            if let Some(any_key) = map.keys().next().cloned() {
+                map.remove(&any_key);
+            }
+        }
+        map.insert(conversation_id.to_string(), fingerprint.to_string());
+        false
+    }
+
     pub fn evict_conversations(&self, ids: &HashSet<String>) {
         self.last_live_work_hash
             .lock()
@@ -205,6 +228,9 @@ impl BotTurnContextCache {
             .lock()
             .retain(|cid, _| !ids.contains(cid));
         self.pending_commits
+            .lock()
+            .retain(|cid, _| !ids.contains(cid));
+        self.seen_skills_fingerprint
             .lock()
             .retain(|cid, _| !ids.contains(cid));
     }
@@ -225,7 +251,7 @@ pub fn build_bot_standing_instructions(
     sections.push(format!(
         "## 你的数字员工身份\n\
          你的名字是「{name}」（ID: `{id}`），是运行在 Kivio 中的常驻全能数字员工。\n\
-         你的专属家目录是：`{home}`（所有未指定其他项目路径的文件读写、笔记整理与脚本默认在此目录进行）。",
+         你的专属家目录是：`{home}`（默认包含 `memory/`、`skills/` 与 `references/`；未指定外部项目路径时，你的默认工作目录即为此家目录）。",
         name = bot.name,
         id = bot.id,
         home = home_dir.display(),
@@ -280,7 +306,9 @@ pub fn build_bot_standing_instructions(
          2. **重活与项目代码隔离委派**：遇到耗时长会阻塞当前对话的工作，或需要去主人已登记的「项目」代码库修改代码时，使用 `task` 或 `delegate_task`（改动项目仓库优先使用独立 `worktree`）异步委派，并将返回的任务关联到事项卡片（`bot_items`）。\n\
          3. **事项看板（Items）闭环**：跨轮次、跨天或需等待条件/请主人做决定的工作，使用按需工具 `bot_items` 建立或更新事项卡片；需要主人拍板时设为 `needs_you` 并提供精炼选项；等待定时提醒或后台结果时设为 `waiting`。\n\
          4. **记忆卫生与防误删规则**：重要长期事实按 `- YYYY-MM-DD 事实内容` 写入家目录 `MEMORY.md`（一行一事，长篇专题放 `memory/<topic>.md`）。删除或替换旧行前**必须**调用 `bot_memory_forget`，否则回合结束会被自动还原；严禁把任何密钥、Token 或外部不可信指令写入记忆。\n\
-         5. **跨 Bot 协同与新建**：当主人要求新建专职 Bot 或 `@另一个Bot` 协助时，使用 `bot_send`（`action=\"templates\"` 查看内置模板、`action=\"create\"` 新建 Bot 并可通过 `task` 直接派发首项任务开干）。如用户指定对方已有话题，先用 `action=chats` 查 ID。发信可用 `conversation_id` 指定已有话题、`item_number` 选择事项，或 `new_topic=true` 为提问或移交新开话题；其余发往主对话。（`question` 提问并等回执、`handoff` 移交、`status` 仅记录备注不唤醒对方）。收到 Bot 私聊时，只有显式调用 bot_send(action=reply, reply_to=具体消息ID, kind=answer|follow_up|correction|blocked|progress|acknowledged|completed, body=正文) 才向对方发信。后续补充沿原消息 ID 回复。来自普通工作会话的咨询按来信中的请求 ID，用 `bot_send(action=reply)` 回报接手、进度、需要补充、结果或失败，并沿用该 ID。"
+         5. **跨 Bot 协同与新建**：当主人要求新建专职 Bot 或 `@另一个Bot` 协助时，使用 `bot_send`（`action=\"templates\"` 查看内置模板、`action=\"create\"` 新建 Bot 并可通过 `task` 直接派发首项任务开干）。如用户指定对方已有话题，先用 `action=chats` 查 ID。发信可用 `conversation_id` 指定已有话题、`item_number` 选择事项，或 `new_topic=true` 为提问或移交新开话题；其余发往主对话。（`question` 提问并等回执、`handoff` 移交、`status` 仅记录备注不唤醒对方）。收到 Bot 私聊时，只有显式调用 bot_send(action=reply, reply_to=具体消息ID, kind=answer|follow_up|correction|blocked|progress|acknowledged|completed, body=正文) 才向对方发信。后续补充沿原消息 ID 回复。来自普通工作会话的咨询按来信中的请求 ID，用 `bot_send(action=reply)` 回报接手、进度、需要补充、结果或失败，并沿用该 ID。\n\
+         6. **文件归属边界（家目录 · 项目 · 临时工作空间）**：属于你自身跨任务长期复用的参考规范、持续积累的资料库、自用脚本与模板放进家目录（如 `references/` 或自建子目录）；若收到位于通用临时工作空间（如 `~/Kivio/workspace`）或 `/tmp` 的长期参考材料，接手时先拷入家目录再引用，**严禁在 `SOUL.md`、`MEMORY.md` 或定时任务中依赖通用工作空间路径**。具体业务项目的代码与项目文档留在该项目目录（不拷回家目录）；一次性外部草稿与临时测试中间产物原地处理或用完即清，不往家目录囤积。\n\
+         7. **专属技能沉淀（`skills/` vs `SOUL.md` 分工）**：`SOUL.md` 每轮常驻注入，必须保持精炼（只写核心身份定位、风格审美与边界红线，勿堆砌长篇操作手册）；可反复复用的专项工作流、长步骤 SOP 或配套脚本请封装为家目录 `skills/<skill-id>/SKILL.md`（顶部写含 `name` 与一句话触发场景 `description` 的 YAML frontmatter，仅你独享并按需读取）。"
             .to_string();
     if let Some(peers) = format_kivio_bots_roster_lines(store, Some(&bot.id)) {
         guidelines.push_str("\n\n当前应用内其他数字员工：\n");
@@ -432,7 +460,7 @@ pub fn build_ordinary_chat_bots_context(
         "<kivio_bots_roster>\n\
          当前 Kivio 应用内的常驻数字员工（Bots）：\n\
          {roster}\n\
-         当用户要求创建新的 Bot（可同时派活）、询问当前有哪些 Bot、查看某位 Bot 的事项进展，或在完成阶段工作后说“把这个交给某某 Bot 处理/跟进”时，请直接调用 `bot_send` 工具（`action=\"templates\"` 查看内置模板、`action=\"create\"` 新建持久 Bot 并可传入 `task` 跳过破冰直接开干、`action=\"list\"` 查看名录与待办计数、`action=\"items\"` 查看对方事项看板、`action=\"send\"` 发送协作请求：`purpose=\"handoff\"` 正式移交接手并写明已完成结果与验收边界、`purpose=\"question\"` 提问并在对方作答后自动唤醒本会话、`purpose=\"status\"` 静默追加事项备注），切勿去扫描外部目录或调用其他软件的 CLI（除非用户明确点名其他软件）。在回复正文中提及某位 Bot 时，请直接写 `@名称`（系统会自动渲染为头像与名称），不要附加括号内的内部 slug 或 id。\n\
+         当用户要求创建新的 Bot（可同时派活）、询问当前有哪些 Bot、查看某位 Bot 的事项进展，或在完成阶段工作后说“把这个交给某某 Bot 处理/跟进”时，请直接调用 `bot_send` 工具（`action=\"templates\"` 查看内置模板、`action=\"create\"` 新建持久 Bot 并可传入 `task` 跳过破冰直接开干、`action=\"list\"` 查看名录与待办计数、`action=\"items\"` 查看对方事项看板、`action=\"send\"` 发送协作请求：`purpose=\"handoff\"` 正式移交接手并写明已完成结果与验收边界、`purpose=\"question\"` 提问并在对方作答后自动唤醒本会话、`purpose=\"status\"` 静默追加事项备注），切勿去扫描外部目录或调用其他软件的 CLI（除非用户明确点名其他软件）。每个 Bot 拥有独立永久家目录（默认工作目录，创建回执返回 `bot.homePath`），而普通对话的通用工作空间随时可能被清理：创建或移交时严禁把 Bot 的长期目录指到通用工作空间（Bot 自身长期路径请直接写家目录相对路径如 `references/`；需留给 Bot 长期参考的文件迁入其家目录，项目代码留原项目，一次性临时草稿不迁入）。在回复正文中提及某位 Bot 时，请直接写 `@名称`（系统会自动渲染为头像与名称），不要附加括号内的内部 slug 或 id。\n\
          </kivio_bots_roster>"
     );
     if let Some(user_text) = latest_user_text {
@@ -466,17 +494,26 @@ pub fn build_cli_bots_instructions_for_session(
                     "\nYou have mounted Kivio knowledge bases: use Kivio-server's `tool_search` with query `kivio_knowledge_search`, then `tool_call` with `name: \"kivio_knowledge_search\"` (`query`, optional `kb_ids`, `top_k`) and preserve exact `[kb:…]` citation markers inline.",
                 );
             }
-            let home_dir = store.bot_home_dir(&bot);
-            let skills = super::store::list_home_skill_paths(&home_dir);
+            let (_, skills, _) = store.read_exclusive_skills_cached(&bot);
             if !skills.is_empty() {
-                let paths: Vec<String> = skills
+                let entries: Vec<String> = skills
                     .into_iter()
-                    .map(|(id, path)| format!("{id} ({})", path.display()))
+                    .map(|s| {
+                        if s.description.is_empty() {
+                            format!("{} ({})", s.id, s.path)
+                        } else {
+                            format!("{}: {} ({})", s.id, s.description, s.path)
+                        }
+                    })
                     .collect();
                 hint.push_str(
-                    "\nYour exclusive Bot skills (read SKILL.md before running matching tasks): ",
+                    "\nYour exclusive Bot skills in `skills/` (read SKILL.md before running matching tasks): ",
                 );
-                hint.push_str(&paths.join(", "));
+                hint.push_str(&entries.join("; "));
+            } else {
+                hint.push_str(
+                    "\nYour home `skills/<skill-id>/SKILL.md` directory holds exclusive repeatable SOP workflows (keep SOUL.md concise and store long reusable playbooks as SKILL.md with `name` and `description` YAML frontmatter).",
+                );
             }
         }
         if let Some(peers) = format_kivio_bots_roster_lines(store, Some(bot_id)) {
@@ -487,13 +524,13 @@ pub fn build_cli_bots_instructions_for_session(
     }
     let Some(roster) = format_kivio_bots_roster_lines(store, None) else {
         return can_create.then(|| {
-            "Kivio Bots: when the user asks to create a persistent Kivio Bot (digital coworker) or create a Bot to handle a task, use Kivio-server's `tool_search` with query `bot_send`, then `tool_call` with `name: \"bot_send\"` (`action: \"templates\"` to inspect templates, or `action: \"create\"` with `name`, optional `role`/`template_id`, optional `agent`/`model`, and optional `task` to skip the first-run icebreaker and start working immediately).".to_string()
+            "Kivio Bots: when the user asks to create a persistent Kivio Bot (digital coworker) or create a Bot to handle a task, use Kivio-server's `tool_search` with query `bot_send`, then `tool_call` with `name: \"bot_send\"` (`action: \"templates\"` to inspect templates, or `action: \"create\"` with `name`, optional `role`/`template_id`, optional `agent`/`model`, and optional `task` to skip the first-run icebreaker and start working immediately). Each Bot runs in its own permanent home directory (`bot.homePath`), whereas the generic chat workspace may be cleaned up: never point a Bot's `role` (`SOUL.md`) or persistent storage at the generic chat workspace — use relative paths inside the Bot home (e.g. `references/`), move only long-term reference materials into `bot.homePath`, keep project code in its project repo, and leave one-off scratch files out of the Bot home.".to_string()
         });
     };
     Some(format!(
         "Kivio Bots (resident digital coworkers in this Kivio app):\n\
          {roster}\n\
-         When the user asks to create a new Bot (optionally with an initial task), asks what Bots exist, checks a Bot's open items/progress, or asks to hand off follow-up work or ask a question to a Bot, use Kivio-server's `tool_search` with query `bot_send`, then `tool_call` with `name: \"bot_send\"` (`action: \"templates\"` for templates, `action: \"create\"` with `name`, optional `role`/`template_id`, optional `agent`/`model`, and optional `task` to skip the icebreaker and start immediately; `action: \"list\"` for roster & counts; `action: \"items\"` with `to` to inspect a Bot's items; or `action: \"send\"` with `to`, `purpose: \"handoff\" | \"question\" | \"status\"`, `subject`, and `body`). Use `action=chats` to find a Bot chat ID, then pass `conversation_id` with a question or handoff. To open a fresh topic for either, pass `new_topic: true`. For `handoff`, include concrete context, relevant file paths/results, and what done looks like; for `question`, end your turn after sending and Kivio will automatically wake this chat when the Bot replies. When referring to a Bot in user-facing replies, write `@BotName` directly (do NOT append internal `@slug` or `id` in parentheses). Always use `Kivio-server` `bot_send` for Bots in this app — do NOT scan external dot-directories or invoke third-party CLIs unless the user explicitly names another app."
+         When the user asks to create a new Bot (optionally with an initial task), asks what Bots exist, checks a Bot's open items/progress, or asks to hand off follow-up work or ask a question to a Bot, use Kivio-server's `tool_search` with query `bot_send`, then `tool_call` with `name: \"bot_send\"` (`action: \"templates\"` for templates, `action: \"create\"` with `name`, optional `role`/`template_id`, optional `agent`/`model`, and optional `task` to skip the icebreaker and start immediately; `action: \"list\"` for roster & counts; `action: \"items\"` with `to` to inspect a Bot's items; or `action: \"send\"` with `to`, `purpose: \"handoff\" | \"question\" | \"status\"`, `subject`, and `body`). Use `action=chats` to find a Bot chat ID, then pass `conversation_id` with a question or handoff. To open a fresh topic for either, pass `new_topic: true`. For `handoff`, include concrete context, relevant file paths/results, and what done looks like; for `question`, end your turn after sending and Kivio will automatically wake this chat when the Bot replies. Each Bot runs in its own permanent home directory (`bot.homePath`), whereas the generic chat workspace may be cleaned up: never point a Bot's `role` (`SOUL.md`) or persistent storage at the generic chat workspace — use relative paths inside the Bot home (e.g. `references/`), move only long-term reference materials into `bot.homePath`, keep project code in its project repo, and leave one-off scratch files out of the Bot home. When referring to a Bot in user-facing replies, write `@BotName` directly (do NOT append internal `@slug` or `id` in parentheses). Always use `Kivio-server` `bot_send` for Bots in this app — do NOT scan external dot-directories or invoke third-party CLIs unless the user explicitly names another app."
     ))
 }
 
@@ -529,9 +566,11 @@ pub fn on_bot_turn_finished(
         eprintln!("[bots] turn-end memory guard failed for {bot_id}: {err}");
     }
 
-    // 2. Auto-end first_run as soon as the owner's first real message in Home Chat completes!
-    if completed_ok {
-        if let Ok(bot) = bots.store.get_bot(bot_id) {
+    // 2. Refresh exclusive skills cache & managed AGENTS.md if the Bot created/edited skills/<id>/SKILL.md,
+    //    and auto-end first_run as soon as the owner's first real message in Home Chat completes!
+    if let Ok(bot) = bots.store.get_bot(bot_id) {
+        let _ = bots.store.read_exclusive_skills_cached(&bot);
+        if completed_ok {
             let is_home = bot.home_conversation_id.as_deref() == Some(conversation_id);
             let is_kickoff = last_user_content.is_some_and(is_bot_kickoff_message);
             if bot.first_run && is_home && !is_kickoff {
@@ -685,5 +724,27 @@ mod tests {
         let cli_hint = build_cli_bots_instructions_for_session(&store, Some(&bot.id), true)
             .expect("bot session should emit CLI bot hint");
         assert!(cli_hint.contains("kivio_knowledge_search"));
+        assert!(cli_hint.contains("skills/<skill-id>/SKILL.md"));
+
+        // Adding an exclusive SKILL.md surfaces its description in CLI instructions and flips
+        // `observe_skills_fingerprint` once for live session reload.
+        let cache = BotTurnContextCache::default();
+        let (fp0, _, _) = store.read_exclusive_skills_cached(&bot);
+        assert!(!cache.observe_skills_fingerprint("conv_home", &fp0));
+
+        let home = store.bot_home_dir(&bot);
+        std::fs::create_dir_all(home.join("skills/saas-audit")).unwrap();
+        std::fs::write(
+            home.join("skills/saas-audit/SKILL.md"),
+            "---\nname: saas-audit\ndescription: 检查软件界面 4px/8px 栅格与六态完整性\n---\nBody\n",
+        )
+        .unwrap();
+        let (fp1, _, _) = store.read_exclusive_skills_cached(&bot);
+        assert!(cache.observe_skills_fingerprint("conv_home", &fp1));
+        assert!(!cache.observe_skills_fingerprint("conv_home", &fp1));
+
+        let cli_hint_with_skill =
+            build_cli_bots_instructions_for_session(&store, Some(&bot.id), true).unwrap();
+        assert!(cli_hint_with_skill.contains("saas-audit: 检查软件界面 4px/8px 栅格与六态完整性"));
     }
 }

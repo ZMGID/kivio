@@ -1,6 +1,8 @@
 //! Unified `OnDemand` Bot tools (`bot_items`, `bot_memory_forget`, `bot_send`),
 //! shared across Kivio's built-in runtime (`tool://` & direct calls) and `Kivio-server` MCP.
 
+use std::path::Path;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -278,7 +280,7 @@ pub fn bot_send_definition() -> ChatToolDefinition {
                 "role": {
                     "type": "string",
                     "maxLength": 4000,
-                    "description": "action=create 时可选：Bot 的职责定位与工作方式说明，用于生成初始 SOUL.md。"
+                    "description": "action=create 时可选：Bot 的职责定位与工作方式说明，用于生成初始 SOUL.md（严禁引用通用临时工作空间路径；属于该 Bot 的长期资料目录请写家目录相对路径如 references/）。"
                 },
                 "template_id": {
                     "type": "string",
@@ -312,7 +314,7 @@ pub fn bot_send_definition() -> ChatToolDefinition {
                 "task": {
                     "type": "string",
                     "maxLength": 8000,
-                    "description": "action=create 时可选：创建后立即交给新 Bot 执行的首项任务说明（与 body 等效；传入后跳过首轮只打招呼破冰，直接写好 SOUL.md 并派活开干）。"
+                    "description": "action=create 时可选：创建后立即交给新 Bot 执行的首项任务说明（与 body 等效；传入后跳过首轮只打招呼破冰，直接写好 SOUL.md 并派活开干。新 Bot 默认工作目录即为其永久家目录，长期资料目录请写家目录相对路径如 references/；若需留给新 Bot 长期参考的文件当前在通用工作空间，请在任务中指示新 Bot 接手时先拷入自家 references/）。"
                 },
                 "to": {
                     "type": "string",
@@ -670,6 +672,93 @@ fn prepare_create_initial_task(
         raw_body.to_string(),
         destination,
     )))
+}
+
+fn contains_path_prefix_with_boundary(text: &str, prefix: &str) -> bool {
+    let trimmed = prefix.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    for (idx, _) in text.match_indices(trimmed) {
+        let after = &text[idx + trimmed.len()..];
+        let boundary = after.chars().next().is_none_or(|ch| {
+            matches!(
+                ch,
+                '/' | '\\' | '`' | '"' | '\'' | ')' | ']' | '>' | ',' | ';' | '，' | '。' | '；' | '）'
+            ) || ch.is_whitespace()
+        });
+        if boundary {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_bot_role_not_in_generic_workspace(
+    generic_workspace: Option<&Path>,
+    user_home: Option<&Path>,
+    bot_homes_root: &Path,
+    role: Option<&str>,
+) -> Result<(), String> {
+    let Some(role_text) = role.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let Some(ws) = generic_workspace else {
+        return Ok(());
+    };
+    // Skip degenerate root / user-home configurations or workspaces enclosing `bots/` itself.
+    if ws.components().count() <= 3
+        || user_home.is_some_and(|home| ws == home)
+        || bot_homes_root.starts_with(ws)
+    {
+        return Ok(());
+    }
+    let ws_display = ws.to_string_lossy();
+    let mut hit = contains_path_prefix_with_boundary(role_text, &ws_display);
+    if !hit {
+        if let Some(home) = user_home {
+            if let Ok(rel) = ws.strip_prefix(home) {
+                let rel_slash = rel.to_string_lossy().replace('\\', "/");
+                if !rel_slash.is_empty() {
+                    let tilde_form = format!("~/{rel_slash}");
+                    hit = contains_path_prefix_with_boundary(role_text, &tilde_form);
+                }
+            }
+        }
+    }
+    if hit {
+        return Err(format!(
+            "role（初始 SOUL.md）不能引用通用临时工作空间路径「{}」（工作空间清理会导致 Bot 失效）。新 Bot 默认在其独立永久家目录运行：属于该 Bot 的长期目录请直接写相对路径（如 `references/` 或自建子目录）；若已有需长期复用的参考文件，可在 `task` 中指示新 Bot 接手时先拷入家目录 `references/`",
+            ws_display
+        ));
+    }
+    Ok(())
+}
+
+fn check_bot_role_workspace_boundary(
+    app: &AppHandle,
+    store: &super::store::BotStore,
+    role: Option<&str>,
+) -> Result<(), String> {
+    let configured = app
+        .try_state::<crate::state::AppState>()
+        .map(|state| {
+            state
+                .settings_read()
+                .chat_tools
+                .native_tools
+                .working_directory
+                .clone()
+        })
+        .unwrap_or_default();
+    let generic_ws = crate::native_tools::default_working_directory(&configured).ok();
+    let user_home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+    validate_bot_role_not_in_generic_workspace(
+        generic_ws.as_deref(),
+        user_home.as_deref(),
+        store.root_dir(),
+        role,
+    )
 }
 
 fn resolve_requested_knowledge_base_ids(
@@ -1053,6 +1142,11 @@ pub async fn execute_bot_tool(
                         _ => None,
                     };
 
+                    check_bot_role_workspace_boundary(
+                        app,
+                        &bots.store,
+                        effective_role.as_deref(),
+                    )?;
                     let knowledge_base_ids = resolve_requested_knowledge_base_ids(
                         app,
                         args.knowledge_base_ids.as_deref(),
@@ -1415,6 +1509,7 @@ pub async fn execute_voice_bot_tool(app: &AppHandle, arguments: &Value) -> Resul
                 _ => None,
             };
 
+            check_bot_role_workspace_boundary(app, &bots.store, effective_role.as_deref())?;
             let knowledge_base_ids =
                 resolve_requested_knowledge_base_ids(app, args.knowledge_base_ids.as_deref())?;
             let (summary, _home_conv) = super::create_bot_and_home_chat_with_kickoff(
@@ -1672,5 +1767,45 @@ mod send_argument_tests {
         assert_eq!(receipt["bot"]["homeConversationId"], "conv_b1");
         assert!(receipt["bot"]["avatar"].is_object());
         assert_eq!(receipt["messageId"], "msg_peer_1");
+
+        let home_dir = Path::new("/Users/demo");
+        let generic_ws = Path::new("/Users/demo/Kivio/workspace");
+        let bots_root = Path::new("/Users/demo/Library/Application Support/com.zmair.kivio/bots");
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(generic_ws),
+            Some(home_dir),
+            bots_root,
+            Some("在 `/Users/demo/Kivio/workspace/prompt-master-vault/` 维护资产库"),
+        )
+        .is_err());
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(generic_ws),
+            Some(home_dir),
+            bots_root,
+            Some("长期参考资料放 ~/Kivio/workspace/refs 目录"),
+        )
+        .is_err());
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(generic_ws),
+            Some(home_dir),
+            bots_root,
+            Some("长期参考资料统一存放在家目录 `references/` 或 `./prompt-master-vault/`"),
+        )
+        .is_ok());
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(generic_ws),
+            Some(home_dir),
+            bots_root,
+            Some("负责审查项目 /Users/demo/Kivio/workspace-other 与 /Users/demo/Projects/app"),
+        )
+        .is_ok());
+        // Degenerate workspace == user home must never false-positive.
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(home_dir),
+            Some(home_dir),
+            bots_root,
+            Some("审查 /Users/demo/Projects/app"),
+        )
+        .is_ok());
     }
 }

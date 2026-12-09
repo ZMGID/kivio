@@ -240,6 +240,74 @@ export function BotSettingsPanel({
         </p>
       </section>
 
+      {/* 2.4 家目录专属技能（skills/） */}
+      <section className="space-y-2.5 py-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="text-[12px] font-medium text-[var(--text)]">
+              {zh ? '专属技能' : 'Exclusive Skills'}
+            </span>
+            {(bot.exclusiveSkills?.length ?? 0) > 0 && (
+              <span className="shrink-0 text-[11px] tabular-nums text-[var(--text-muted)]">
+                · {zh ? `${bot.exclusiveSkills?.length ?? 0} 个` : `${bot.exclusiveSkills?.length ?? 0}`}
+              </span>
+            )}
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() =>
+              void api
+                .openLocalFile(bot.skillsPath || `${bot.homePath}/skills`)
+                .catch((err) => notifyError(botErrorMessage(err)))
+            }
+          >
+            <FolderOpen size={12} />
+            <span>{zh ? '打开 skills 目录' : 'Open skills/'}</span>
+          </Button>
+        </div>
+        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+          {zh
+            ? '位于家目录 skills/<名称>/SKILL.md，仅此 Bot 独享并按需读取；可在对话中让它把固定工作流沉淀于此，也可直接放入现成技能包。'
+            : 'Stored in skills/<id>/SKILL.md inside this Bot’s home folder, isolated to this Bot and loaded on demand.'}
+        </p>
+        {(bot.exclusiveSkills?.length ?? 0) === 0 ? (
+          <p className="text-[11.5px] text-[var(--text-muted)]">
+            {zh
+              ? '暂无专属技能，可在对话中让它沉淀固定 SOP，或点击右上角打开目录直接放入。'
+              : 'No exclusive skills yet. Ask this Bot to save repeatable workflows or drop skill folders into skills/.'}
+          </p>
+        ) : (
+          <div className="custom-scrollbar max-h-48 divide-y divide-[var(--theme-surface-border)]/60 overflow-y-auto">
+            {(bot.exclusiveSkills ?? []).map((skill) => (
+              <button
+                key={skill.id}
+                type="button"
+                onClick={() =>
+                  void api
+                    .openLocalFile(skill.path)
+                    .catch((err) => notifyError(botErrorMessage(err)))
+                }
+                title={skill.path}
+                className="flex w-full items-start gap-2 py-2 text-left text-[12px] transition-colors hover:text-[var(--accent)]"
+              >
+                <Sparkles size={13} className="mt-0.5 shrink-0 text-[var(--text-muted)]" />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate font-mono text-[12px] font-medium text-[var(--text)]">
+                    {skill.name}
+                  </div>
+                  {skill.description && (
+                    <p className="mt-0.5 line-clamp-2 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      {skill.description}
+                    </p>
+                  )}
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* 2.5 专属关联知识库（RAG） */}
       <section className="space-y-2.5 py-3.5">
         <div className="flex items-center justify-between gap-2">
