@@ -731,7 +731,7 @@ pub async fn create_bot_and_home_chat_with_kickoff(
                     },
                     enabled: Some(false),
                     missed_run_grace_minutes: None,
-                    precheck: None,
+                    precheck: sched.precheck.clone(),
                 };
                 if let Err(err) =
                     crate::scheduled_tasks::save_task(app, task_input, TaskSource::User).await

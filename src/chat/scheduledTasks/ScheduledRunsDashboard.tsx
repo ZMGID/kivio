@@ -14,6 +14,7 @@ import {
   runListedAt,
   runStatusLabel,
   runStatusTone,
+  runTriggerLabel,
 } from './scheduleSummary'
 
 type DashboardStatusFilter = 'all' | 'succeeded' | 'failed' | 'active' | 'skipped'
@@ -157,11 +158,7 @@ export function ScheduledRunsDashboard({
                 ? Math.max(0, run.finishedAt - run.startedAt)
                 : null
               const listedAt = runListedAt(run)
-              const triggerLabel = run.trigger === 'webhook'
-                ? 'Webhook'
-                : run.trigger === 'manual'
-                  ? t.chatSchedulesTriggerManual
-                  : t.chatSchedulesTriggerSchedule
+              const triggerLabel = runTriggerLabel(run.trigger, t)
               const tokens = run.usage?.totalTokens ?? null
               return (
                 <li key={`${run.taskId}:${run.id}`} className="kv-task-card">

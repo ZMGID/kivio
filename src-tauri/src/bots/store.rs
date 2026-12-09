@@ -1449,6 +1449,8 @@ fn initialize_bot_home_directory(
     verify_home_ownership(home_dir, &bot.id)?;
     fs::create_dir_all(home_dir.join("memory"))
         .map_err(|e| format!("create bot home memory dir: {e}"))?;
+    fs::create_dir_all(home_dir.join("inbox"))
+        .map_err(|e| format!("create bot home inbox dir: {e}"))?;
     sync_managed_home_files(home_dir, bot)?;
 
     let soul_path = home_dir.join("SOUL.md");

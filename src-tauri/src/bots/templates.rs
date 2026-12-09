@@ -131,6 +131,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
                     minute: 0,
                 },
                 prompt: "请按照 SOUL.md 与 MEMORY.md 中记录的关注主题，搜集上次简报以来的重要新进展，使用 brief-dashboard 技能输出今日亮色简报看板；若无重要变化则简短说明即可。".to_string(),
+                precheck: None,
             }],
         },
         BotTemplate {
@@ -165,6 +166,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
                     minute: 30,
                 },
                 prompt: "检查当前所有未完结的事项（`bot_items` 的 `action=\"list\"`）：挑出今天到期、等待超时或需要主人拍板的事项，按紧急度用几行精炼提醒主人；若全部正常推进且无紧急项，一句简报即可。".to_string(),
+                precheck: None,
             }],
         },
         BotTemplate {
@@ -243,6 +245,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
                     minute: 30,
                 },
                 prompt: "只读检查 SOUL.md 中约定的已登记项目及关联子对话工作区，列出有未提交改动或已完成但未审阅的分支（包含变更规模与更新时间），按最近完成优先排列。".to_string(),
+                precheck: None,
             }],
         },
         BotTemplate {
@@ -278,6 +281,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
                     minute: 0,
                 },
                 prompt: "读取本月的 memory/journal 流水账、本周更新的事项以及 SOUL.md 中约定的项目进展，使用 status-brief 技能起草本周周报初稿供主人审阅。".to_string(),
+                precheck: None,
             }],
         },
         BotTemplate {
@@ -288,7 +292,7 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
             purpose: "专门负责数据处理、指标计算、趋势对比与图表绘制：一律通过 Python 脚本精确运算并输出高清浅色图表与业务解读。".to_string(),
             watches: "主人提供的 CSV/Excel 表格、JSON 日志或本地数据目录".to_string(),
             does: "用 pandas 清洗聚合数据、核验异常值，用 matplotlib 生成浅色主题统计图并提炼关键结论。".to_string(),
-            reports: "在本主对话直接呈现统计结论、导出图表与可复现脚本".to_string(),
+            reports: "在本主对话直接呈现统计结论、导出图表与可复现脚本（预置 inbox/ 文件变更直唤任务，默认关闭）".to_string(),
             first_chat: "询问你手头常看哪类表格或数据指标（也可以直接拖一份文件进来），当场跑通首份统计分析。".to_string(),
             mascot: "dolphin".to_string(),
             color: "#14849b".to_string(),
@@ -302,7 +306,26 @@ pub fn builtin_templates() -> Vec<BotTemplate> {
                 line: "Python 精确统计核算与浅色高可读图表绘制规范".to_string(),
                 markdown: SKILL_DATA_CHARTING,
             }],
-            schedules: vec![],
+            schedules: vec![BotTemplateSchedule {
+                id: "inbox-data-watch".to_string(),
+                name: "收件箱新数据自动分析".to_string(),
+                when_label: "文件变更 · inbox/".to_string(),
+                what_label: "往家目录 inbox/ 放入 CSV / Excel / JSON 数据文件时即时唤醒统计作图（零轮询消耗）".to_string(),
+                schedule: ScheduleRule::FileWatch {
+                    path: "inbox".to_string(),
+                    patterns: vec![
+                        "*.csv".to_string(),
+                        "*.tsv".to_string(),
+                        "*.xlsx".to_string(),
+                        "*.xls".to_string(),
+                        "*.json".to_string(),
+                    ],
+                    debounce_seconds: 3,
+                    recursive: true,
+                },
+                prompt: "家目录 inbox/ 中收到新的数据文件：{{files}}。请使用 data-charting 技能编写 Python 脚本核验字段与异常值、完成关键统计汇总并绘制浅色明亮背景图表向主人汇报。".to_string(),
+                precheck: None,
+            }],
         },
     ]
 }

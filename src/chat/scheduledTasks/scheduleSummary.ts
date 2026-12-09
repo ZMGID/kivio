@@ -40,6 +40,23 @@ export function clearRememberedWebhookUrl(taskId: string) {
 
 export const GRACE_MINUTE_OPTIONS = [0, 5, 30, 60, 180, 720, 1440, 2880] as const
 export const PRECHECK_TIMEOUT_OPTIONS = [30, 60, 120, 300, 600] as const
+export const FILE_WATCH_DEBOUNCE_OPTIONS = [2, 3, 5, 10, 30, 60] as const
+
+export function isEventDrivenSchedule(schedule: ScheduleRule): boolean {
+  return schedule.kind === 'webhook' || schedule.kind === 'fileWatch'
+}
+
+export function runTriggerLabel(
+  trigger: ScheduledTaskRun['trigger'],
+  t: I18n,
+): string {
+  switch (trigger) {
+    case 'webhook': return 'Webhook'
+    case 'fileWatch': return t.chatSchedulesTriggerFileWatch
+    case 'manual': return t.chatSchedulesTriggerManual
+    case 'schedule': return t.chatSchedulesTriggerSchedule
+  }
+}
 
 export function formatGraceMinutes(minutes: number | undefined, t: I18n, lang: Lang): string {
   const value = minutes ?? 5
@@ -111,6 +128,7 @@ export function runStatusLabel(
 ): string {
   if (status === 'skipped') {
     if (skipKind === 'precheck') return t.chatSchedulesPrecheckSkipped
+    if (skipKind === 'filter') return t.chatSchedulesFilterSkipped
     if (skipKind === 'missed') return t.chatSchedulesMissedSkipped
     if (skipKind === 'cancelled') return t.chatSchedulesCancelledSkipped
     return t.chatSchedulesSkipped
@@ -206,6 +224,29 @@ export function buildScheduledTaskTemplates(t: I18n, lang: Lang): ScheduledTaskT
       missedRunGraceMinutes: 1440,
     },
     {
+      id: 'inbox-file-watch',
+      category: zh ? '事件直唤' : 'Event trigger',
+      name: zh ? '收件箱新文件即时处理' : 'Inbox file arrival wakeup',
+      prompt: zh
+        ? '检测到监听目录有新文件或变更：{{files}}。请读取这些文件，提炼重点摘要或完成结构化整理后向我汇报。'
+        : 'New or updated files detected: {{files}}. Inspect them and deliver a structured summary or processed output.',
+      badge: zh ? '文件变更 · 零轮询' : 'File change · Zero polling',
+      schedule: { kind: 'fileWatch', path: 'inbox', patterns: ['*.pdf', '*.csv', '*.xlsx', '*.md'], debounceSeconds: 3, recursive: true },
+    },
+    {
+      id: 'filtered-webhook-wakeup',
+      category: zh ? '事件直唤' : 'Event trigger',
+      name: zh ? 'Webhook 事件过滤直唤' : 'Filtered webhook wakeup',
+      prompt: zh
+        ? '收到外部事件通知（动作：{{body.action}}）：\n{{body}}\n请分析本次变更的关键影响并给出处理建议。'
+        : 'Received external event (action: {{body.action}}):\n{{body}}\nAnalyze the impact and suggest next actions.',
+      badge: zh ? 'Webhook · 前置过滤' : 'Webhook · Filtered',
+      schedule: {
+        kind: 'webhook',
+        filters: [{ source: 'body.action', op: 'equals', value: 'opened' }],
+      },
+    },
+    {
       id: 'hourly-git-watch',
       category: zh ? '带预检巡检' : 'Gated check',
       name: zh ? '有改动时自动代码审查' : 'Change-gated code review',
@@ -251,7 +292,19 @@ export function scheduleSummary(schedule: ScheduleRule, t: I18n, lang: Lang): st
     case 'once': return t.chatSchedulesSummaryOnce.replace('{time}', formatScheduleTime(schedule.at, lang))
     case 'interval': return t.chatSchedulesSummaryInterval.replace('{minutes}', String(schedule.minutes))
     case 'cron': return t.chatSchedulesSummaryCron.replace('{expr}', schedule.expr)
-    case 'webhook': return 'Webhook'
+    case 'webhook': {
+      const count = schedule.filters?.length ?? 0
+      if (count <= 0) return 'Webhook'
+      return lang === 'zh' ? `Webhook · ${count} 条过滤` : `Webhook · ${count} ${count === 1 ? 'filter' : 'filters'}`
+    }
+    case 'fileWatch': {
+      const target = schedule.path.trim() || '.'
+      const patterns = schedule.patterns?.filter(Boolean) ?? []
+      const suffix = patterns.length > 0
+        ? ` (${patterns.slice(0, 2).join(', ')}${patterns.length > 2 ? ', …' : ''})`
+        : ''
+      return `${t.chatSchedulesFileWatch} · ${target}${suffix}`
+    }
     case 'daily': return t.chatSchedulesSummaryDaily.replace('{time}', clockTime(schedule.hour, schedule.minute))
     case 'monthly': return t.chatSchedulesSummaryMonthly
       .replace('{days}', [...schedule.days].sort((a, b) => a - b).join(t.chatSchedulesWeekdaySeparator))

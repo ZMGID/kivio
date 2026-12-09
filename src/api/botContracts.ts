@@ -1,5 +1,5 @@
 import type { AgentRuntimeConfig } from './externalCliSettings'
-import type { ScheduleRule } from './scheduledTaskContracts'
+import type { ScheduleRule, ScheduledTaskPrecheck } from './scheduledTaskContracts'
 
 export interface BotConversationRef {
   id: string
@@ -411,6 +411,7 @@ export interface BotTemplateSchedule {
   whatLabel: string
   schedule: ScheduleRule
   prompt: string
+  precheck?: ScheduledTaskPrecheck | null
 }
 
 export interface BotTemplate {

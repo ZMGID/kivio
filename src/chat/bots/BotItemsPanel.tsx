@@ -1555,24 +1555,39 @@ export function BotItemsPanel({
 
             <SmoothCollapse open={automationsOpen}>
               <div className="space-y-1 pl-4 pr-1 pt-1 text-[12px]">
-                {botScheduledTasks.map((task) => (
-                  <button
-                    key={`sched-${task.id}`}
-                    type="button"
-                    onClick={() => {
-                      window.location.hash = `#chat/schedules/${encodeURIComponent(task.id)}`
-                    }}
-                    className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
-                  >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <Clock size={12.5} className="shrink-0 text-[var(--text-muted)]" />
-                      <span className="truncate text-[var(--text)]">{task.name}</span>
-                    </span>
-                    <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-                      {task.enabled ? (zh ? '已启用' : 'On') : zh ? '已关闭' : 'Off'}
-                    </span>
-                  </button>
-                ))}
+                {botScheduledTasks.map((task) => {
+                  const RowIcon = task.schedule.kind === 'webhook'
+                    ? Link2
+                    : task.schedule.kind === 'fileWatch'
+                      ? FolderOpen
+                      : Clock
+                  const kindTag = task.schedule.kind === 'fileWatch'
+                    ? (zh ? '文件变更' : 'File')
+                    : task.schedule.kind === 'webhook'
+                      ? 'Webhook'
+                      : task.precheck
+                        ? (zh ? '预检' : 'Gate')
+                        : null
+                  return (
+                    <button
+                      key={`sched-${task.id}`}
+                      type="button"
+                      onClick={() => {
+                        window.location.hash = `#chat/schedules/${encodeURIComponent(task.id)}`
+                      }}
+                      className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <RowIcon size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+                        <span className="truncate text-[var(--text)]">{task.name}</span>
+                      </span>
+                      <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
+                        {kindTag ? `${kindTag} · ` : ''}
+                        {task.enabled ? (zh ? '已启用' : 'On') : zh ? '已关闭' : 'Off'}
+                      </span>
+                    </button>
+                  )
+                })}
 
                 {botAutomations.map((auto) => (
                   <button

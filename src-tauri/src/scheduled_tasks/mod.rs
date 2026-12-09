@@ -15,6 +15,7 @@ mod rule;
 mod store;
 pub mod tools;
 pub mod types;
+mod watch;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -53,6 +54,7 @@ pub struct ScheduledTasks {
     wake: tokio::sync::Notify,
     /// All in-flight runs, including replies already sending while another run queues.
     active_runs: Mutex<HashMap<String, ActiveRun>>,
+    file_watchers: watch::FileWatchRegistry,
 }
 
 pub(crate) struct Fire {
@@ -102,6 +104,7 @@ impl ScheduledTasks {
             runs_lock: Mutex::new(()),
             wake: tokio::sync::Notify::new(),
             active_runs: Mutex::new(HashMap::new()),
+            file_watchers: Default::default(),
         })
     }
 
@@ -305,7 +308,7 @@ impl ScheduledTasks {
                 .ok_or("定时任务不存在")?;
             if enabled && !task.enabled {
                 let next = rule::next_after(&task.schedule, now)?;
-                if next.is_none() && task.schedule != ScheduleRule::Webhook {
+                if next.is_none() && !task.schedule.is_event_driven() {
                     return Err("计划时间已过，请编辑任务选择新的时间".into());
                 }
                 task.status = TaskStatus::Active;
@@ -536,6 +539,45 @@ impl ScheduledTasks {
                 None
             }
         }
+    }
+
+    pub fn record_filter_skip(
+        &self,
+        task: &ScheduledTask,
+        trigger: RunTrigger,
+        reason: String,
+        now: i64,
+    ) -> Option<TaskRun> {
+        let mut tasks = self.lock_tasks();
+        let latest = tasks.iter_mut().find(|t| t.id == task.id)?;
+        if !same_execution(latest, task) || !latest.enabled {
+            return None;
+        }
+        let run = TaskRun {
+            id: new_run_id(),
+            task_id: task.id.clone(),
+            trigger,
+            scheduled_at: None,
+            status: RunStatus::Skipped,
+            skip_kind: Some(TaskSkipKind::Filter),
+            conversation_id: Some(task.conversation_id.clone()),
+            user_message_id: None,
+            assistant_message_id: None,
+            output_snapshot: None,
+            output_truncated: false,
+            precheck_result: None,
+            usage: None,
+            occurrence_count: 1,
+            last_occurrence_at: None,
+            error: Some(reason),
+            created_at: now,
+            started_at: None,
+            finished_at: Some(now),
+        };
+        let saved = self.persist_run(&run).ok()?;
+        latest.last_run_status = Some(RunStatus::Skipped);
+        let _ = self.store.save_tasks(&tasks);
+        Some(saved)
     }
 
     fn queue_run(
@@ -905,7 +947,7 @@ fn validate_input(input: &ScheduledTaskInput, now: i64) -> Result<ValidInput, St
     let schedule = normalize_schedule(input.schedule.clone(), now)?;
     let enabled = input.enabled.unwrap_or(true);
     let next_run_at = rule::next_after(&schedule, now)?;
-    if next_run_at.is_none() && enabled && schedule != ScheduleRule::Webhook {
+    if next_run_at.is_none() && enabled && !schedule.is_event_driven() {
         return Err("计划时间已过，请选择将来的时间".into());
     }
     if let Some(grace) = input.missed_run_grace_minutes {
@@ -1079,6 +1121,35 @@ fn normalize_schedule(schedule: ScheduleRule, now: i64) -> Result<ScheduleRule, 
         ScheduleRule::Cron { expr } => ScheduleRule::Cron {
             expr: expr.split_whitespace().collect::<Vec<_>>().join(" "),
         },
+        ScheduleRule::Webhook { filters } => ScheduleRule::Webhook {
+            filters: filters
+                .into_iter()
+                .map(|mut f| {
+                    f.source = f.source.trim().to_string();
+                    f
+                })
+                .collect(),
+        },
+        ScheduleRule::FileWatch {
+            path,
+            patterns,
+            debounce_seconds,
+            recursive,
+        } => {
+            let mut normalized_patterns = Vec::with_capacity(patterns.len());
+            for pat in patterns {
+                let trimmed = pat.trim().to_string();
+                if !trimmed.is_empty() && !normalized_patterns.contains(&trimmed) {
+                    normalized_patterns.push(trimmed);
+                }
+            }
+            ScheduleRule::FileWatch {
+                path: path.trim().to_string(),
+                patterns: normalized_patterns,
+                debounce_seconds,
+                recursive,
+            }
+        }
         other => other,
     })
 }
@@ -1105,6 +1176,7 @@ pub fn spawn_scheduler(app: AppHandle) {
             let notified = svc.wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            svc.file_watchers.reconcile(&app, &svc.list());
             let now = now_secs();
             let (fires, missed) = svc.claim_due(now);
             for run in &missed {
@@ -1140,6 +1212,15 @@ pub fn start_run(
     scheduled_at: Option<i64>,
 ) -> Result<TaskRun, String> {
     start_run_with_prompt(app, task, trigger, scheduled_at, None)
+}
+
+/// Records a folded webhook pre-wake filter skip without waking any model.
+pub fn record_webhook_filter_skip(app: &AppHandle, task: &ScheduledTask, reason: String) {
+    if let Some(saved) =
+        service(app).record_filter_skip(task, RunTrigger::Webhook, reason, now_secs())
+    {
+        emit_changed(app, &task.id, Some(&saved));
+    }
 }
 
 /// Like [`start_run`], allowing a webhook trigger to supply a framed per-delivery prompt
@@ -1494,7 +1575,7 @@ async fn execute(
         return ExecuteOutcome::Cancelled;
     }
     let mut precheck_result = None;
-    if trigger == RunTrigger::Schedule {
+    if matches!(trigger, RunTrigger::Schedule | RunTrigger::FileWatch) {
         if let Some(precheck) = task.precheck.as_ref() {
             let cwd = resolve_precheck_cwd(app, &task.conversation_id);
             match run_precheck(app, precheck, cwd, &mut cancelled).await {
@@ -1739,6 +1820,7 @@ mod tests {
         let runs: Vec<_> = [
             RunTrigger::Schedule,
             RunTrigger::Webhook,
+            RunTrigger::FileWatch,
             RunTrigger::Manual,
         ]
         .into_iter()
@@ -1840,7 +1922,7 @@ mod tests {
 
     #[test]
     fn user_authored_schedules_keep_path_and_cli_prompts() {
-        let mut draft = input(ScheduleRule::Webhook);
+        let mut draft = input(ScheduleRule::webhook());
         for prompt in ["/var/log/app.log 里今天有哪些错误？", "请执行 /review"] {
             draft.prompt = prompt.into();
             assert_eq!(validate_input(&draft, 1_000).unwrap().prompt, prompt);
@@ -2369,5 +2451,51 @@ mod tests {
         let after_delete = svc.get(&task.id).unwrap();
         assert_eq!(after_delete.usage_summary.total_tokens, 0);
         assert_eq!(after_delete.usage_summary.priced_runs, 0);
+    }
+
+    #[test]
+    fn consecutive_webhook_filter_skips_fold_into_single_zero_token_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path());
+        let task = svc
+            .save(
+                input(ScheduleRule::Webhook {
+                    filters: vec![types::WebhookFilter {
+                        source: "body.action".into(),
+                        op: types::WebhookFilterOp::Equals,
+                        value: "opened".into(),
+                    }],
+                }),
+                TaskSource::User,
+                1_000,
+            )
+            .unwrap();
+        let first = svc
+            .record_filter_skip(
+                &task,
+                RunTrigger::Webhook,
+                "Webhook 前置过滤未命中（body.action），本次静默跳过".into(),
+                1_010,
+            )
+            .unwrap();
+        assert_eq!(first.occurrence_count, 1);
+        assert_eq!(first.skip_kind, Some(TaskSkipKind::Filter));
+
+        let second = svc
+            .record_filter_skip(
+                &task,
+                RunTrigger::Webhook,
+                "Webhook 前置过滤未命中（body.action），本次静默跳过".into(),
+                1_025,
+            )
+            .unwrap();
+        assert_eq!(second.id, first.id);
+        assert_eq!(second.occurrence_count, 2);
+        assert_eq!(second.last_occurrence_at, Some(1_025));
+
+        let runs = svc.runs(&task.id).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].occurrence_count, 2);
+        assert_eq!(svc.get(&task.id).unwrap().run_count, 0);
     }
 }

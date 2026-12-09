@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { i18n } from '../../components/i18n'
-import { formatCountdownUntil, formatScheduleTime, scheduleSummary } from './scheduleSummary'
+import {
+  formatCountdownUntil,
+  formatScheduleTime,
+  isEventDrivenSchedule,
+  runStatusLabel,
+  runTriggerLabel,
+  scheduleSummary,
+} from './scheduleSummary'
 
 describe('scheduleSummary', () => {
   it('renders daily times with leading zeroes and the selected language', () => {
@@ -52,5 +59,30 @@ describe('scheduleSummary', () => {
     expect(formatCountdownUntil(now + 7 * 3600 + 32 * 60, 'en', now)).toBe('in 7h 32m')
     expect(formatCountdownUntil(now + 2 * 86400 + 3 * 3600, 'zh', now)).toBe('2 天 3 小时后')
     expect(formatCountdownUntil(now + 2 * 86400, 'en', now)).toBe('in 2d')
+  })
+  it('summarizes event-driven fileWatch and filtered webhook rules and skip/trigger labels', () => {
+    const watchRule = {
+      kind: 'fileWatch' as const,
+      path: 'inbox',
+      patterns: ['*.csv', '*.xlsx', '*.pdf'],
+      debounceSeconds: 3,
+      recursive: true,
+    }
+    expect(isEventDrivenSchedule(watchRule)).toBe(true)
+    expect(scheduleSummary(watchRule, i18n.zh, 'zh')).toBe('文件变更 · inbox (*.csv, *.xlsx, …)')
+    expect(scheduleSummary(watchRule, i18n.en, 'en')).toBe('File change · inbox (*.csv, *.xlsx, …)')
+
+    const filteredWebhook = {
+      kind: 'webhook' as const,
+      filters: [{ source: 'body.action', op: 'equals' as const, value: 'opened' }],
+    }
+    expect(isEventDrivenSchedule(filteredWebhook)).toBe(true)
+    expect(scheduleSummary(filteredWebhook, i18n.zh, 'zh')).toBe('Webhook · 1 条过滤')
+    expect(scheduleSummary(filteredWebhook, i18n.en, 'en')).toBe('Webhook · 1 filter')
+
+    expect(runStatusLabel('skipped', 'filter', i18n.zh)).toBe('过滤跳过')
+    expect(runStatusLabel('skipped', 'filter', i18n.en)).toBe('Filtered out')
+    expect(runTriggerLabel('fileWatch', i18n.zh)).toBe('文件变更')
+    expect(runTriggerLabel('fileWatch', i18n.en)).toBe('File change')
   })
 })

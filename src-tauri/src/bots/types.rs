@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::chat::types::AgentRuntimeConfig;
-use crate::scheduled_tasks::types::ScheduleRule;
+use crate::scheduled_tasks::types::{ScheduleRule, TaskPrecheck};
 
 pub const BOT_KICKOFF_PREFIX: &str = "[Kivio Bot: first-run setup]";
 
@@ -319,6 +319,8 @@ pub struct BotTemplateSchedule {
     pub what_label: String,
     pub schedule: ScheduleRule,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precheck: Option<TaskPrecheck>,
 }
 
 #[derive(Debug, Clone, Serialize)]

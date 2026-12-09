@@ -8,6 +8,7 @@ import {
   Copy,
   Eye,
   Filter,
+  FolderSearch,
   History,
   Link2,
   MessageSquarePlus,
@@ -51,6 +52,7 @@ import {
   formatScheduleTime,
   friendlyScheduleTime,
   getRememberedWebhookUrl,
+  isEventDrivenSchedule,
   runStatusLabel,
   runStatusTone,
   scheduleSummary,
@@ -655,7 +657,13 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
               ) : (
                 <ul className="kv-task-list">
                   {visibleTasks.map(task => {
-                    const Icon = task.status === 'completed' ? CalendarCheck : task.schedule.kind === 'webhook' ? Link2 : Clock
+                    const Icon = task.status === 'completed'
+                      ? CalendarCheck
+                      : task.schedule.kind === 'webhook'
+                        ? Link2
+                        : task.schedule.kind === 'fileWatch'
+                          ? FolderSearch
+                          : Clock
                     const live = liveRuns.get(task.id)
                     const running = live?.status === 'running' || live?.status === 'queued' ? live : null
                     const destination = destinations[task.conversationId]
@@ -663,7 +671,7 @@ export function ScheduledTasksCenter({ onOpenConversation, onCreateByChat, rende
                       ? findBotById(bots, destination.botId)
                       : bots.find(item => item.homeConversationId === task.conversationId)
                     const rule = scheduleSummary(task.schedule, t, lang)
-                    const hasClockTime = task.schedule.kind !== 'interval' && task.schedule.kind !== 'webhook'
+                    const hasClockTime = task.schedule.kind !== 'interval' && !isEventDrivenSchedule(task.schedule)
                     const tz = hasClockTime ? scheduleTimezone(task.schedule.kind === 'once' ? task.schedule.at : task.nextRunAt) : ''
                     const nowSec = Math.floor(nowMs / 1000)
                     const nowDate = new Date(nowMs)

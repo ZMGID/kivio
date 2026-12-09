@@ -21,7 +21,10 @@ use crate::{
     },
     scheduled_tasks::{
         self,
-        types::{RunTrigger, ScheduledTask, WebhookStatusInfo},
+        types::{
+            RunTrigger, ScheduleRule, ScheduledTask, WebhookFilter, WebhookFilterOp,
+            WebhookStatusInfo,
+        },
     },
 };
 
@@ -60,7 +63,7 @@ mod tests {
                     .await
                     .unwrap();
                 let grant = crate::chat::orchestration::credential_grant(app, source).unwrap();
-                let rule = scheduled_tasks::types::ScheduleRule::Webhook;
+                let rule = scheduled_tasks::types::ScheduleRule::webhook();
                 let scheduled = scheduled_tasks::service(app)
                     .save(
                         scheduled_tasks::types::ScheduledTaskInput {
@@ -358,12 +361,6 @@ impl Webhooks {
             let Some(binding) = hooks.get(&key) else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            if binding
-                .last
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
-            {
-                return StatusCode::TOO_MANY_REQUESTS.into_response();
-            }
             binding.clone()
         };
         let Ok(current) = resolve_binding_task(&binding) else {
@@ -371,6 +368,32 @@ impl Webhooks {
         };
         if current.revision != binding.revision {
             return StatusCode::GONE.into_response();
+        }
+        let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
+        let req_ctx = WebhookPayloadContext {
+            method,
+            // 路由路径本身就是凭据（`/hooks/schedule/<token>`）：与 query / header 一样脱敏，
+            // 否则 `{{request}}` 会把可重放的 token 写进用户消息、对话历史与模型供应商。
+            path: redacted_request_path(&path),
+            query,
+            headers,
+            body_text,
+        };
+        // Pre-wake filters run BEFORE touching the 60s cooldown or waking the LLM, so filtered
+        // background noise spends 0 tokens and never blocks an upcoming real event with 429.
+        if let ScheduleRule::Webhook { ref filters } = current.schedule {
+            if let Err(failed_source) = evaluate_webhook_filters(filters, &req_ctx) {
+                scheduled_tasks::record_webhook_filter_skip(
+                    &binding.app,
+                    &current,
+                    format!("Webhook 前置过滤未命中（{failed_source}），本次静默跳过"),
+                );
+                return (
+                    StatusCode::ACCEPTED,
+                    Json(json!({"skipped": "filter_mismatch", "filter": failed_source})),
+                )
+                    .into_response();
+            }
         }
         {
             let mut hooks = self.0.lock();
@@ -388,16 +411,6 @@ impl Webhooks {
             }
             live.last = Some(Instant::now());
         }
-        let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
-        let req_ctx = WebhookPayloadContext {
-            method,
-            // 路由路径本身就是凭据（`/hooks/schedule/<token>`）：与 query / header 一样脱敏，
-            // 否则 `{{request}}` 会把可重放的 token 写进用户消息、对话历史与模型供应商。
-            path: redacted_request_path(&path),
-            query,
-            headers,
-            body_text,
-        };
         let frame_id = &uuid::Uuid::new_v4().simple().to_string()[..12];
         let prompt_override = render_webhook_prompt(&current.prompt, &req_ctx, frame_id);
         match scheduled_tasks::start_run_with_prompt(
@@ -663,6 +676,36 @@ fn render_webhook_prompt(
     Some(output)
 }
 
+/// Evaluates all pre-wake webhook filters (logical AND). Returns `Err(source)` on the first mismatch.
+fn evaluate_webhook_filters<'a>(
+    filters: &'a [WebhookFilter],
+    ctx: &WebhookPayloadContext,
+) -> Result<(), &'a str> {
+    if filters.is_empty() {
+        return Ok(());
+    }
+    let parsed_body = parse_body_value(ctx);
+    for filter in filters {
+        let expr = filter.source.trim();
+        let actual = resolve_webhook_expression(expr, ctx, parsed_body.as_ref()).flatten();
+        let matched = match filter.op {
+            WebhookFilterOp::Exists => actual.as_deref().is_some_and(|v| !v.is_empty()),
+            WebhookFilterOp::Equals => actual.as_deref() == Some(filter.value.as_str()),
+            WebhookFilterOp::NotEquals => actual.as_deref() != Some(filter.value.as_str()),
+            WebhookFilterOp::Contains => actual
+                .as_deref()
+                .is_some_and(|v| v.contains(filter.value.as_str())),
+            WebhookFilterOp::StartsWith => actual
+                .as_deref()
+                .is_some_and(|v| v.starts_with(filter.value.as_str())),
+        };
+        if !matched {
+            return Err(expr);
+        }
+    }
+    Ok(())
+}
+
 /// Returns `Some(Some(text))` when recognized and present, `Some(None)` when recognized
 /// root (`body`/`headers`/`query`/`request`) but missing, or `None` when not a webhook expression.
 fn resolve_webhook_expression(
@@ -788,5 +831,52 @@ mod template_tests {
         // 其他路径原样保留，方便模型理解请求形状。
         assert_eq!(redacted_request_path("/other"), "/other");
         assert_eq!(redacted_request_path(PREFIX), PREFIX);
+    }
+
+    #[test]
+    fn pre_wake_filters_match_headers_query_and_json_paths() {
+        let ctx = sample_ctx();
+        let passing = vec![
+            WebhookFilter {
+                source: "headers.x-github-event".into(),
+                op: WebhookFilterOp::Equals,
+                value: "pull_request".into(),
+            },
+            WebhookFilter {
+                source: "body.action".into(),
+                op: WebhookFilterOp::Equals,
+                value: "opened".into(),
+            },
+            WebhookFilter {
+                source: "body.pull_request.title".into(),
+                op: WebhookFilterOp::StartsWith,
+                value: "Fix".into(),
+            },
+            WebhookFilter {
+                source: "query.repo".into(),
+                op: WebhookFilterOp::Contains,
+                value: "kiv".into(),
+            },
+            WebhookFilter {
+                source: "body.pull_request.title".into(),
+                op: WebhookFilterOp::Exists,
+                value: String::new(),
+            },
+        ];
+        assert_eq!(evaluate_webhook_filters(&passing, &ctx), Ok(()));
+
+        let failing = vec![
+            WebhookFilter {
+                source: "headers.x-github-event".into(),
+                op: WebhookFilterOp::Equals,
+                value: "pull_request".into(),
+            },
+            WebhookFilter {
+                source: "body.action".into(),
+                op: WebhookFilterOp::Equals,
+                value: "closed".into(),
+            },
+        ];
+        assert_eq!(evaluate_webhook_filters(&failing, &ctx), Err("body.action"));
     }
 }

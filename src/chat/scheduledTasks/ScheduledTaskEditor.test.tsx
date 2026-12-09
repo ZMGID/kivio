@@ -7,6 +7,7 @@ import type { DetectedExternalAgent, ExternalAgentModels } from '../../api/exter
 import { chatApi } from '../api'
 import { ScheduledTaskEditor } from './ScheduledTaskEditor'
 
+vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }))
 vi.mock('../../api/tauri', () => ({ api: {
   scheduledTaskPreview: vi.fn(), scheduledTaskSave: vi.fn(), scheduledTaskRunNow: vi.fn(),
   scheduledTaskRuns: vi.fn(), onScheduledTasksChanged: vi.fn(),
@@ -328,6 +329,39 @@ describe('ScheduledTaskEditor', () => {
       schedule: { kind: 'webhook' },
       precheck: null,
       target: { kind: 'newConversation' },
+    })))
+  })
+
+  it('configures event-driven fileWatch triggers and webhook pre-wake filters', async () => {
+    vi.mocked(api.scheduledTaskPreview).mockResolvedValue([])
+    render(<ScheduledTaskEditor task={task} onClose={() => undefined} onSaved={() => undefined} />)
+
+    fireEvent.click(screen.getByRole('button', { name: '文件变更' }))
+    fireEvent.change(screen.getByRole('textbox', { name: '监听文件或目录' }), { target: { value: 'inbox/reports' } })
+    fireEvent.change(screen.getByRole('textbox', { name: '文件名匹配过滤（可选）' }), { target: { value: '*.csv, *.xlsx' } })
+    expect(screen.queryByRole('button', { name: '漏跑宽限期' })).not.toBeInTheDocument()
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(api.scheduledTaskSave).toHaveBeenCalledWith(expect.objectContaining({
+      schedule: {
+        kind: 'fileWatch',
+        path: 'inbox/reports',
+        patterns: ['*.csv', '*.xlsx'],
+        debounceSeconds: 3,
+        recursive: true,
+      },
+    })))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Webhook' }))
+    fireEvent.click(screen.getByRole('button', { name: '添加过滤条件' }))
+    fireEvent.change(screen.getByPlaceholderText('匹配值，如 opened'), { target: { value: 'opened' } })
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(api.scheduledTaskSave).toHaveBeenCalledWith(expect.objectContaining({
+      schedule: {
+        kind: 'webhook',
+        filters: [{ source: 'body.action', op: 'equals', value: 'opened' }],
+      },
     })))
   })
 })

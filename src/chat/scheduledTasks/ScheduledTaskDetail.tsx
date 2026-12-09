@@ -41,10 +41,12 @@ import {
   formatTokensCompact,
   friendlyScheduleTime,
   getRememberedWebhookUrl,
+  isEventDrivenSchedule,
   rememberWebhookUrl,
   runListedAt,
   runStatusLabel,
   runStatusTone,
+  runTriggerLabel,
   scheduleSummary,
   scheduleTimezone,
 } from './scheduleSummary'
@@ -277,7 +279,7 @@ export function ScheduledTaskDetail({
     : `${formatTokensCompact(usage!.totalTokens)} tokens · ${usage!.knownRuns}/${Math.max(task.runCount, mergedRuns.length)} ${lang === 'zh' ? '次有记录' : 'runs'}`
 
   const ruleText = scheduleSummary(task.schedule, t, lang)
-  const hasClockTime = task.schedule.kind !== 'interval' && task.schedule.kind !== 'webhook'
+  const hasClockTime = task.schedule.kind !== 'interval' && !isEventDrivenSchedule(task.schedule)
   const tzText = hasClockTime ? scheduleTimezone(task.schedule.kind === 'once' ? task.schedule.at : task.nextRunAt) : ''
 
   const nextPrimary = task.status === 'completed'
@@ -286,7 +288,9 @@ export function ScheduledTaskDetail({
       ? t.chatSchedulesDisabled
       : task.schedule.kind === 'webhook'
         ? 'Webhook'
-        : formatRelativeScheduleTime(task.nextRunAt, lang)
+        : task.schedule.kind === 'fileWatch'
+          ? t.chatSchedulesFileWatch
+          : formatRelativeScheduleTime(task.nextRunAt, lang)
   const nextDetail = task.enabled && task.status === 'active' && task.nextRunAt !== null
     ? `${friendlyScheduleTime(task.nextRunAt, t, lang)} · ${formatScheduleTime(task.nextRunAt, lang)}`
     : null
@@ -295,11 +299,7 @@ export function ScheduledTaskDetail({
     const duration = selectedRun.startedAt !== null && selectedRun.finishedAt !== null
       ? Math.max(0, selectedRun.finishedAt - selectedRun.startedAt)
       : null
-    const triggerLabel = selectedRun.trigger === 'webhook'
-      ? 'Webhook'
-      : selectedRun.trigger === 'manual'
-        ? t.chatSchedulesTriggerManual
-        : t.chatSchedulesTriggerSchedule
+    const triggerLabel = runTriggerLabel(selectedRun.trigger, t)
     const runIsLive = selectedRun.status === 'queued' || selectedRun.status === 'running'
     const runUsage = selectedRun.usage
     const runTokens = runUsage?.totalTokens ?? (runUsage?.inputTokens != null && runUsage?.outputTokens != null ? runUsage.inputTokens + runUsage.outputTokens : null)
@@ -618,7 +618,30 @@ export function ScheduledTaskDetail({
                   <dl className="kv-task-dl">
                     <dt>{t.chatSchedulesSchedule}</dt>
                     <dd>{ruleText}{tzText ? ` ${tzText}` : ''}</dd>
-                    {task.schedule.kind !== 'webhook' && (
+                    {task.schedule.kind === 'fileWatch' && (
+                      <>
+                        <dt>{t.chatSchedulesFileWatchDebounce}</dt>
+                        <dd>
+                          {formatPrecheckTimeout(task.schedule.debounceSeconds ?? 3, lang)}
+                          {(task.schedule.recursive ?? true) ? ` · ${t.chatSchedulesFileWatchRecursive}` : ''}
+                        </dd>
+                      </>
+                    )}
+                    {task.schedule.kind === 'webhook' && (task.schedule.filters?.length ?? 0) > 0 && (
+                      <>
+                        <dt>{t.chatSchedulesWebhookFiltersLabel}</dt>
+                        <dd>
+                          <span className="flex flex-col gap-1">
+                            {(task.schedule.filters ?? []).map((flt, idx) => (
+                              <code key={idx} className="text-xs">
+                                {flt.source} {flt.op}{flt.op !== 'exists' ? ` "${flt.value ?? ''}"` : ''}
+                              </code>
+                            ))}
+                          </span>
+                        </dd>
+                      </>
+                    )}
+                    {!isEventDrivenSchedule(task.schedule) && (
                       <>
                         <dt>{t.chatSchedulesGraceLabel}</dt>
                         <dd>{formatGraceMinutes(task.missedRunGraceMinutes, t, lang)}</dd>

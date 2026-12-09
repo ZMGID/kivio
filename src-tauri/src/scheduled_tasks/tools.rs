@@ -15,12 +15,12 @@ use crate::state::AppState;
 
 use super::types::{
     RunTrigger, ScheduleRule, ScheduledTask, ScheduledTaskInput, TaskPrecheck, TaskRun, TaskSource,
-    TaskTarget,
+    TaskTarget, WebhookFilter, WebhookFilterOp, DEFAULT_FILE_WATCH_DEBOUNCE_SECS,
 };
 use super::{emit_changed, now_secs, service, start_run, TASK_NOT_BOUND};
 
 pub const TOOL_NAME: &str = "schedule";
-pub(crate) const CLI_INSTRUCTIONS: &str = "For a user's request to schedule future or recurring work in this chat, use Kivio-server's tool_search with query `schedule`, then tool_call with name `schedule` and arguments containing action `create`, the timing and a self-contained prompt. For a daily request without a time, omit time to use 09:00 local. When asked only to schedule, leave the work for the scheduled turn. Confirm creation and the next local run time from the tool result. Read-only, delegated and scheduled turns may only list tasks.";
+pub(crate) const CLI_INSTRUCTIONS: &str = "For a user's request to schedule future/recurring work or event-driven wakeups in this chat, use Kivio-server's tool_search with query `schedule`, then tool_call with name `schedule` and arguments containing action `create`, the trigger (`schedule`) and a self-contained prompt. Prefer event-driven triggers over blind polling: use `kind: \"fileWatch\"` for local file/folder changes, `kind: \"webhook\"` (with optional `filters`) for external callbacks, or attach a `precheck` shell gate on recurring timers so unchanged runs skip at zero token cost. For a daily request without a time, omit time to use 09:00 local. When asked only to schedule, leave the work for the triggered turn. Confirm creation and the next local run time (or event trigger summary) from the tool result. Read-only, delegated and scheduled turns may only list tasks.";
 
 /// Appends the tools unless this conversation is itself running a scheduled
 /// prompt (a scheduled turn must not reschedule itself).
@@ -34,9 +34,13 @@ pub fn append_tools(app: &AppHandle, conversation_id: &str, tools: &mut Vec<Chat
 fn schedule_schema() -> Value {
     json!({
         "type": "object",
-        "description": "When to run. Times are the user's local time.",
+        "description": "When to wake this conversation. Prefer event-driven `fileWatch` or filtered `webhook` (or attach `precheck` to timers) instead of blind recurring polling. Calendar times use the user's local time.",
         "properties": {
-            "kind": { "type": "string", "enum": ["once", "interval", "daily", "weekly", "monthly", "yearly", "cron","webhook"],"description":"A webhook-only task has no timer. Use kivio_schedule_webhook to enable its POST URL." },
+            "kind": {
+                "type": "string",
+                "enum": ["once", "interval", "daily", "weekly", "monthly", "yearly", "cron", "webhook", "fileWatch"],
+                "description": "`fileWatch` wakes directly on OS file/folder changes with zero polling. `webhook` wakes on HTTP POST (use `kivio_schedule_webhook` to issue its URL; add `filters` to ignore noise at zero token cost)."
+            },
             "at": { "type": "string", "description": "once: local date-time `YYYY-MM-DD HH:MM`." },
             "minutes": { "type": "integer", "minimum": 1, "description": "interval: every N minutes." },
             "time": { "type": "string", "description": "daily/weekly/monthly/yearly: local time `HH:MM`. Daily defaults to 09:00 when omitted." },
@@ -44,7 +48,24 @@ fn schedule_schema() -> Value {
             "days": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 31 }, "description": "monthly: days of month; months without that day are skipped." },
             "month": { "type": "integer", "minimum": 1, "maximum": 12, "description": "yearly: month." },
             "day": { "type": "integer", "minimum": 1, "maximum": 31, "description": "yearly: day of month." },
-            "expr": { "type": "string", "description": "cron: five fields `minute hour day-of-month month day-of-week`." }
+            "expr": { "type": "string", "description": "cron: five fields `minute hour day-of-month month day-of-week`." },
+            "path": { "type": "string", "description": "fileWatch: file or directory path to watch (relative paths resolve against the conversation/Bot directory)." },
+            "patterns": { "type": "array", "items": { "type": "string" }, "description": "fileWatch: optional filename/glob filters (e.g. `[\"*.pdf\", \"*.csv\"]`). Empty matches all non-ignored files." },
+            "debounce_seconds": { "type": "integer", "minimum": 1, "maximum": 300, "description": "fileWatch: quiet window in seconds before waking so burst writes coalesce (default 3)." },
+            "recursive": { "type": "boolean", "description": "fileWatch: watch subdirectories recursively (default true)." },
+            "filters": {
+                "type": "array",
+                "description": "webhook: pre-wake filters (all must match before waking the model or consuming rate limit).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source": { "type": "string", "description": "`body`, `body.<json.path>`, `headers.<name>`, or `query.<name>`." },
+                        "op": { "type": "string", "enum": ["equals", "notEquals", "contains", "startsWith", "exists"] },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["source", "op"]
+                }
+            }
         },
         "required": ["kind"]
     })
@@ -53,7 +74,7 @@ fn schedule_schema() -> Value {
 pub fn tool_definition() -> ChatToolDefinition {
     ChatToolDefinition {
         id: "native__schedule".into(), name: TOOL_NAME.into(),
-        description: "Schedule future or recurring work and reminders (定时任务) in this conversation. create saves a self-contained prompt and schedule or delay_minutes. When asked only to schedule, leave the work for the scheduled turn and report the returned nextRunAt. list shows this conversation's tasks. update/delete/run_now need id. update patches fields, enabled=false pauses. run_now queues one run without changing the schedule. delete removes run history.".into(),
+        description: "Schedule future/recurring tasks or event-driven direct wakeups (定时与事件唤醒任务) in this conversation. Prefer event-driven `fileWatch` (OS file/folder change wakeup), `webhook` with `filters`, or timers gated by `precheck` (exit 0 wakes AI, non-zero skips at zero token cost) instead of empty polling loops. create saves a self-contained prompt and schedule or delay_minutes. list shows this conversation's tasks. update/delete/run_now need id.".into(),
         source: "native".into(), server_id: None, server_name: Some("Kivio".into()),
         input_schema: json!({
             "type":"object", "properties": {
@@ -78,6 +99,25 @@ pub fn tool_definition() -> ChatToolDefinition {
     }
 }
 
+#[derive(Deserialize)]
+struct WebhookFilterArgs {
+    source: String,
+    op: String,
+    #[serde(default)]
+    value: String,
+}
+
+fn parse_webhook_filter_op(raw: &str) -> Result<WebhookFilterOp, String> {
+    match raw.trim() {
+        "equals" | "eq" => Ok(WebhookFilterOp::Equals),
+        "notEquals" | "not_equals" | "neq" => Ok(WebhookFilterOp::NotEquals),
+        "contains" => Ok(WebhookFilterOp::Contains),
+        "startsWith" | "starts_with" => Ok(WebhookFilterOp::StartsWith),
+        "exists" => Ok(WebhookFilterOp::Exists),
+        other => Err(format!("未知的过滤操作符：{other}")),
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct ScheduleArgs {
     kind: String,
@@ -92,6 +132,16 @@ struct ScheduleArgs {
     month: Option<u8>,
     #[serde(default)]
     day: Option<u8>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    patterns: Option<Vec<String>>,
+    #[serde(default, alias = "debounceSeconds")]
+    debounce_seconds: Option<u32>,
+    #[serde(default)]
+    recursive: Option<bool>,
+    #[serde(default)]
+    filters: Option<Vec<WebhookFilterArgs>>,
 }
 
 #[derive(Deserialize)]
@@ -401,7 +451,25 @@ fn rule_from_args(args: ScheduleArgs) -> Result<ScheduleRule, String> {
                 minute,
             })
         }
-        "webhook" => Ok(ScheduleRule::Webhook),
+        "webhook" => {
+            let mut filters = Vec::new();
+            for item in args.filters.unwrap_or_default() {
+                filters.push(WebhookFilter {
+                    source: item.source,
+                    op: parse_webhook_filter_op(&item.op)?,
+                    value: item.value,
+                });
+            }
+            Ok(ScheduleRule::Webhook { filters })
+        }
+        "fileWatch" | "file_watch" => Ok(ScheduleRule::FileWatch {
+            path: args.path.ok_or("fileWatch 需要 path")?,
+            patterns: args.patterns.unwrap_or_default(),
+            debounce_seconds: args
+                .debounce_seconds
+                .unwrap_or(DEFAULT_FILE_WATCH_DEBOUNCE_SECS),
+            recursive: args.recursive.unwrap_or(true),
+        }),
         "cron" => Ok(ScheduleRule::Cron {
             expr: args.expr.ok_or("cron 需要 expr")?,
         }),
@@ -748,6 +816,63 @@ mod tests {
                 weekdays: vec![1, 5],
                 hour: 8,
                 minute: 30
+            }
+        );
+    }
+
+    #[test]
+    fn event_driven_file_watch_and_filtered_webhook_args_map_to_rules() {
+        let watch_rule = rule_from_args(ScheduleArgs {
+            kind: "fileWatch".into(),
+            path: Some("inbox".into()),
+            patterns: Some(vec!["*.csv".into(), "*.xlsx".into()]),
+            debounce_seconds: Some(5),
+            recursive: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            watch_rule,
+            ScheduleRule::FileWatch {
+                path: "inbox".into(),
+                patterns: vec!["*.csv".into(), "*.xlsx".into()],
+                debounce_seconds: 5,
+                recursive: false,
+            }
+        );
+
+        let webhook_rule = rule_from_args(ScheduleArgs {
+            kind: "webhook".into(),
+            filters: Some(vec![
+                WebhookFilterArgs {
+                    source: "headers.x-github-event".into(),
+                    op: "equals".into(),
+                    value: "pull_request".into(),
+                },
+                WebhookFilterArgs {
+                    source: "body.action".into(),
+                    op: "not_equals".into(),
+                    value: "closed".into(),
+                },
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            webhook_rule,
+            ScheduleRule::Webhook {
+                filters: vec![
+                    WebhookFilter {
+                        source: "headers.x-github-event".into(),
+                        op: WebhookFilterOp::Equals,
+                        value: "pull_request".into(),
+                    },
+                    WebhookFilter {
+                        source: "body.action".into(),
+                        op: WebhookFilterOp::NotEquals,
+                        value: "closed".into(),
+                    },
+                ],
             }
         );
     }

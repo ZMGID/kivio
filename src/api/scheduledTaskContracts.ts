@@ -1,7 +1,21 @@
 import type { AgentRuntimeConfig } from './externalCliSettings'
 
+export type WebhookFilterOp =
+  | 'equals'
+  | 'notEquals'
+  | 'contains'
+  | 'startsWith'
+  | 'exists'
+
+export interface WebhookFilter {
+  source: string
+  op: WebhookFilterOp
+  value?: string
+}
+
 export type ScheduleRule =
-  | { kind: 'webhook' }
+  | { kind: 'webhook'; filters?: WebhookFilter[] }
+  | { kind: 'fileWatch'; path: string; patterns?: string[]; debounceSeconds?: number; recursive?: boolean }
   | { kind: 'once'; at: number }
   | { kind: 'interval'; minutes: number; anchorAt?: number | null }
   | { kind: 'daily'; hour: number; minute: number }
@@ -35,7 +49,7 @@ export type ScheduledTaskRunStatus =
   | 'skipped'
   | 'interrupted'
 
-export type ScheduledTaskSkipKind = 'missed' | 'precheck' | 'duplicateQueued' | 'cancelled'
+export type ScheduledTaskSkipKind = 'missed' | 'precheck' | 'filter' | 'duplicateQueued' | 'cancelled'
 
 export interface ScheduledTaskPrecheckResult {
   command: string
@@ -93,7 +107,7 @@ export interface ScheduledTaskInput {
 export interface ScheduledTaskRun {
   id: string
   taskId: string
-  trigger: 'schedule' | 'manual' | 'webhook'
+  trigger: 'schedule' | 'manual' | 'webhook' | 'fileWatch'
   scheduledAt: number | null
   status: ScheduledTaskRunStatus
   skipKind?: ScheduledTaskSkipKind | null

@@ -7,13 +7,84 @@ use std::str::FromStr;
 use chrono::{DateTime, Datelike, Duration, Local, LocalResult, NaiveTime, TimeZone};
 use croner::Cron;
 
-use super::types::ScheduleRule;
+use super::types::{
+    ScheduleRule, WebhookFilter, WebhookFilterOp, MAX_FILE_WATCH_DEBOUNCE_SECS,
+    MAX_FILE_WATCH_PATTERNS, MAX_WEBHOOK_FILTERS,
+};
 
 pub const MAX_INTERVAL_MINUTES: u32 = 525_600;
 
+pub fn validate_webhook_filter_source(raw: &str) -> Result<(), String> {
+    let source = raw.trim();
+    if source.is_empty() {
+        return Err("请填写过滤字段（如 body.action 或 headers.x-github-event）".into());
+    }
+    if source == "body" {
+        return Ok(());
+    }
+    if let Some(rest) = source.strip_prefix("body.") {
+        if !rest.trim().is_empty() && !rest.split('.').any(|seg| seg.trim().is_empty()) {
+            return Ok(());
+        }
+    } else if let Some(rest) = source.strip_prefix("headers.") {
+        if !rest.trim().is_empty() {
+            return Ok(());
+        }
+    } else if let Some(rest) = source.strip_prefix("query.") {
+        if !rest.trim().is_empty() {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "过滤字段「{source}」无效，请使用 body、body.<路径>、headers.<名称> 或 query.<名称>"
+    ))
+}
+
+fn validate_webhook_filters(filters: &[WebhookFilter]) -> Result<(), String> {
+    if filters.len() > MAX_WEBHOOK_FILTERS {
+        return Err(format!("Webhook 过滤条件最多支持 {MAX_WEBHOOK_FILTERS} 条"));
+    }
+    for filter in filters {
+        validate_webhook_filter_source(&filter.source)?;
+        if matches!(
+            filter.op,
+            WebhookFilterOp::Contains | WebhookFilterOp::StartsWith
+        ) && filter.value.is_empty()
+        {
+            return Err("包含或前缀匹配的过滤值不能为空".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn validate(rule: &ScheduleRule) -> Result<(), String> {
     match rule {
-        ScheduleRule::Webhook | ScheduleRule::Once { .. } => Ok(()),
+        ScheduleRule::Once { .. } => Ok(()),
+        ScheduleRule::Webhook { filters } => validate_webhook_filters(filters),
+        ScheduleRule::FileWatch {
+            path,
+            patterns,
+            debounce_seconds,
+            ..
+        } => {
+            if path.trim().is_empty() {
+                return Err("请填写要监听的文件或目录路径".into());
+            }
+            if !(1..=MAX_FILE_WATCH_DEBOUNCE_SECS).contains(debounce_seconds) {
+                return Err(format!(
+                    "防抖等待时间须为 1 到 {MAX_FILE_WATCH_DEBOUNCE_SECS} 秒"
+                ));
+            }
+            if patterns.len() > MAX_FILE_WATCH_PATTERNS {
+                return Err(format!(
+                    "文件匹配规则最多支持 {MAX_FILE_WATCH_PATTERNS} 条"
+                ));
+            }
+            if patterns.iter().any(|p| p.trim().is_empty()) {
+                return Err("文件匹配规则不能为空字符串".into());
+            }
+            Ok(())
+        }
         ScheduleRule::Interval { minutes, .. } => {
             if (1..=MAX_INTERVAL_MINUTES).contains(minutes) {
                 Ok(())
@@ -72,7 +143,7 @@ fn next_after_in<Tz: TimeZone>(
     validate(rule)?;
     Ok(match rule {
         ScheduleRule::Once { at } => (*at > after).then_some(*at),
-        ScheduleRule::Webhook => None,
+        ScheduleRule::Webhook { .. } | ScheduleRule::FileWatch { .. } => None,
         ScheduleRule::Interval { minutes, anchor_at } => {
             let step = i64::from(*minutes) * 60;
             let anchor = anchor_at.unwrap_or(after + step);
@@ -391,5 +462,58 @@ mod tests {
             next_after_in(&rule, civil(&Berlin, 2024, 5, 31, 2, 30), &Berlin).unwrap(),
             Some(civil(&Berlin, 2024, 7, 31, 2, 30))
         );
+    }
+
+    #[test]
+    fn webhook_and_file_watch_rules_validate_and_preserve_legacy_json() {
+        let legacy: ScheduleRule = serde_json::from_str(r#"{"kind":"webhook"}"#).unwrap();
+        assert_eq!(legacy, ScheduleRule::webhook());
+        assert_eq!(
+            serde_json::to_string(&legacy).unwrap(),
+            r#"{"kind":"webhook"}"#
+        );
+        assert_eq!(next_after(&legacy, 1_000).unwrap(), None);
+
+        let filtered = ScheduleRule::Webhook {
+            filters: vec![WebhookFilter {
+                source: "body.action".into(),
+                op: WebhookFilterOp::Equals,
+                value: "opened".into(),
+            }],
+        };
+        assert!(validate(&filtered).is_ok());
+
+        let bad_filter = ScheduleRule::Webhook {
+            filters: vec![WebhookFilter {
+                source: "invalid_root.field".into(),
+                op: WebhookFilterOp::Equals,
+                value: "x".into(),
+            }],
+        };
+        assert!(validate(&bad_filter).is_err());
+
+        let watch = ScheduleRule::FileWatch {
+            path: "inbox".into(),
+            patterns: vec!["*.csv".into(), "*.pdf".into()],
+            debounce_seconds: 3,
+            recursive: true,
+        };
+        assert!(validate(&watch).is_ok());
+        assert_eq!(next_after(&watch, 1_000).unwrap(), None);
+
+        assert!(validate(&ScheduleRule::FileWatch {
+            path: "   ".into(),
+            patterns: vec![],
+            debounce_seconds: 3,
+            recursive: true,
+        })
+        .is_err());
+        assert!(validate(&ScheduleRule::FileWatch {
+            path: "inbox".into(),
+            patterns: vec![],
+            debounce_seconds: 0,
+            recursive: true,
+        })
+        .is_err());
     }
 }

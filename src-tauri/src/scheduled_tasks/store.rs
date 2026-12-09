@@ -167,15 +167,14 @@ fn write_unique_backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 fn can_fold_scheduled_skip(existing: &TaskRun, incoming: &TaskRun) -> bool {
     if existing.status != RunStatus::Skipped
         || incoming.status != RunStatus::Skipped
-        || existing.trigger != RunTrigger::Schedule
-        || incoming.trigger != RunTrigger::Schedule
+        || existing.trigger != incoming.trigger
         || existing.skip_kind != incoming.skip_kind
     {
         return false;
     }
-    match existing.skip_kind {
-        Some(TaskSkipKind::Missed) => true,
-        Some(TaskSkipKind::Precheck) => {
+    match (existing.trigger, existing.skip_kind) {
+        (RunTrigger::Schedule, Some(TaskSkipKind::Missed)) => true,
+        (RunTrigger::Schedule | RunTrigger::FileWatch, Some(TaskSkipKind::Precheck)) => {
             match (&existing.precheck_result, &incoming.precheck_result) {
                 (Some(a), Some(b)) => {
                     a.command == b.command
@@ -185,6 +184,7 @@ fn can_fold_scheduled_skip(existing: &TaskRun, incoming: &TaskRun) -> bool {
                 _ => existing.error == incoming.error,
             }
         }
+        (RunTrigger::Webhook, Some(TaskSkipKind::Filter)) => true,
         _ => false,
     }
 }

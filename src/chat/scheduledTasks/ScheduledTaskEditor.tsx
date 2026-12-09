@@ -1,8 +1,11 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { open } from '@tauri-apps/plugin-dialog'
 import {
   ArrowUpRight,
   CalendarClock,
   Check,
+  Filter,
+  FolderOpen,
   History,
   Info,
   LayoutTemplate,
@@ -19,8 +22,11 @@ import type {
   ScheduledTaskPrecheck,
   ScheduledTaskRun,
   ScheduledTaskTarget,
+  WebhookFilter,
+  WebhookFilterOp,
 } from '../../api/scheduledTaskContracts'
-import { Button } from '../../components/Button'
+import { notifyError } from '../../components/appNoticeStore'
+import { Button, IconButton } from '../../components/Button'
 import { confirmDialog } from '../../components/dialogQueue'
 import { useLang, useT } from '../../components/i18n'
 import { Input, SearchInput, Select, TextArea, Toggle } from '../../settings/public/controls'
@@ -33,20 +39,36 @@ import { ScheduleDialog } from './ScheduleDialog'
 import {
   buildScheduledTaskTemplates,
   clockTime,
+  FILE_WATCH_DEBOUNCE_OPTIONS,
   formatGraceMinutes,
   formatPrecheckTimeout,
   formatScheduleTime,
   friendlyScheduleTime,
   GRACE_MINUTE_OPTIONS,
+  isEventDrivenSchedule,
   PRECHECK_TIMEOUT_OPTIONS,
   runListedAt,
   runStatusLabel,
   runStatusTone,
+  runTriggerLabel,
   scheduledConversationCli,
   scheduleTimezone,
   weekdayLabels,
   type ScheduledTaskTemplate,
 } from './scheduleSummary'
+
+function parsePatternList(raw: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim()
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+  return out
+}
 
 function defaultSchedule(kind: ScheduledTaskSchedule['kind']): ScheduledTaskSchedule {
   switch (kind) {
@@ -57,6 +79,7 @@ function defaultSchedule(kind: ScheduledTaskSchedule['kind']): ScheduledTaskSche
     case 'monthly': return { kind, days: [1], hour: 9, minute: 0 }
     case 'yearly': return { kind, month: 1, day: 1, hour: 9, minute: 0 }
     case 'cron': return { kind, expr: '0 9 * * 1-5' }
+    case 'fileWatch': return { kind, path: 'inbox', patterns: [], debounceSeconds: 3, recursive: true }
     case 'webhook': return { kind }
   }
 }
@@ -201,7 +224,7 @@ function TaskHistory({ taskId, onOpenConversation }: { taskId: string; onOpenCon
                         {runStatusLabel(run.status, run.skipKind, t)}
                       </span>
                       <span className="kv-task-pill is-muted">
-                        {run.trigger === 'webhook' ? 'Webhook' : run.trigger === 'manual' ? t.chatSchedulesTriggerManual : t.chatSchedulesTriggerSchedule}
+                        {runTriggerLabel(run.trigger, t)}
                       </span>
                       {foldedCount > 1 && (
                         <span className="kv-task-pill is-muted">
@@ -286,6 +309,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
   const [name, setName] = useState(task?.name ?? template?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? template?.prompt ?? '')
   const [schedule, setSchedule] = useState<ScheduledTaskSchedule>(task?.schedule ?? template?.schedule ?? defaultSchedule('daily'))
+  const [fileWatchPatternsText, setFileWatchPatternsText] = useState(() => {
+    const initial = task?.schedule ?? template?.schedule
+    return initial?.kind === 'fileWatch' ? (initial.patterns ?? []).join(', ') : ''
+  })
   const [intervalUnit, setIntervalUnit] = useState(() => {
     const initial = task?.schedule ?? template?.schedule
     return initial?.kind === 'interval' && initial.minutes >= 60 && initial.minutes % 60 === 0 ? 'hours' : 'minutes'
@@ -357,6 +384,7 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     const next = scheduleDrafts.current[kind] ?? defaultSchedule(kind)
     setSchedule(next)
     if (next.kind === 'interval') setIntervalUnit(next.minutes >= 60 && next.minutes % 60 === 0 ? 'hours' : 'minutes')
+    if (next.kind === 'fileWatch') setFileWatchPatternsText((next.patterns ?? []).join(', '))
   }
   const templates = useMemo(() => buildScheduledTaskTemplates(t, lang), [t, lang])
   const applyTemplate = (item: ScheduledTaskTemplate) => {
@@ -365,6 +393,9 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     setSchedule(item.schedule)
     if (item.schedule.kind === 'interval') {
       setIntervalUnit(item.schedule.minutes >= 60 && item.schedule.minutes % 60 === 0 ? 'hours' : 'minutes')
+    }
+    if (item.schedule.kind === 'fileWatch') {
+      setFileWatchPatternsText((item.schedule.patterns ?? []).join(', '))
     }
     if (item.missedRunGraceMinutes !== undefined) {
       setMissedRunGraceMinutes(item.missedRunGraceMinutes)
@@ -469,8 +500,39 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     { kind: 'yearly', label: t.chatSchedulesYearly },
     { kind: 'interval', label: t.chatSchedulesInterval },
     { kind: 'cron', label: t.chatSchedulesCron },
+    { kind: 'fileWatch', label: t.chatSchedulesFileWatch },
     { kind: 'webhook', label: 'Webhook' },
   ]
+  const fileWatchDebounceOptions = useMemo(() => {
+    const current = schedule.kind === 'fileWatch' ? (schedule.debounceSeconds ?? 3) : 3
+    const values = new Set<number>(FILE_WATCH_DEBOUNCE_OPTIONS)
+    values.add(current)
+    return Array.from(values).sort((a, b) => a - b).map(seconds => ({
+      value: String(seconds),
+      label: formatPrecheckTimeout(seconds, lang),
+    }))
+  }, [schedule, lang])
+  const webhookFilterOpOptions = useMemo(() => ([
+    { value: 'equals', label: t.chatSchedulesWebhookFilterOpEquals },
+    { value: 'notEquals', label: t.chatSchedulesWebhookFilterOpNotEquals },
+    { value: 'contains', label: t.chatSchedulesWebhookFilterOpContains },
+    { value: 'startsWith', label: t.chatSchedulesWebhookFilterOpStartsWith },
+    { value: 'exists', label: t.chatSchedulesWebhookFilterOpExists },
+  ]), [t])
+  const pickWatchFolder = async () => {
+    try {
+      const selected = await open({ directory: true, multiple: false })
+      if (typeof selected === 'string' && selected.trim() && schedule.kind === 'fileWatch') {
+        setSchedule({ ...schedule, path: selected.trim() })
+      }
+    } catch (err) {
+      notifyError(String(err))
+    }
+  }
+  const updateWebhookFilters = (nextFilters: WebhookFilter[]) => {
+    if (schedule.kind !== 'webhook') return
+    setSchedule(nextFilters.length > 0 ? { kind: 'webhook', filters: nextFilters } : { kind: 'webhook' })
+  }
   const graceOptions = useMemo(() => {
     const values = new Set<number>(GRACE_MINUTE_OPTIONS)
     values.add(missedRunGraceMinutes)
@@ -619,6 +681,9 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
               {promptError && <p id={`${fieldId}-prompt-error`} className="kv-task-field-error" role="alert">{promptError}</p>}
               {schedule.kind === 'webhook' && (
                 <p className="kv-task-field-hint">{t.chatSchedulesWebhookHint}</p>
+              )}
+              {schedule.kind === 'fileWatch' && (
+                <p className="kv-task-field-hint">{t.chatSchedulesFileWatchPromptHint}</p>
               )}
             </div>
 
@@ -866,7 +931,151 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                     </div>
                   )}
 
-                  {schedule.kind !== 'webhook' && (
+                  {schedule.kind === 'fileWatch' && (
+                    <>
+                      <div className="kv-task-field">
+                        <label className="kv-task-field-label" htmlFor={`${fieldId}-watch-path`}>{t.chatSchedulesFileWatchPath}</label>
+                        <div className="flex items-center gap-2">
+                          <div className="min-w-0 flex-1">
+                            <Input
+                              id={`${fieldId}-watch-path`}
+                              mono
+                              value={schedule.path}
+                              onChange={path => setSchedule({ ...schedule, path })}
+                              placeholder={t.chatSchedulesFileWatchPathPlaceholder}
+                              aria-label={t.chatSchedulesFileWatchPath}
+                            />
+                          </div>
+                          <Button size="sm" variant="ghost" onClick={() => { void pickWatchFolder() }}>
+                            <FolderOpen size={13.5} strokeWidth={1.75} />
+                            {t.chatSchedulesFileWatchBrowse}
+                          </Button>
+                        </div>
+                        <p className="kv-task-field-hint">{t.chatSchedulesFileWatchPathHint}</p>
+                      </div>
+
+                      <div className="kv-task-field">
+                        <label className="kv-task-field-label" htmlFor={`${fieldId}-watch-patterns`}>{t.chatSchedulesFileWatchPatterns}</label>
+                        <Input
+                          id={`${fieldId}-watch-patterns`}
+                          mono
+                          value={fileWatchPatternsText}
+                          onChange={text => {
+                            setFileWatchPatternsText(text)
+                            const patterns = parsePatternList(text)
+                            setSchedule({ ...schedule, patterns: patterns.length > 0 ? patterns : undefined })
+                          }}
+                          placeholder={t.chatSchedulesFileWatchPatternsPlaceholder}
+                          aria-label={t.chatSchedulesFileWatchPatterns}
+                        />
+                        <p className="kv-task-field-hint">{t.chatSchedulesFileWatchPatternsHint}</p>
+                      </div>
+
+                      <div className="flex flex-wrap items-end justify-between gap-3">
+                        <div className="kv-task-field max-w-[168px]">
+                          <span className="kv-task-field-label">{t.chatSchedulesFileWatchDebounce}</span>
+                          <Select
+                            value={String(schedule.debounceSeconds ?? 3)}
+                            ariaLabel={t.chatSchedulesFileWatchDebounce}
+                            onChange={val => setSchedule({ ...schedule, debounceSeconds: Number(val) })}
+                            options={fileWatchDebounceOptions}
+                          />
+                        </div>
+                        <div className="flex items-center gap-2 pb-1">
+                          <span className="text-[12.5px] text-[var(--text)]">{t.chatSchedulesFileWatchRecursive}</span>
+                          <Toggle
+                            checked={schedule.recursive ?? true}
+                            ariaLabel={t.chatSchedulesFileWatchRecursive}
+                            onChange={recursive => setSchedule({ ...schedule, recursive })}
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {schedule.kind === 'webhook' && (
+                    <div className="kv-task-field">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="kv-task-field-label flex items-center gap-1.5">
+                          <Filter size={12} strokeWidth={1.75} aria-hidden="true" />
+                          {t.chatSchedulesWebhookFiltersLabel}
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={(schedule.filters?.length ?? 0) >= 16}
+                          onClick={() => updateWebhookFilters([
+                            ...(schedule.filters ?? []),
+                            { source: 'body.action', op: 'equals', value: '' },
+                          ])}
+                        >
+                          <Plus size={13} strokeWidth={1.8} />
+                          {t.chatSchedulesWebhookFilterAdd}
+                        </Button>
+                      </div>
+                      {(schedule.filters?.length ?? 0) > 0 && (
+                        <div className="flex flex-col gap-2">
+                          {(schedule.filters ?? []).map((flt, idx) => (
+                            <div key={idx} className="flex flex-wrap items-center gap-1.5">
+                              <div className="min-w-[130px] flex-1">
+                                <Input
+                                  mono
+                                  value={flt.source}
+                                  aria-label={`${t.chatSchedulesWebhookFiltersLabel} ${idx + 1}`}
+                                  placeholder={t.chatSchedulesWebhookFilterSourcePlaceholder}
+                                  onChange={source => {
+                                    const next = [...(schedule.filters ?? [])]
+                                    next[idx] = { ...flt, source }
+                                    updateWebhookFilters(next)
+                                  }}
+                                />
+                              </div>
+                              <div className="w-[108px] shrink-0">
+                                <Select
+                                  value={flt.op}
+                                  ariaLabel={t.chatSchedulesWebhookFiltersLabel}
+                                  options={webhookFilterOpOptions}
+                                  onChange={op => {
+                                    const next = [...(schedule.filters ?? [])]
+                                    next[idx] = { ...flt, op: op as WebhookFilterOp }
+                                    updateWebhookFilters(next)
+                                  }}
+                                />
+                              </div>
+                              {flt.op !== 'exists' && (
+                                <div className="min-w-[110px] flex-1">
+                                  <Input
+                                    value={flt.value ?? ''}
+                                    aria-label={t.chatSchedulesWebhookFilterValuePlaceholder}
+                                    placeholder={t.chatSchedulesWebhookFilterValuePlaceholder}
+                                    onChange={value => {
+                                      const next = [...(schedule.filters ?? [])]
+                                      next[idx] = { ...flt, value }
+                                      updateWebhookFilters(next)
+                                    }}
+                                  />
+                                </div>
+                              )}
+                              <IconButton
+                                size="sm"
+                                variant="ghost"
+                                label={t.dialogDelete}
+                                onClick={() => {
+                                  const next = (schedule.filters ?? []).filter((_, i) => i !== idx)
+                                  updateWebhookFilters(next)
+                                }}
+                              >
+                                <Trash2 size={13} strokeWidth={1.75} />
+                              </IconButton>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <p className="kv-task-field-hint">{t.chatSchedulesWebhookFiltersHint}</p>
+                    </div>
+                  )}
+
+                  {!isEventDrivenSchedule(schedule) && (
                     <div className="kv-task-field">
                       <span className="kv-task-field-label">{t.chatSchedulesGraceLabel}</span>
                       <div className="max-w-[200px]">
@@ -887,11 +1096,11 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                     <CalendarClock size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" aria-hidden="true" />
                     {!previewReady ? <p>{t.chatSchedulesPreviewPending}</p>
                       : preview.error ? <p role="alert" className="break-words whitespace-pre-wrap text-[var(--danger)]">{preview.error}</p>
-                      : preview.times.length === 0 ? <p>{schedule.kind === 'webhook' ? t.chatSchedulesWebhookInactive : t.chatSchedulesPreviewEmpty}</p>
+                      : preview.times.length === 0 ? <p>{schedule.kind === 'webhook' ? t.chatSchedulesWebhookInactive : schedule.kind === 'fileWatch' ? t.chatSchedulesFileWatchPassive : t.chatSchedulesPreviewEmpty}</p>
                       : <p>{t.chatSchedulesPreview}{lang === 'zh' ? '：' : ': '}{preview.times.slice(0, 3)
                         .map(time => friendlyScheduleTime(time, t, lang)).join(lang === 'zh' ? '、' : ', ')}{preview.times.length > 3 && '…'}</p>}
                   </div>
-                  {schedule.kind !== 'interval' && schedule.kind !== 'webhook' && (
+                  {schedule.kind !== 'interval' && !isEventDrivenSchedule(schedule) && (
                     <span className="kv-task-tz-badge">{t.chatSchedulesLocalTimezone} {scheduleTimezone(previewReady ? preview.times[0] ?? null : null)}</span>
                   )}
                 </div>
