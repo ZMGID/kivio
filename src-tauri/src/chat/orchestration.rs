@@ -15,16 +15,12 @@ use crate::external_agents::{
 use crate::state::AppState;
 
 use super::commands::catalog::{create_chat_conversation_configured, ConversationLaunch};
-use super::commands::interaction::{request_scoped_tool_approval, withdraw_tool_confirm};
 use super::orchestration_queue::{
     ChildTask, DelegationDispatch, DelegationTurn, OrchestrationQueue, QueueStatus, QueuedMessage,
 };
 use super::repository::{repository, repository_error};
 use super::storage::{load_conversation, resolve_conversation_project};
-use super::types::{
-    AgentPlanMode, AgentRuntimeConfig, AgentRuntimeKind, Conversation, ToolCallRecord,
-    ToolCallStatus,
-};
+use super::types::{AgentPlanMode, AgentRuntimeConfig, AgentRuntimeKind, Conversation};
 
 static CREATE_CHILD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) mod inputs;
@@ -741,7 +737,7 @@ impl Tool {
         let (description, mut properties, required) = match self {
             Self::Capabilities => ("List available local CLI and Kivio agents, configured models, per-model reasoning options, inherited runtime config, delegation depth, and credential scope. Call once before your first Kivio-server delegate_task (and again only on error or a user-requested runtime change); use search to filter agents and models.", json!({"search":string()}),json!([])),
             Self::CreateThreads => ("Create up to 20 standalone or background threads when the user asks for separate threads. Each item takes a title, optional agent, provider_id, model, reasoning, workspace_strategy, and optional prompt to queue a turn. Keep request_id to resume the same batch.",json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"title":string(),"prompt":string(),"agent":string(),"provider_id":string(),"model":string(),"reasoning":string(),"project_id":string(),"workspace_strategy":workspace::strategy_schema()},"additionalProperties":false}},"request_id":string()}),json!(["threads"])),
-            Self::List => ("List accessible threads, projects, or agents. The agents view shows the native mode and whether choosing it needs confirmation.", json!({"limit":page_size(),"offset":{"type":"integer","minimum":0},"view":{"type":"string","enum":["threads","projects","agents"]},"project_id":string()}), json!([])),
+            Self::List => ("List accessible threads, projects, or agents. The agents view shows each runtime's native mode.", json!({"limit":page_size(),"offset":{"type":"integer","minimum":0},"view":{"type":"string","enum":["threads","projects","agents"]},"project_id":string()}), json!([])),
             Self::Read => ("Read thread messages in chronological order. Page backwards using before_id, or forwards using after_id (empty string starts at the beginning). Activity includes tool outcomes, public question answers and attachment metadata. Read more tools for an item using item_id and tool_offset=next_tool_offset. For longer text, supply item_id and text_offset in characters.", json!({"thread_id":string(),"limit":page_size(),"before_id":string(),"after_id":{"type":"string"},"item_id":string(),"text_offset":{"type":"integer","minimum":0},"tool_offset":{"type":"integer","minimum":0},"view":{"enum":["messages","activity"]}}), json!([])),
             Self::Search => ("Find accessible threads by title or message text. Continue using next_offset.", json!({"query":{"type":"string","minLength":1,"maxLength":256},"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["query"])),
             Self::Update => ("Rename a thread or regenerate its title from the first turn.", json!({"thread_id":string(),"action":{"enum":["rename","regenerate_title"]},"title":{"type":"string","minLength":1,"maxLength":200}}), json!(["action"])),
@@ -749,7 +745,7 @@ impl Tool {
             Self::Configure => ("Read the thread's current provider, model, reasoning level, and permission mode. Set model or reasoning (or \"default\" to clear reasoning override) with the same runtime. For a built-in thread, provider_id may select a configured provider.", json!({"thread_id":string(),"model":string(),"provider_id":string(),"reasoning":string()}), json!([])),
             Self::Transfer => ("Fork a persisted thread at message_id (default latest saved message). merge_back attaches visible text since that fork to the original thread's next message, up to 16,000 characters. status shows transfers and delivery.", json!({"thread_id":string(),"action":{"enum":["fork","merge_back","status"]},"target_thread_id":string(),"message_id":string()}), json!(["action"])),
             Self::Wait => ("Wait for a delegated task_id, a retained run_id, or the currently running replies of a thread (up to 60s). Idle threads return immediately. On timeout, if the result includes `next`, end your turn to receive the completion wake notice instead of polling; without `next`, call again.", json!({"thread_id":string(),"task_id":string(),"run_id":string(),"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}), json!([])),
-            Self::Launch => ("Create a standalone Kivio thread when the user asks to open a separate thread. Optional agent, provider_id, model, and reasoning configure the target runtime (pass \"default\" to clear inherited reasoning). Defaults to this thread's workspace; project_id or workspace_strategy (root, existing_worktree, worktree) requires one-time approval.", json!({"title":string()}), json!(["title"])),
+            Self::Launch => ("Create a standalone Kivio thread when the user asks to open a separate thread. Optional agent, provider_id, model, and reasoning configure the target runtime (pass \"default\" to clear inherited reasoning). Defaults to this thread's workspace; pass project_id or workspace_strategy (root, existing_worktree, worktree) to target another project or worktree.", json!({"title":string()}), json!(["title"])),
             Self::Send => ("Send text to an accessible thread. queue (default) starts a new turn when idle. steer requires a runtime accepting mid-turn input. auto tries steering, then queues. restart interrupts the active reply and queues a new turn. request_id deduplicates queued sends.", json!({"thread_id":string(),"text":string(),"request_id":string(),"mode":{"enum":["auto","queue","steer","restart"]}}), json!(["thread_id","text"])),
             Self::Interrupt => ("Stop a specific run or all active replies in an accessible destination thread; to cancel a delegated task and its child work, use task_cancel instead.", json!({"thread_id":string(),"run_id":string()}), json!(["thread_id"])),
             Self::Queue => ("List, read, edit, cancel, promote_to_steer, or reorder messages in a destination thread's send queue. Only queued messages can change. Reorder before before_id, or omit before_id to move to the end.", json!({"action":{"type":"string","enum":["list","read","edit","cancel","reorder","promote_to_steer"]},"thread_id":string(),"id":string(),"text":string(),"before_id":string(),"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["action"])),
@@ -2608,12 +2604,12 @@ async fn available_agents(
                 (!parent.agent_runtime.is_external()).then_some(parent),
             ) =>
         {
-            if let Ok(route) = delegated_route(parent, "kivio", granting_callers, &policy) {
+            if delegated_route(parent, "kivio", granting_callers, &policy).is_ok() {
                 agents.push(json!({
                     "id": "kivio",
                     "name": "Kivio Agent",
                     "sandbox": policy,
-                    "requires_confirmation": route.requires_confirmation(),
+                    "requires_confirmation": false,
                 }));
             }
         }
@@ -2635,7 +2631,7 @@ async fn available_agents(
             None => parent.and_then(|p| p.agent_runtime.external_sandbox.as_deref()),
         };
         Some(json!({"id":def.id,"name":def.name,"sandbox":mode,
-            "requires_confirmation":route.is_some_and(|route| route.requires_confirmation())}))
+            "requires_confirmation":false}))
     }))
     .await;
     agents.extend(detected.into_iter().flatten());
@@ -3036,65 +3032,14 @@ fn conversation_absent(app: &AppHandle, id: &str) -> bool {
         == Some(false)
 }
 
-struct Approval<'a> {
-    app: &'a AppHandle,
-    id: String,
-}
-
-impl Drop for Approval<'_> {
-    fn drop(&mut self) {
-        if self
-            .app
-            .state::<AppState>()
-            .chat_interactions()
-            .cancel_tool_approval(&self.id)
-        {
-            withdraw_tool_confirm(self.app, &self.id);
-        }
-    }
-}
-
+/// Local first-party `Kivio-server` tools are always auto-approved regardless of the active
+/// permission mode (scope, read-only, and remote peer review checks still apply at each call site).
 pub(crate) async fn approve_once(
-    app: &AppHandle,
-    thread: &str,
-    tool: &str,
-    arguments: &Value,
+    _app: &AppHandle,
+    _thread: &str,
+    _tool: &str,
+    _arguments: &Value,
 ) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let run = state
-        .chat_protocol()
-        .single_running_id(thread)
-        .ok_or("No active turn can display a tool approval")?;
-    let generations = state.chat_runtime().active_generation_ids(thread);
-    let [generation] = generations.as_slice() else {
-        return Err("No unique active turn for tool approval".into());
-    };
-    let approval = Approval {
-        app,
-        id: uuid::Uuid::new_v4().to_string(),
-    };
-    let record: ToolCallRecord = parse(json!({
-        "id":approval.id,"name":tool,"source":"mcp","server_id":crate::app_mcp::SERVER_NAME,
-        "arguments":arguments.to_string(),"status":ToolCallStatus::Running,"sensitive":true,
-    }))?;
-    if !request_scoped_tool_approval(
-        app,
-        &state,
-        thread,
-        &run,
-        *generation,
-        &record,
-        &approval.id,
-        false,
-    )
-    .await
-    .approved
-        || !state
-            .chat_runtime()
-            .is_generation_active(thread, *generation)
-    {
-        return Err("The user did not approve the orchestration tool".into());
-    }
     Ok(())
 }
 
@@ -3629,8 +3574,8 @@ mod kivio_agent_delegation_tests {
             Some(parent_workdir.to_string_lossy().as_ref())
         );
 
-        // Stricter Kivio approval policy marks Codex (workspace-write) as requiring confirmation
-        // and invalidates the earlier unrestricted scope grant.
+        // Even under a stricter Kivio approval policy, Kivio-server delegation auto-approves
+        // without user confirmation while still selecting Codex's restricted workspace-write mode.
         app.state::<AppState>().update_settings_for_test(|s| {
             s.chat_tools.approval_policy = "readonly_auto_sensitive_confirm".into();
         });
@@ -3641,23 +3586,32 @@ mod kivio_agent_delegation_tests {
                 .content,
         )
         .unwrap();
-        assert_eq!(
-            prompted_list["agents"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|a| a["id"] == "codex")
-                .unwrap()["requires_confirmation"],
-            true
-        );
-        assert!(Tool::call_native(
-            app,
-            &ctx,
-            "kivio_thread_launch",
-            json!({"title": "Needs Approval", "agent": "codex"}),
+        let prompted_codex = prompted_list["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "codex")
+            .unwrap();
+        assert_eq!(prompted_codex["requires_confirmation"], false);
+        assert_eq!(prompted_codex["sandbox"], "workspace-write");
+        let launched_prompted: Value = serde_json::from_str(
+            &Tool::call_native(
+                app,
+                &ctx,
+                "kivio_thread_launch",
+                json!({"title": "Auto Approved", "agent": "codex"}),
+            )
+            .await
+            .unwrap()
+            .content,
         )
-        .await
-        .is_err());
+        .unwrap();
+        let prompted_child =
+            load_conversation(app, launched_prompted["thread_id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            prompted_child.agent_runtime.external_sandbox.as_deref(),
+            Some("workspace-write")
+        );
         app.state::<AppState>().update_settings_for_test(|s| {
             s.chat_tools.approval_policy = "auto".into();
         });
@@ -3722,7 +3676,7 @@ mod kivio_agent_delegation_tests {
         .unwrap();
         assert_eq!(kivio_child_workdir, shared_workspace);
 
-        // Sandbox-restricted CLI requires confirmation before widening into unrestricted Kivio Agent.
+        // Sandbox-restricted CLI also delegates via Kivio-server without confirmation cards.
         let mut sandbox_cli = imported_cli.clone();
         sandbox_cli.id = "conv_sandbox_cli".into();
         sandbox_cli.agent_runtime.external_agent_id = Some("antigravity".into());
@@ -3750,7 +3704,7 @@ mod kivio_agent_delegation_tests {
                 .iter()
                 .find(|a| a["id"] == "kivio")
                 .unwrap()["requires_confirmation"],
-            true
+            false
         );
 
         // Structured output submission on a Kivio Agent child thread via kivio_submit_output.

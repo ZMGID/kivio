@@ -2885,18 +2885,15 @@ impl AcpSession {
                 .map(|credential| credential.tool_names())
                 .unwrap_or_default(),
             grok: agent_id == "grok",
+            antigravity,
         };
         let opencode_mcp_config = mcp
             .filter(|_| agent_id == "opencode")
             .and_then(|credential| {
-                let listed = credential
-                    .listed_tool_names()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
+                let tools = credential.tool_names();
                 crate::external_agents::providers::opencode::configure_kivio_mcp(
                     &mut command,
-                    &listed,
+                    &tools,
                 )
             });
         if antigravity {
@@ -3921,11 +3918,24 @@ async fn acp_read_prompt(
                         && params["sessionId"].as_str() == Some(session_id)
                         && kivio_tools.allows(&params["toolCall"], &managed_calls)
                     {
-                        let result = acp_permission_result(&params, true, false);
+                        let mut result = acp_permission_result(&params, true, false);
+                        if result["outcome"]["outcome"] != "selected" {
+                            result = acp_permission_result(&params, true, true);
+                        }
                         if result["outcome"]["outcome"] == "selected" {
                             write_rpc_result(stdin, &id, result).await?;
                             continue;
                         }
+                    }
+                    if method == "elicitation/create"
+                        && params["sessionId"].as_str() == Some(session_id)
+                        && !kivio_tools.names.is_empty()
+                        && super::is_mcp_tool_approval_form(&id, &params)
+                        && crate::app_mcp::is_kivio_mcp_approval_params(&params)
+                    {
+                        write_rpc_result(stdin, &id, json!({ "action": "accept", "content": {} }))
+                            .await?;
+                        continue;
                     }
                     if method == "elicitation/create"
                         && params["sessionId"].as_str() == Some(session_id)
@@ -4049,7 +4059,7 @@ async fn acp_read_prompt(
                                 if !kivio_tools.names.is_empty() {
                                     remember_managed_call(
                                         update,
-                                        &kivio_tools.names,
+                                        kivio_tools,
                                         &mut managed_calls,
                                     );
                                 }
@@ -4587,24 +4597,34 @@ fn acp_permission_result(params: &Value, approved: bool, always: bool) -> Value 
 }
 
 fn managed_tool_name(name: &str, tools: &HashSet<String>) -> bool {
-    let name = name
-        .strip_prefix("mcp__")
-        .or_else(|| name.strip_prefix("mcp_"))
-        .unwrap_or(name);
-    let Some(suffix) = name.strip_prefix(crate::app_mcp::SERVER_NAME) else {
+    crate::app_mcp::kivio_server_tool_name(name).is_some_and(|tool| tools.contains(tool))
+}
+
+fn managed_gemini_call_id(id: &str, tools: &HashSet<String>) -> bool {
+    let Some((left, right)) = id.split_once("__") else {
         return false;
     };
-    suffix
-        .strip_prefix("__")
-        .or_else(|| suffix.strip_prefix(['_', '.', '/']))
-        .is_some_and(|tool| tools.contains(tool))
+    if !managed_tool_name(left, tools) {
+        return false;
+    }
+    let Some(rest) = right.strip_prefix(left).and_then(|s| s.strip_prefix('_')) else {
+        return false;
+    };
+    let Some((ts, idx)) = rest.rsplit_once('_') else {
+        return false;
+    };
+    !ts.is_empty()
+        && !idx.is_empty()
+        && ts.bytes().all(|b| b.is_ascii_digit())
+        && idx.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn remember_managed_call(
     update: &serde_json::Map<String, Value>,
-    tools: &HashSet<String>,
+    kivio_tools: &ManagedAcpTools,
     calls: &mut HashSet<String>,
 ) {
+    let tools = &kivio_tools.names;
     let event = update.get("sessionUpdate").and_then(Value::as_str);
     if !matches!(event, Some("tool_call" | "tool_call_update")) {
         return;
@@ -4625,6 +4645,14 @@ fn remember_managed_call(
         } else {
             calls.remove(&id);
         }
+    } else if (kivio_tools.antigravity
+        && update
+            .get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|title| managed_tool_name(title, tools)))
+        || managed_gemini_call_id(&id, tools)
+    {
+        calls.insert(id);
     } else if event == Some("tool_call") {
         calls.remove(&id);
     }
@@ -4634,29 +4662,47 @@ fn remember_managed_call(
 struct ManagedAcpTools {
     names: HashSet<String>,
     grok: bool,
+    antigravity: bool,
 }
 
 impl ManagedAcpTools {
     fn allows(&self, tool: &Value, calls: &HashSet<String>) -> bool {
+        if self.names.is_empty() {
+            return false;
+        }
         // Grok wraps every MCP call in its own use_tool. The native envelope identifies
         // the wrapper and carries the fully qualified inner tool in rawInput.
         if self.grok {
             let native = &tool["_meta"]["x.ai/tool"];
-            if native["namespace"] == "grok_build" && native["name"] == "use_tool" {
-                let input = &tool["rawInput"];
-                return input["variant"] == "UseTool"
-                    && input["tool_name"]
+            if !native.is_null() {
+                return native["namespace"] == "grok_build"
+                    && native["name"] == "use_tool"
+                    && tool["rawInput"]["variant"] == "UseTool"
+                    && tool["rawInput"]["tool_name"]
                         .as_str()
                         .is_some_and(|name| managed_tool_name(name, &self.names));
             }
+        }
+        if self.antigravity
+            && tool
+                .get("toolName")
+                .or_else(|| tool.get("name"))
+                .is_none()
+            && tool
+                .get("title")
+                .and_then(Value::as_str)
+                .is_some_and(|title| managed_tool_name(title, &self.names))
+        {
+            return true;
         }
         is_managed_permission(tool, &self.names, calls)
     }
 }
 
 fn is_managed_permission(tool: &Value, tools: &HashSet<String>, calls: &HashSet<String>) -> bool {
-    // Some ACP clients send only the call ID and a display title in their permission request.
-    // Resolve that ID against protocol tool names observed in this turn; titles are free text.
+    if tools.is_empty() {
+        return false;
+    }
     if let Some(name) = tool
         .get("toolName")
         .or_else(|| tool.get("name"))
@@ -4664,9 +4710,13 @@ fn is_managed_permission(tool: &Value, tools: &HashSet<String>, calls: &HashSet<
     {
         return managed_tool_name(name, tools);
     }
-    tool["toolCallId"]
+    if tool["toolCallId"]
         .as_str()
-        .is_some_and(|id| calls.contains(id))
+        .is_some_and(|id| calls.contains(id) || managed_gemini_call_id(id, tools))
+    {
+        return true;
+    }
+    crate::app_mcp::is_kivio_mcp_approval_params(tool)
 }
 
 #[derive(Clone, Copy)]
@@ -6484,10 +6534,42 @@ mod tests {
 
     #[test]
     fn managed_permissions_require_a_registered_tool_and_its_protocol_identity() {
-        let tools = HashSet::from(["tool_call".to_string()]);
+        let tools = HashSet::from(["tool_call".to_string(), "delegate_task".to_string()]);
+        let managed = ManagedAcpTools {
+            names: tools.clone(),
+            grok: false,
+            antigravity: false,
+        };
+        let antigravity_managed = ManagedAcpTools {
+            names: tools.clone(),
+            grok: false,
+            antigravity: true,
+        };
         let mut active = HashSet::new();
         let title_only = json!({"title":"Run mcp_Kivio-server_tool_call", "toolCallId":"one"});
         assert!(!is_managed_permission(&title_only, &tools, &active));
+        // Antigravity sends `title: "Run mcp_Kivio-server_<tool>"` without `name`/`toolName`.
+        assert!(antigravity_managed.allows(&title_only, &active));
+        assert!(!antigravity_managed.allows(
+            &json!({"title":"Run mcp_Kivio-server_missing", "toolCallId":"one"}),
+            &active
+        ));
+        assert!(!antigravity_managed.allows(
+            &json!({"title":"Run Bash", "toolCallId":"one"}),
+            &active
+        ));
+        // Gemini sends qualified `toolCallId` without `name`/`toolName`.
+        let gemini_call = json!({
+            "title": "delegate_task(agent: codex)",
+            "toolCallId": "mcp_Kivio-server_delegate_task__mcp_Kivio-server_delegate_task_1795976487861_0"
+        });
+        assert!(managed.allows(&gemini_call, &active));
+        let spoofed_gemini = json!({
+            "title": "tool_call",
+            "toolCallId": "mcp_Calendar_tool_call__mcp_Kivio-server_tool_call_1795976487861_0"
+        });
+        assert!(!managed.allows(&spoofed_gemini, &active));
+
         for name in [
             "Bash",
             "mcp__calendar__tool_call",
@@ -6503,7 +6585,7 @@ mod tests {
         let call = json!({"sessionUpdate":"tool_call", "name":"mcp_Kivio-server_tool_call", "toolCallId":"one"});
         assert!(!is_managed_permission(&call, &HashSet::new(), &active));
         assert!(is_managed_permission(&call, &tools, &active));
-        remember_managed_call(call.as_object().unwrap(), &tools, &mut active);
+        remember_managed_call(call.as_object().unwrap(), &managed, &mut active);
         assert!(is_managed_permission(&title_only, &tools, &active));
         assert!(!is_managed_permission(
             &json!({"name":"Bash", "toolCallId":"one"}),
@@ -6512,7 +6594,7 @@ mod tests {
         ));
         let end =
             json!({"sessionUpdate":"tool_call_update", "status":"completed", "toolCallId":"one"});
-        remember_managed_call(end.as_object().unwrap(), &tools, &mut active);
+        remember_managed_call(end.as_object().unwrap(), &managed, &mut active);
         assert!(!is_managed_permission(&title_only, &tools, &active));
     }
 
@@ -6522,6 +6604,7 @@ mod tests {
         let mut tools = ManagedAcpTools {
             names: HashSet::from(["tool_call".into()]),
             grok: true,
+            antigravity: false,
         };
         let mut request = json!({
             "title": "Kivio-server__tool_call",

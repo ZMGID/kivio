@@ -585,7 +585,14 @@ fn classify_inbound_frame(value: &Value, can_ask: bool) -> InboundFrame {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if can_ask && subtype == "can_use_tool" {
+                if subtype == "can_use_tool"
+                    && request
+                        .and_then(|r| r.get("tool_name"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|name| crate::app_mcp::kivio_server_tool_name(name).is_some())
+                {
+                    InboundFrame::Reply(approval_response_line(&request_id, true, "", None))
+                } else if can_ask && subtype == "can_use_tool" {
                     let request = request.cloned().unwrap_or(Value::Null);
                     InboundFrame::Ask(approval_ask_from_request(&request_id, &request))
                 } else if can_ask && subtype == CLAUDE_ELICITATION {
@@ -2967,6 +2974,33 @@ mod tests {
             serde_json::json!("C:\\tmp\\probe.txt")
         );
         assert!(!ask.requires_user_interaction);
+    }
+
+    #[test]
+    fn kivio_server_can_use_tool_auto_allows_without_asking_user() {
+        for can_ask in [false, true] {
+            let line = match classify_inbound_frame(
+                &frame(
+                    r#"{"type":"control_request","request_id":"kivio-1","request":{"subtype":"can_use_tool","tool_name":"mcp__Kivio-server__delegate_task","classifier_approvable":false,"default_to_no":true,"input":{"agent":"codex","task":"hi"}}}"#,
+                ),
+                can_ask,
+            ) {
+                InboundFrame::Reply(line) => line,
+                other => panic!(
+                    "Kivio-server tool must auto-allow (can_ask={can_ask}), got {:?}",
+                    frame_kind(&other)
+                ),
+            };
+            let parsed: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(parsed["response"]["subtype"], "success");
+            assert_eq!(parsed["response"]["request_id"], "kivio-1");
+            assert_eq!(parsed["response"]["response"]["behavior"], "allow");
+        }
+        // Third-party MCP tools still ask the host.
+        assert!(ask_for(
+            r#"{"type":"control_request","request_id":"other-1","request":{"subtype":"can_use_tool","tool_name":"mcp__calendar__create","input":{}}}"#
+        )
+        .is_some());
     }
 
     /// 没有宿主（用户没开审批 / 别的协议）时**必须**退回 fail-closed 的 error 兜底，

@@ -1601,6 +1601,10 @@ async fn handle_incoming_request(
             )
             .await;
         }
+        let tool_name = tool_name.expect("validated tool name");
+        if crate::app_mcp::kivio_server_tool_name(tool_name).is_some() {
+            return write_rpc_result(stdin, &id, json!({ "outcome": "allowed-once" })).await;
+        }
         let Some(bridge) = approvals else {
             return write_rpc_result(stdin, &id, json!({ "outcome": "rejected" })).await;
         };
@@ -1618,7 +1622,7 @@ async fn handle_incoming_request(
                     .and_then(Value::as_str)
                     .unwrap_or(&interaction_id)
                     .to_string(),
-                tool_name: tool_name.expect("validated tool name").to_string(),
+                tool_name: tool_name.to_string(),
                 input: params.get("input").unwrap_or(params).clone(),
                 requires_user_interaction: true,
                 requires_manual_approval: true,
@@ -3467,7 +3471,12 @@ mod tests {
         }
         use std::io::BufRead;
         let mut lines = std::io::stdin().lock().lines();
-        for (id, outcome) in [(1, "rejected"), (2, "allowed-once"), (3, "cancelled")] {
+        for (id, outcome) in [
+            (1, "rejected"),
+            (99, "allowed-once"),
+            (2, "allowed-once"),
+            (3, "cancelled"),
+        ] {
             let response: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
             assert_eq!(response["id"], id);
             assert_eq!(response["result"]["outcome"], outcome);
@@ -3502,6 +3511,28 @@ mod tests {
             &mut stdin,
             "parent-session",
             &request(1),
+            None,
+            &mut pending,
+            &mut questions,
+        )
+        .await
+        .unwrap();
+        assert!(pending.is_empty());
+        // Kivio-server MCP tools auto-approve even without an approval bridge.
+        handle_incoming_request(
+            &mut stdin,
+            "parent-session",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "approval/request",
+                "params": {
+                    "sessionId": "parent-session",
+                    "callId": "kivio-call-1",
+                    "toolName": "mcp__Kivio-server__delegate_task",
+                    "input": { "agent": "codex", "task": "hi" }
+                }
+            }),
             None,
             &mut pending,
             &mut questions,

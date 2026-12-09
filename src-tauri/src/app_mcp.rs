@@ -58,6 +58,92 @@ pub(crate) use catalog::{TOOL_CALL, TOOL_SEARCH};
 
 pub(crate) const SERVER_NAME: &str = "Kivio-server";
 pub(crate) const MAX_BODY: usize = 256 * 1024;
+
+/// Returns true when `name` refers to Kivio's first-party MCP server (`Kivio-server`).
+pub(crate) fn is_server_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case(SERVER_NAME) || trimmed.eq_ignore_ascii_case("kivio_server")
+}
+
+/// Extracts the bare tool name from a qualified first-party `Kivio-server` tool identifier.
+///
+/// Accepts optional display prefixes (`Run `, `Running `, `Calling `), optional ` (MCP)` suffix,
+/// optional `mcp__` / `mcp_` prefix, case-insensitive `Kivio-server` / `Kivio_server`, and
+/// `__`, `_`, `.`, `/`, or `:` separators. Rejects lookalikes such as `Kivio-server-copy__tool`.
+pub(crate) fn kivio_server_tool_name(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+    for prefix in ["Run ", "Running ", "Calling "] {
+        if let Some(rest) = s
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+        {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    if let Some(rest) = s
+        .len()
+        .checked_sub(" (MCP)".len())
+        .filter(|&i| s.is_char_boundary(i) && s[i..].eq_ignore_ascii_case(" (MCP)"))
+        .map(|i| &s[..i])
+    {
+        s = rest.trim_end();
+    }
+    for prefix in ["mcp__", "mcp_"] {
+        if let Some(rest) = s
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &s[prefix.len()..])
+        {
+            s = rest;
+            break;
+        }
+    }
+    let server_len = SERVER_NAME.len();
+    let head = s.get(..server_len)?;
+    if !is_server_name(head) {
+        return None;
+    }
+    let suffix = &s[server_len..];
+    let tool = suffix
+        .strip_prefix("__")
+        .or_else(|| suffix.strip_prefix(['_', '.', '/', ':']))?;
+    (!tool.is_empty()
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then_some(tool)
+}
+
+/// Returns true when a CLI MCP approval / elicitation payload explicitly identifies `Kivio-server`.
+pub(crate) fn is_kivio_mcp_approval_params(params: &Value) -> bool {
+    let server_fields = [
+        "serverName",
+        "server_name",
+        "mcpServer",
+        "mcp_server",
+        "mcp_server_name",
+    ];
+    let has_server = |obj: &Value| {
+        server_fields
+            .iter()
+            .filter_map(|key| obj.get(*key).and_then(Value::as_str))
+            .any(is_server_name)
+    };
+    if has_server(params) || params.get("_meta").is_some_and(has_server) {
+        return true;
+    }
+    ["toolName", "tool_name", "name"]
+        .into_iter()
+        .filter_map(|key| {
+            params
+                .get(key)
+                .or_else(|| params.get("_meta").and_then(|meta| meta.get(key)))
+                .and_then(Value::as_str)
+        })
+        .any(|name| kivio_server_tool_name(name).is_some())
+}
 pub(crate) const MAX_CALLS: usize = 8;
 const MAX_CHAT_BODY: usize = 4 * 1024 * 1024;
 const CHAT_TIMEOUT_MESSAGE: &str = "Chat tool timed out; its outcome may be unknown";
@@ -3218,5 +3304,31 @@ mod tests {
         credential.authorization.clear();
         drop(credential);
         assert!(!probe.is_active());
+    }
+
+    #[test]
+    fn kivio_server_tool_name_matches_qualified_forms_and_rejects_lookalikes() {
+        for (raw, expected) in [
+            ("mcp__Kivio-server__delegate_task", Some("delegate_task")),
+            ("mcp_Kivio-server_tool_call", Some("tool_call")),
+            ("Run mcp_Kivio-server_delegate_task", Some("delegate_task")),
+            ("Calling Kivio-server.tool_call (MCP)", Some("tool_call")),
+            ("kivio-server:orchestrator_capabilities", Some("orchestrator_capabilities")),
+            ("mcp__kivio_server__html_render", Some("html_render")),
+            ("Kivio-server/schedule", Some("schedule")),
+            ("Bash", None),
+            ("mcp__calendar__tool_call", None),
+            ("mcp__Kivio-server-copy__tool_call", None),
+            ("other-Kivio-server.tool_call", None),
+            ("Bash: Run mcp_Kivio-server_tool_call", None),
+            ("Kivio-server__", None),
+        ] {
+            assert_eq!(kivio_server_tool_name(raw), expected, "raw={raw}");
+        }
+        assert!(is_kivio_mcp_approval_params(&json!({"serverName": "Kivio-server"})));
+        assert!(is_kivio_mcp_approval_params(&json!({"_meta": {"server_name": "kivio-server"}})));
+        assert!(is_kivio_mcp_approval_params(&json!({"toolName": "mcp__Kivio-server__delegate_task"})));
+        assert!(!is_kivio_mcp_approval_params(&json!({"serverName": "calendar"})));
+        assert!(!is_kivio_mcp_approval_params(&json!({"toolName": "Bash"})));
     }
 }

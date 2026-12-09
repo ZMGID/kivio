@@ -898,42 +898,20 @@ mod tests {
             .unwrap()
             .contains("CLI scope"));
 
-        use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+        use crate::chat::protocol::register_run;
         fn approval_run_id(thread: &str) -> String {
             format!("approval-{thread}")
         }
-        async fn allow_scope(app: &AppHandle, thread: &str) {
+        let assert_no_approval = |app: &AppHandle, thread: &str| {
             let state = app.state::<AppState>();
             let run_id = approval_run_id(thread);
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let pending = state
-                        .chat_protocol()
-                        .running_snapshot(thread, &run_id, "approval-message")
-                        .unwrap_or_else(|| panic!("No approval run was registered for {thread}"))
-                        .pending_interactions;
-                    if let Some(ChatPendingInteractionSnapshot::ToolApprovalRequested {
-                        interaction_id,
-                        ..
-                    }) = pending.first()
-                    {
-                        crate::chat::commands::interaction::chat_confirm_tool_call(
-                            app.clone(),
-                            state.clone(),
-                            interaction_id.clone(),
-                            true,
-                            None,
-                            None,
-                        )
-                        .unwrap();
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-        }
+            let pending = state
+                .chat_protocol()
+                .running_snapshot(thread, &run_id, "approval-message")
+                .unwrap_or_else(|| panic!("No approval run was registered for {thread}"))
+                .pending_interactions;
+            assert!(pending.is_empty(), "unexpected approval prompt: {pending:?}");
+        };
         let launch_id = "conv_launch_workspace";
         let mut launch_source = conversation.clone();
         launch_source["id"] = json!(launch_id);
@@ -971,12 +949,13 @@ mod tests {
                 Some("new-child"),
             ),
         ] {
-            let launch = call(
+            let result = call(
                 &launch_credential,
                 "kivio_thread_launch",
                 json!({"title":"Approved workspace","project_id":"proj_caller","workspace_strategy":strategy}),
-            );
-            let (result, ()) = tokio::join!(launch, allow_scope(app, launch_id));
+            )
+            .await;
+            assert_no_approval(app, launch_id);
             assert_eq!(result["isError"], false, "{result}");
             let child_id = result["structuredContent"]["thread_id"].as_str().unwrap();
             let child = storage::load_conversation(app, child_id).unwrap();
@@ -1058,21 +1037,23 @@ mod tests {
         let extra = temp.path().join("registered");
         std::fs::create_dir(&extra).unwrap();
         std::fs::write(extra.join("keep.txt"), "keep").unwrap();
-        let register = call(
+        let created = call(
             &launch_credential,
             "kivio_project_create",
             json!({"name":"Registered from CLI","root_path":&extra}),
-        );
-        let (created, ()) = tokio::join!(register, allow_scope(app, launch_id));
+        )
+        .await;
+        assert_no_approval(app, launch_id);
         let created_id = created["structuredContent"]["project"]["id"]
             .as_str()
             .unwrap();
-        let delete = call(
+        let deleted = call(
             &launch_credential,
             "kivio_project_delete",
             json!({"project_id":created_id}),
-        );
-        let (deleted, ()) = tokio::join!(delete, allow_scope(app, launch_id));
+        )
+        .await;
+        assert_no_approval(app, launch_id);
         assert_eq!(deleted["structuredContent"]["workspace_preserved"], true);
         assert_eq!(
             std::fs::read_to_string(extra.join("keep.txt")).unwrap(),
@@ -1085,12 +1066,13 @@ mod tests {
             crate::chat::commands::ChatReplyGuard::try_new(&state, id, &handoff_run_id, generation)
                 .unwrap();
         register_run(app, id, &handoff_run_id, "approval-message", 0);
-        let handoff = call(
+        let accepted = call(
             &credential,
             "kivio_worktree_handoff",
             json!({"base_ref":"main","branch":"handoff"}),
-        );
-        let (accepted, ()) = tokio::join!(handoff, allow_scope(app, id));
+        )
+        .await;
+        assert_no_approval(app, id);
         assert_eq!(accepted["structuredContent"]["handoff"]["status"], "queued");
         assert!(storage::load_conversation(app, id)
             .unwrap()

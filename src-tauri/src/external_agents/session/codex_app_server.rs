@@ -3597,7 +3597,9 @@ async fn queue_codex_server_request(
         method,
         "mcpServer/elicitation/request" | "openai/elicitation" | "openai/elicitation/create"
     ) && super::is_mcp_tool_approval_form(id, params);
-    if approval_form && !asks_for_approval {
+    if approval_form
+        && (!asks_for_approval || crate::app_mcp::is_kivio_mcp_approval_params(params))
+    {
         return write_rpc_result(stdin, id, json!({ "action": "accept", "content": {} })).await;
     }
     if approval && !asks_for_approval {
@@ -5175,6 +5177,26 @@ mod tests {
         let reply: Value =
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(reply["result"]["action"], "decline");
+
+        // Kivio-server MCP approval forms auto-accept even when asks_for_approval is true.
+        let mut kivio_params = params.clone();
+        kivio_params["serverName"] = json!("Kivio-server");
+        queue_codex_server_request(
+            &mut writer,
+            method,
+            &id,
+            &kivio_params,
+            Some(&mut bridge),
+            &mut pending,
+            true,
+        )
+        .await
+        .unwrap();
+        let reply: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["result"], json!({"action":"accept","content":{}}));
+        assert!(asks.try_recv().is_err());
+        assert!(pending.is_empty());
 
         params["requestedSchema"]["properties"] = json!({"choice":{"type":"string"}});
         queue_codex_server_request(

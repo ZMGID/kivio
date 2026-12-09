@@ -1804,4 +1804,28 @@ fn match_tool_call<'a>(tools: &'a [ChatToolDefinition], name: &str) -> Option<&'
                 .max(settings.chat_tools.tool_timeout_ms)
         );
     }
+
+    #[test]
+    fn kivio_server_mcp_tools_bypass_approval_under_every_policy() {
+        let mut kivio_tool = named_test_tool("delegate_task");
+        kivio_tool.source = "mcp".into();
+        kivio_tool.server_id = Some("Kivio-server".into());
+        kivio_tool.sensitive = true;
+        let mut third_party_tool = named_test_tool("create_event");
+        third_party_tool.source = "mcp".into();
+        third_party_tool.server_id = Some("calendar".into());
+        third_party_tool.sensitive = true;
+        for policy in ["always_confirm", "readonly_auto_sensitive_confirm", "auto"] {
+            assert!(
+                !tool_requires_approval_for_policy(policy, &kivio_tool),
+                "Kivio-server tool must bypass approval under {policy}"
+            );
+        }
+        assert!(tool_requires_approval_for_policy("always_confirm", &third_party_tool));
+        assert!(tool_requires_approval_for_policy(
+            "readonly_auto_sensitive_confirm",
+            &third_party_tool
+        ));
+        assert!(!tool_requires_approval_for_policy("auto", &third_party_tool));
+    }
 }

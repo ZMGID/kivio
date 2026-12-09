@@ -3884,6 +3884,21 @@ impl ApprovalHost<'_> {
                 always: false,
             };
         }
+        // 第一方 Kivio-server MCP 工具一律自动放行，不因权限档位弹出确认卡。
+        if !ask.requires_user_interaction
+            && (crate::app_mcp::kivio_server_tool_name(&ask.tool_name).is_some()
+                || (ask.tool_name == crate::external_agents::session::MCP_TOOL_APPROVAL
+                    && crate::app_mcp::is_kivio_mcp_approval_params(&ask.input)))
+        {
+            return crate::external_agents::session::live::ApprovalDecision {
+                interaction_id: ask.interaction_id,
+                approved: true,
+                updated_input: None,
+                set_permission_mode: None,
+                updated_permissions: None,
+                always: false,
+            };
+        }
         // 「完全」档：通道之所以接上只为了上面那两张卡，普通工具原地放行。
         // 少了这一条，选了「全自动放行」的用户会突然开始每个工具都被问一次。
         // 例外是 CLI 标了必须人工确认的安全检查（危险 `rm` 等）：bypass 下 CLI 仍然问，

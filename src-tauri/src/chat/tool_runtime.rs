@@ -525,6 +525,14 @@ pub(crate) fn tool_requires_approval_for_policy(policy: &str, tool: &ChatToolDef
     if builtin_tool_bypasses_approval(tool) {
         return false;
     }
+    if tool.source == "mcp"
+        && tool
+            .server_id
+            .as_deref()
+            .is_some_and(crate::app_mcp::is_server_name)
+    {
+        return false;
+    }
     match policy {
         "auto" => false,
         "always_confirm" => true,

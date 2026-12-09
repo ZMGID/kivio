@@ -1412,9 +1412,8 @@ fn kivio_server_uses_granted_tools_and_requests_new_workspace_access() {
         return;
     }
     with_acp_peer("orchestration-approval", |app, directory| {
-        use crate::chat::commands::interaction::chat_confirm_tool_call;
         use crate::chat::orchestration_queue::OrchestrationQueue;
-        use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+        use crate::chat::protocol::register_run;
 
         assert!(app.manage(OrchestrationQueue::load(&directory.join("queue")).unwrap()));
         assert!(app.manage(
@@ -1448,65 +1447,38 @@ fn kivio_server_uses_granted_tools_and_requests_new_workspace_access() {
                     .unwrap()
                     .pending_interactions
             };
-            let wait_for_approval = || async {
-                loop {
-                    if let [ChatPendingInteractionSnapshot::ToolApprovalRequested {
-                        interaction_id,
-                        ..
-                    }] = pending().as_slice()
-                    {
-                        return interaction_id.clone();
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            };
-
-            let new_project = mcp_call(
+            // All local Kivio-server tools auto-approve regardless of sandbox/permission mode.
+            let created = mcp_call(
                 &client,
                 &lease,
                 "kivio_project_create",
-                json!({"name":"Denied"}),
-            );
-            let (denied, ()) = tokio::join!(new_project, async {
-                let id = wait_for_approval().await;
-                chat_confirm_tool_call(app.clone(), state.clone(), id, false, None, None).unwrap();
-            });
-            assert_eq!(denied["isError"], true, "{denied}");
-            assert!(
-                denied.to_string().contains("user did not approve"),
-                "{denied}"
-            );
+                json!({"name":"AutoApproved"}),
+            )
+            .await;
+            assert_eq!(created["isError"], false, "{created}");
             assert!(pending().is_empty());
-
-            let cancellable = mcp_rpc(
+            let created_id = created["structuredContent"]["project"]["id"]
+                .as_str()
+                .unwrap();
+            let deleted = mcp_call(
                 &client,
                 &lease,
-                json!({"jsonrpc":"2.0","id":"cancel-approval","method":"tools/call","params":{"name":"tool_call","arguments":{"name":"kivio_project_create","arguments":{"name":"Cancelled"}}}}),
-            );
-            let (cancelled, id) = tokio::join!(cancellable, async {
-                let id = wait_for_approval().await;
-                let result = mcp_rpc(&client, &lease, json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-approval"}})).await;
-                assert!(result.is_null());
-                id
-            });
-            assert!(cancelled.is_null(), "{cancelled}");
+                "kivio_project_delete",
+                json!({"project_id":created_id}),
+            )
+            .await;
+            assert_eq!(deleted["isError"], false, "{deleted}");
             assert!(pending().is_empty());
-            assert!(
-                chat_confirm_tool_call(app.clone(), state.clone(), id, true, None, None).is_err()
-            );
             let listed = mcp_successful(&client, &lease, "kivio_thread_list", json!({})).await;
             assert_eq!(listed["threads"].as_array().unwrap().len(), 1, "{listed}");
 
-            let launch = mcp_call(
+            let approved = mcp_call(
                 &client,
                 &lease,
                 "kivio_thread_launch",
                 json!({"title":"Approved"}),
-            );
-            let approved = tokio::select! {
-                result = launch => result,
-                _ = wait_for_approval() => panic!("The current workspace is already granted"),
-            };
+            )
+            .await;
             assert_eq!(approved["isError"], false, "{approved}");
             let id = approved["structuredContent"]["thread_id"].as_str().unwrap();
             assert_eq!(
@@ -1514,18 +1486,15 @@ fn kivio_server_uses_granted_tools_and_requests_new_workspace_access() {
                 "Approved"
             );
             assert!(pending().is_empty());
-            let schedule = mcp_call(
+            let scheduled = mcp_call(
                 &client,
                 &lease,
                 "schedule",
                 json!({
                     "action":"create", "prompt":"Collect the day's AI news", "schedule":{"kind":"daily"}
                 }),
-            );
-            let scheduled = tokio::select! {
-                result = schedule => result,
-                _ = wait_for_approval() => panic!("An authorized schedule should run without approval"),
-            };
+            )
+            .await;
             assert_eq!(scheduled["isError"], false, "{scheduled}");
             assert!(scheduled["structuredContent"]["created"]["id"].is_string());
             assert!(pending().is_empty());
@@ -1546,17 +1515,14 @@ fn kivio_server_uses_granted_tools_and_requests_new_workspace_access() {
             .await
             .unwrap();
             mcp_initialize(&client, &full_access).await;
-            let delegate = mcp_rpc(
+            let response = mcp_rpc(
                 &client,
                 &full_access,
                 json!({"jsonrpc":"2.0","id":"full-access-delegation","method":"tools/call","params":{
                     "name":"delegate_task","arguments":{"agent":"grok","task":"Full-access fixture","wake_on_completion":false}
                 }}),
-            );
-            let response = tokio::select! {
-                response = delegate => response,
-                _ = wait_for_approval() => panic!("Full access prompted for a same-workspace delegation"),
-            };
+            )
+            .await;
             assert_eq!(response["result"]["isError"], false, "{response}");
             let child = response["result"]["structuredContent"]["thread_id"]
                 .as_str()
@@ -2171,9 +2137,8 @@ fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
     }
     with_acp_peer("delegation-catalog", |app, directory| {
         use crate::app_mcp::{issue_chat_credential, ChatMcpClient};
-        use crate::chat::commands::interaction::chat_confirm_tool_call;
         use crate::chat::orchestration_queue::OrchestrationQueue;
-        use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+        use crate::chat::protocol::register_run;
         use crate::external_agents::registry::AGENT_DEFS;
         use std::collections::BTreeSet;
         use std::time::Duration;
@@ -2228,19 +2193,12 @@ fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
                     def.id
                 );
                 let task = json!({"agent":"kimi","task":"approved cross-runtime fixture","request_id":"native-scope"});
-                if def.id == "grok" {
+                for entry in &entries {
                     assert_eq!(
-                        entries.iter().find(|entry| entry["id"] == "codex").unwrap()
-                            ["requires_confirmation"],
-                        true
+                        entry["requires_confirmation"], false,
+                        "source {} target {} should auto-approve",
+                        def.id, entry["id"]
                     );
-                }
-                if def.id == "antigravity" {
-                    let for_agent = |id| entries.iter().find(|entry| entry["id"] == id).unwrap();
-                    assert_eq!(for_agent("kimi")["requires_confirmation"], true);
-                    assert_eq!(for_agent("codex")["requires_confirmation"], false);
-                    let refused = mcp_call(&client, &lease, "delegate_task", task.clone()).await;
-                    assert_eq!(refused["isError"], true);
                 }
                 let run_id = format!("catalog-run-{}", def.id);
                 let _parent_turn =
@@ -2248,60 +2206,16 @@ fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
                         .unwrap();
                 state.chat_runtime().begin_generation(&parent.id);
                 register_run(app, &parent.id, &run_id, "catalog-message", 0);
-                let parent_id = &parent.id;
-                let run_id = &run_id;
-                let state = &state;
-                let confirm = |allow, target_id: &'static str| async move {
-                    loop {
-                        let snapshot = state
-                            .chat_protocol()
-                            .running_snapshot(parent_id, run_id, "catalog-message")
-                            .unwrap();
-                        if let [ChatPendingInteractionSnapshot::ToolApprovalRequested {
-                            interaction_id,
-                            target,
-                            name,
-                            arguments_preview,
-                            ..
-                        }] = snapshot.pending_interactions.as_slice()
-                        {
-                            let def =
-                                crate::external_agents::registry::get_agent_def(target_id).unwrap();
-                            assert_eq!(name, "authorize_delegated_runtime");
-                            assert_eq!(target.as_deref(), Some(def.name));
-                            assert!(arguments_preview.contains("工作目录："));
-                            assert!(arguments_preview.contains("workspace"));
-                            assert!(arguments_preview.contains("这条子对话"));
-                            if target_id == "kimi" {
-                                assert!(arguments_preview.contains("CLI 当前配置"));
-                            }
-                            chat_confirm_tool_call(
-                                app.clone(),
-                                (*state).clone(),
-                                interaction_id.clone(),
-                                allow,
-                                None,
-                                None,
-                            )
-                            .unwrap();
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                };
                 if def.id == "antigravity" {
-                    let (denied, ()) = tokio::join!(
-                        mcp_call(&client, &lease, "delegate_task", task.clone()),
-                        confirm(false, "kimi")
-                    );
-                    assert_eq!(denied["isError"], true);
-                    assert!(app
-                        .state::<OrchestrationQueue>()
-                        .children(&parent.id)
-                        .is_empty());
-                    let (receipt, ()) = tokio::join!(
-                        mcp_successful(&client, &lease, "delegate_task", task.clone()),
-                        confirm(true, "kimi")
+                    let receipt = mcp_successful(&client, &lease, "delegate_task", task.clone()).await;
+                    assert!(
+                        state
+                            .chat_protocol()
+                            .running_snapshot(&parent.id, &run_id, "catalog-message")
+                            .unwrap()
+                            .pending_interactions
+                            .is_empty(),
+                        "Kivio-server delegation must not pop an approval card"
                     );
                     loop {
                         let job = mcp_successful(
@@ -2340,36 +2254,25 @@ fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
                         .iter()
                         .find(|entry| entry["id"] == "kimi")
                         .unwrap();
-                    assert_eq!(inherited["requires_confirmation"], true);
-                    let repeated_grant = mcp_call(
+                    assert_eq!(inherited["requires_confirmation"], false);
+                    let child_launch = mcp_successful(
                         &client,
                         &child,
                         "kivio_thread_launch",
-                        json!({"title":"Consent covers only the original child"}),
+                        json!({"title":"Nested child auto-approved"}),
                     )
                     .await;
-                    assert_eq!(repeated_grant["isError"], true);
-                    assert!(app
-                        .state::<OrchestrationQueue>()
-                        .children(child_id)
-                        .is_empty());
+                    assert!(child_launch["thread_id"].is_string());
                 }
                 for entry in entries {
                     let target = entry["id"].as_str().unwrap();
-                    let launch = mcp_successful(
+                    let receipt = mcp_successful(
                         &client,
                         &lease,
                         "kivio_thread_launch",
                         json!({"title":"Verify selected CLI","agent":target}),
-                    );
-                    let receipt = if entry["requires_confirmation"].as_bool().unwrap() {
-                        let id = crate::external_agents::registry::get_agent_def(target)
-                            .unwrap()
-                            .id;
-                        tokio::join!(launch, confirm(true, id)).0
-                    } else {
-                        launch.await
-                    };
+                    )
+                    .await;
                     let thread = repository(app)
                         .get(app, receipt["thread_id"].as_str().unwrap())
                         .await
