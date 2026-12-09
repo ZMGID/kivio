@@ -33,16 +33,12 @@ function isTopLevelHeading(value: unknown): value is MdastHeading {
     && candidate.depth <= 3
 }
 
-/**
- * 目录只采用根级 Markdown heading。这样 fenced code 自动不是 heading，引用/列表内的
- * heading 也不会污染答案目录；原始 HTML details 块由 remark 当作 HTML block 保留。
- */
-export function parseMarkdownHeadingOutline(source: string): ParsedMarkdownHeading[] {
-  // ATX markers or a Setext underline must exist before parsing a heading.
-  // Most tool narration has neither, even when it contains a Markdown table.
-  if (!/^\s{0,3}(?:#{1,3}(?:[ \t]|$)|(?:=+|-+)[ \t]*$)/m.test(source)) return []
-  const tree = unified().use(remarkParse).parse(source) as unknown as MdastRoot
-  const headings: ParsedMarkdownHeading[] = []
+const HEADING_MARKER_RE = /^\s{0,3}(?:#{1,3}(?:[ \t]|$)|(?:=+|-+)[ \t]*$)/m
+const SIMPLE_ATX_HEADING_RE = /^ {0,3}(#{1,3})[ \t]+([^\n\r`*_~[\]<>$\\!&]+)$/
+const headingParser = unified().use(remarkParse)
+
+function appendTopLevelHeadingsFromAst(source: string, headings: ParsedMarkdownHeading[]): void {
+  const tree = headingParser.parse(source) as unknown as MdastRoot
   for (const node of tree.children) {
     if (!isTopLevelHeading(node)) continue
     const title = toString(node as Parameters<typeof toString>[0]).replace(/\s+/g, ' ').trim()
@@ -52,6 +48,46 @@ export function parseMarkdownHeadingOutline(source: string): ParsedMarkdownHeadi
       title,
       ordinal: headings.length,
     })
+  }
+}
+
+/**
+ * 目录只采用根级 Markdown heading。这样 fenced code 自动不是 heading，引用/列表内的
+ * heading 也不会污染答案目录；原始 HTML details 块由 remark 当作 HTML block 保留。
+ */
+export function parseMarkdownHeadingOutline(source: string): ParsedMarkdownHeading[] {
+  // ATX markers or a Setext underline must exist before parsing a heading.
+  // Most tool narration has neither, even when it contains a Markdown table.
+  if (!HEADING_MARKER_RE.test(source)) return []
+  const headings: ParsedMarkdownHeading[] = []
+  appendTopLevelHeadingsFromAst(source, headings)
+  return headings
+}
+
+export function parseMarkdownHeadingOutlineFromBlocks(
+  blocks: readonly string[],
+  fullSourceFallback?: string,
+): ParsedMarkdownHeading[] {
+  if (fullSourceFallback && /<details\b/i.test(fullSourceFallback)) {
+    return parseMarkdownHeadingOutline(fullSourceFallback)
+  }
+  const headings: ParsedMarkdownHeading[] = []
+  for (const block of blocks) {
+    if (!block || block.startsWith('```') || block.startsWith('~~~') || block.startsWith('|')) continue
+    if (!HEADING_MARKER_RE.test(block)) continue
+    const simple = SIMPLE_ATX_HEADING_RE.exec(block)
+    if (simple) {
+      const title = simple[2].replace(/[ \t]+#+[ \t]*$/, '').replace(/\s+/g, ' ').trim()
+      if (title) {
+        headings.push({
+          depth: simple[1].length as MarkdownHeadingDepth,
+          title,
+          ordinal: headings.length,
+        })
+      }
+      continue
+    }
+    appendTopLevelHeadingsFromAst(block, headings)
   }
   return headings
 }

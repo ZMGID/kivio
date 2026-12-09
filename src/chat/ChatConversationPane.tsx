@@ -1,4 +1,4 @@
-import { lazy, memo, Profiler, Suspense, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
+import { lazy, memo, Profiler, Suspense, useEffect, useRef, useState, type ProfilerOnRenderCallback, type ReactNode } from 'react'
 import { TriangleAlert, X } from 'lucide-react'
 import { BotDirectHistorySurface, BotDirectHistoryTitlebar } from './bots/BotDirectHistory'
 import { ChatImageViewer } from './ChatImageViewer'
@@ -21,10 +21,21 @@ import type { ChatHookPayload } from '../api/tauri'
 import type { Lang } from '../components/i18n'
 import { i18n } from '../components/i18n'
 import { VoiceComposerOrb } from './voice/VoiceTrigger'
+import { scheduleIdleTask } from './idleTask'
 
-const MessageList = lazy(() => import('./MessageList').then((module) => ({
-  default: module.MessageList,
-})))
+let warmedTimeline: typeof import('./MessageList').MessageList | undefined
+const loadTimeline = () => import('./MessageList').then(module => {
+  warmedTimeline = module.MessageList
+  return { default: module.MessageList }
+})
+const LazyTimeline = lazy(loadTimeline)
+
+function MessageList(props: MessageListProps) {
+  // React.lazy suspends once even when the idle import has already resolved.
+  // Choose once per mount so a completed import can't remount an active list.
+  const [Timeline] = useState(() => warmedTimeline ?? LazyTimeline)
+  return <Timeline {...props} />
+}
 
 function MessageListLoading() {
   return (
@@ -166,6 +177,7 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   onRender,
 }: ChatConversationPaneProps) {
   const transition = useConversationTransition()
+  useEffect(() => scheduleIdleTask(() => { void loadTimeline() }, 400), [])
   const [heroComposerEntered, setHeroComposerEntered] = useState(false)
   // 目标会话的数据到达前才遮挡；到达后同一个 MessageList 直接换内容，不再铺底色等排版稳定。
   const awaitingConversation = transition.loading && transition.targetConversationId !== currentConversationId

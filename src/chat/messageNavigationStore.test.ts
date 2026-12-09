@@ -2,8 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   beginMessageNavigationHydrate,
   beginStreamSettleEagerHydrate,
+  CHAT_SCROLL_QUIET_MS,
   endMessageNavigationHydrate,
   isMessageNavigationEagerHydrate,
+  noteChatViewportScrollActivity,
+  remainingChatScrollQuietMs,
   resetMessageNavigationStore,
   STREAM_SETTLE_EAGER_MS,
 } from './messageNavigationStore'
@@ -63,5 +66,17 @@ describe('messageNavigationStore', () => {
 
     endMessageNavigationHydrate(manual)
     expect(isMessageNavigationEagerHydrate()).toBe(false)
+  })
+
+  it('tracks active viewport scrolling quiet window and clears it on reset', () => {
+    expect(remainingChatScrollQuietMs(CHAT_SCROLL_QUIET_MS, 1000)).toBe(0)
+
+    noteChatViewportScrollActivity(1000)
+    expect(remainingChatScrollQuietMs(CHAT_SCROLL_QUIET_MS, 1045)).toBe(CHAT_SCROLL_QUIET_MS - 45)
+    expect(remainingChatScrollQuietMs(CHAT_SCROLL_QUIET_MS, 1000 + CHAT_SCROLL_QUIET_MS)).toBe(0)
+
+    noteChatViewportScrollActivity(2000)
+    resetMessageNavigationStore()
+    expect(remainingChatScrollQuietMs(CHAT_SCROLL_QUIET_MS, 2010)).toBe(0)
   })
 })

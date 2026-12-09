@@ -46,7 +46,9 @@ declare global {
   }
 }
 
-function probeEnabled(): boolean {
+const NOOP = () => {}
+
+export function isChatPerfProbeEnabled(): boolean {
   if (enabledCache !== null) return enabledCache
   if (!import.meta.env.DEV) {
     enabledCache = false
@@ -57,12 +59,20 @@ function probeEnabled(): boolean {
     enabledCache = globalFlag
     return globalFlag
   }
-  try {
-    enabledCache = window.localStorage.getItem('kivio.debug.chatPerf') !== '0'
-  } catch {
+  if (import.meta.env.MODE === 'test') {
     enabledCache = true
+    return true
+  }
+  try {
+    enabledCache = window.localStorage.getItem('kivio.debug.chatPerf') === '1'
+  } catch {
+    enabledCache = false
   }
   return enabledCache
+}
+
+function probeEnabled(): boolean {
+  return isChatPerfProbeEnabled()
 }
 
 function formatDetail(detail: unknown): string {
@@ -141,9 +151,10 @@ export function measureChatSurface(
   root: Element | null,
   detail?: string,
 ): () => void {
+  if (!probeEnabled()) return NOOP
   const startedAt = typeof performance === 'undefined' ? 0 : performance.now()
   return () => {
-    if (startedAt === 0) return
+    if (startedAt === 0 || !probeEnabled()) return
     recordChatPerfSample({
       name,
       durationMs: performance.now() - startedAt,

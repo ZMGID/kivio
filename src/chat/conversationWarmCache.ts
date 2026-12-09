@@ -43,24 +43,41 @@ const IDLE_TTL_MS = 5 * 60_000
 const MAX_ENTRIES = 4
 const MAX_BYTES = 24 * 1024 * 1024
 
+const retainedBytesCache = new WeakMap<object, number>()
+
 // Charge strings at UTF-16 width and account for collection slots and field names.
 // Walk the already-loaded JSON values without building a serialized copy of tool results.
 function retainedBytes(value: unknown, budget: number, depth = 0): number {
   if (typeof value === 'string') return 16 + value.length * 2
   if (value == null || typeof value !== 'object') return 8
   if (depth > 128) return MAX_BYTES + 1
+  if (depth >= 1) {
+    const cached = retainedBytesCache.get(value)
+    if (cached !== undefined) return cached
+  }
   let bytes = 32
+  let truncated = false
   if (Array.isArray(value)) {
     for (const item of value) {
       bytes += 8 + retainedBytes(item, budget - bytes, depth + 1)
-      if (bytes > budget) break
+      if (bytes > budget) {
+        truncated = true
+        break
+      }
     }
   } else {
-    for (const key in value) {
-      if (!Object.hasOwn(value, key)) continue
-      bytes += 16 + 2 * key.length + retainedBytes(Reflect.get(value, key), budget - bytes, depth + 1)
-      if (bytes > budget) break
+    const record = value as Record<string, unknown>
+    for (const key in record) {
+      if (!Object.hasOwn(record, key)) continue
+      bytes += 16 + 2 * key.length + retainedBytes(record[key], budget - bytes, depth + 1)
+      if (bytes > budget) {
+        truncated = true
+        break
+      }
     }
+  }
+  if (!truncated && depth >= 1) {
+    retainedBytesCache.set(value, bytes)
   }
   return bytes
 }

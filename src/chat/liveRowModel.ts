@@ -43,6 +43,7 @@ export type LiveRowModel = {
   /** Stable resolvers — same function identity for the life of the model. */
   resolveMessageKey: (messageId: string) => string
   resolveGroupKey: (groupId: string) => string
+  hasAliases: () => boolean
   reset: () => void
 }
 
@@ -182,6 +183,7 @@ export function createLiveRowModel(): LiveRowModel {
 
   const resolveMessageKey = (messageId: string) => messageOrigins.get(messageId) ?? messageId
   const resolveGroupKey = (groupId: string) => groupOrigins.get(groupId) ?? `group-${groupId}`
+  const hasAliases = () => messageOrigins.size > 0 || groupOrigins.size > 0
 
-  return { sync, resolveMessageKey, resolveGroupKey, reset }
+  return { sync, resolveMessageKey, resolveGroupKey, hasAliases, reset }
 }

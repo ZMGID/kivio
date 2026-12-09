@@ -99,7 +99,6 @@ import {
 } from './optimisticSidebar'
 import { additionalDirectoriesOf, isPlainBlankConversation } from './conversationFields'
 import { isEmptyChatPresentation } from './emptyHero'
-import { scheduleIdleTask } from './idleTask'
 import {
   chatTitlebarMacInsetClass,
   chatTitlebarRowClass,
@@ -1245,13 +1244,6 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     return subscribeSettings((next) => {
       setUiLang((next.settingsLanguage as Lang) || 'zh')
     })
-  }, [])
-
-  // Only warm the timeline at chat startup. Center pages load when their routes are opened.
-  useEffect(() => {
-    return scheduleIdleTask(() => {
-      void import('./MessageList')
-    }, 400)
   }, [])
 
   const onReturnedToConversation = useCallback(() => {

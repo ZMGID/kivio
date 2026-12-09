@@ -48,6 +48,7 @@ import { citationPopoverPosition, type CitationPopoverPosition } from './citatio
 import { isWebCitation } from './webSearchCitations'
 import { ChatInlineImage } from './ChatInlineImage'
 import { MarkdownStreamingContext } from './markdownStreaming'
+import { isMessageNavigationEagerHydrate, remainingChatScrollQuietMs } from './messageNavigationStore'
 import { LiveRevealContext, useRevealedText } from './streamReveal'
 import { readSettledBlock, rememberSettledBlock } from './settledMarkdownBlocks'
 import { buildMarkdownEntry, getSettledMarkdownCacheEntry, getSettledMarkdownOutline, type SettledMarkdownCacheEntry } from './settledMarkdownCache'
@@ -58,7 +59,7 @@ import {
 import { ChatHeavyIsland } from './ChatHeavyIsland'
 import { HtmlFrame } from './HtmlFrame'
 import { readThemeKey, readThemeToken, useThemeKey } from './chatTheme'
-import { useConversationTransition } from './conversationTransitionStore'
+import { getConversationTransitionSnapshot } from './conversationTransitionStore'
 import { api } from '../api/tauri'
 import { copyToClipboard } from '../utils/clipboard'
 import { Button, IconButton } from '../components/Button'
@@ -272,80 +273,73 @@ function looksLikeJsx(code: string): boolean {
   return /<\/?[A-Za-z][\w:.-]*(?:\s|>|\/>)/.test(code)
 }
 
+const CSS_RULES: TokenRule[] = [
+  { className: syntax.comment, pattern: tokenPattern(String.raw`\/\*[\s\S]*?\*\/`) },
+  { className: syntax.string, pattern: tokenPattern(String.raw`'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`) },
+  { className: syntax.selector, pattern: tokenPattern(String.raw`[#.][A-Za-z_][\w-]*`) },
+  { className: syntax.atRule, pattern: tokenPattern(String.raw`@[A-Za-z-]+`) },
+  { className: syntax.keyword, pattern: tokenPattern(String.raw`\b[A-Za-z-]+(?=\s*:)`) },
+  { className: syntax.unit, pattern: tokenPattern(String.raw`#[\da-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|s|ms)?\b`) },
+  { className: syntax.cssKw, pattern: tokenPattern(String.raw`\b(?:border-box|flex|grid|block|inline|none|relative|absolute|fixed|sticky|solid|transparent)\b`) },
+  { className: syntax.punct, pattern: tokenPattern(String.raw`[{}():;,>+~*-]+`) },
+]
+
+const HTML_RULES: TokenRule[] = [
+  { className: syntax.comment, pattern: tokenPattern(String.raw`<!--[\s\S]*?-->`) },
+  { className: syntax.tag, pattern: tokenPattern(String.raw`<\/?[A-Za-z][\w:-]*`) },
+  { className: syntax.attr, pattern: tokenPattern(String.raw`\b[A-Za-z_:][\w:.-]*(?=\=)`) },
+  { className: syntax.string, pattern: tokenPattern(String.raw`'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`) },
+  { className: syntax.punct, pattern: tokenPattern(String.raw`\/?>|=`) },
+]
+
+const JSON_RULES: TokenRule[] = [
+  { className: syntax.keyword, pattern: tokenPattern(String.raw`"(?:\\.|[^"\\])*"(?=\s*:)`) },
+  { className: syntax.string, pattern: tokenPattern(String.raw`"(?:\\.|[^"\\])*"`) },
+  { className: syntax.literal, pattern: tokenPattern(String.raw`\b(?:true|false|null)\b`) },
+  { className: syntax.number, pattern: tokenPattern(String.raw`-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b`) },
+  { className: syntax.punct, pattern: tokenPattern(String.raw`[{}[\]:,]+`) },
+]
+
+const PYTHON_RULES: TokenRule[] = [
+  { className: syntax.comment, pattern: tokenPattern(String.raw`#[^\n]*`) },
+  { className: syntax.string, pattern: tokenPattern(String.raw`'''[\s\S]*?'''|"""[\s\S]*?"""|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`) },
+  { className: syntax.keyword, pattern: tokenPattern(String.raw`\b(?:${pythonKeywords})\b`) },
+  { className: syntax.fn, pattern: tokenPattern(String.raw`\b[A-Za-z_]\w*(?=\s*\()`) },
+  { className: syntax.number, pattern: tokenPattern(String.raw`\b\d+(?:\.\d+)?\b`) },
+  { className: syntax.punct, pattern: tokenPattern(String.raw`[{}()[\].,;:+\-*/%=&|!<>?]+`) },
+]
+
+const SHELL_RULES: TokenRule[] = [
+  { className: syntax.comment, pattern: tokenPattern(String.raw`#[^\n]*`) },
+  { className: syntax.string, pattern: tokenPattern(String.raw`'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`) },
+  { className: syntax.keyword, pattern: tokenPattern(String.raw`\b(?:case|cat|cd|cp|do|done|echo|elif|else|esac|export|fi|for|function|git|grep|if|mkdir|mv|npm|rg|rm|sed|then|while)\b`) },
+  { className: syntax.type, pattern: tokenPattern(String.raw`\$[A-Za-z_]\w*|\$\{[^}]+\}`) },
+  { className: syntax.number, pattern: tokenPattern(String.raw`\b\d+\b`) },
+  { className: syntax.punct, pattern: tokenPattern(String.raw`[|&;<>(){}[\]!*?=]+`) },
+]
+
+const RUST_RULES = cLikeRules(rustKeywords)
+const JSX_RULES = jsxRules(jsKeywords)
+const JS_RULES = cLikeRules(jsKeywords)
+
+const FALLBACK_RULES: TokenRule[] = [
+  { className: syntax.comment, pattern: tokenPattern(String.raw`\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/`) },
+  { className: syntax.string, pattern: tokenPattern(String.raw`'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`) },
+  { className: syntax.number, pattern: tokenPattern(String.raw`\b\d+(?:\.\d+)?\b`) },
+]
+
 function rulesForLanguage(language: string, code = ''): TokenRule[] {
-  if (language === 'css') {
-    return [
-      { className: syntax.comment, pattern: tokenPattern(String.raw`\/\*[\s\S]*?\*\/`) },
-      { className: syntax.string, pattern: tokenPattern(String.raw`'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`) },
-      { className: syntax.selector, pattern: tokenPattern(String.raw`[#.][A-Za-z_][\w-]*`) },
-      { className: syntax.atRule, pattern: tokenPattern(String.raw`@[A-Za-z-]+`) },
-      { className: syntax.keyword, pattern: tokenPattern(String.raw`\b[A-Za-z-]+(?=\s*:)`) },
-      { className: syntax.unit, pattern: tokenPattern(String.raw`#[\da-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|s|ms)?\b`) },
-      { className: syntax.cssKw, pattern: tokenPattern(String.raw`\b(?:border-box|flex|grid|block|inline|none|relative|absolute|fixed|sticky|solid|transparent)\b`) },
-      { className: syntax.punct, pattern: tokenPattern(String.raw`[{}():;,>+~*-]+`) },
-    ]
-  }
-
-  if (language === 'html' || language === 'xml') {
-    return [
-      { className: syntax.comment, pattern: tokenPattern(String.raw`<!--[\s\S]*?-->`) },
-      { className: syntax.tag, pattern: tokenPattern(String.raw`<\/?[A-Za-z][\w:-]*`) },
-      { className: syntax.attr, pattern: tokenPattern(String.raw`\b[A-Za-z_:][\w:.-]*(?=\=)`) },
-      { className: syntax.string, pattern: tokenPattern(String.raw`'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`) },
-      { className: syntax.punct, pattern: tokenPattern(String.raw`\/?>|=`) },
-    ]
-  }
-
-  if (language === 'json') {
-    return [
-      { className: syntax.keyword, pattern: tokenPattern(String.raw`"(?:\\.|[^"\\])*"(?=\s*:)`) },
-      { className: syntax.string, pattern: tokenPattern(String.raw`"(?:\\.|[^"\\])*"`) },
-      { className: syntax.literal, pattern: tokenPattern(String.raw`\b(?:true|false|null)\b`) },
-      { className: syntax.number, pattern: tokenPattern(String.raw`-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b`) },
-      { className: syntax.punct, pattern: tokenPattern(String.raw`[{}[\]:,]+`) },
-    ]
-  }
-
-  if (language === 'py' || language === 'python') {
-    return [
-      { className: syntax.comment, pattern: tokenPattern(String.raw`#[^\n]*`) },
-      { className: syntax.string, pattern: tokenPattern(String.raw`'''[\s\S]*?'''|"""[\s\S]*?"""|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`) },
-      { className: syntax.keyword, pattern: tokenPattern(String.raw`\b(?:${pythonKeywords})\b`) },
-      { className: syntax.fn, pattern: tokenPattern(String.raw`\b[A-Za-z_]\w*(?=\s*\()`) },
-      { className: syntax.number, pattern: tokenPattern(String.raw`\b\d+(?:\.\d+)?\b`) },
-      { className: syntax.punct, pattern: tokenPattern(String.raw`[{}()[\].,;:+\-*/%=&|!<>?]+`) },
-    ]
-  }
-
-  if (language === 'sh' || language === 'shell' || language === 'bash') {
-    return [
-      { className: syntax.comment, pattern: tokenPattern(String.raw`#[^\n]*`) },
-      { className: syntax.string, pattern: tokenPattern(String.raw`'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`) },
-      { className: syntax.keyword, pattern: tokenPattern(String.raw`\b(?:case|cat|cd|cp|do|done|echo|elif|else|esac|export|fi|for|function|git|grep|if|mkdir|mv|npm|rg|rm|sed|then|while)\b`) },
-      { className: syntax.type, pattern: tokenPattern(String.raw`\$[A-Za-z_]\w*|\$\{[^}]+\}`) },
-      { className: syntax.number, pattern: tokenPattern(String.raw`\b\d+\b`) },
-      { className: syntax.punct, pattern: tokenPattern(String.raw`[|&;<>(){}[\]!*?=]+`) },
-    ]
-  }
-
-  if (language === 'rust' || language === 'rs') {
-    return cLikeRules(rustKeywords)
-  }
-
-  if (language === 'jsx' || language === 'tsx') {
-    return jsxRules(jsKeywords)
-  }
-
+  if (language === 'css') return CSS_RULES
+  if (language === 'html' || language === 'xml') return HTML_RULES
+  if (language === 'json') return JSON_RULES
+  if (language === 'py' || language === 'python') return PYTHON_RULES
+  if (language === 'sh' || language === 'shell' || language === 'bash') return SHELL_RULES
+  if (language === 'rust' || language === 'rs') return RUST_RULES
+  if (language === 'jsx' || language === 'tsx') return JSX_RULES
   if (language === 'js' || language === 'javascript' || language === 'ts' || language === 'typescript') {
-    if (looksLikeJsx(code)) return jsxRules(jsKeywords)
-    return cLikeRules(jsKeywords)
+    return looksLikeJsx(code) ? JSX_RULES : JS_RULES
   }
-
-  return [
-    { className: syntax.comment, pattern: tokenPattern(String.raw`\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/`) },
-    { className: syntax.string, pattern: tokenPattern(String.raw`'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"`) },
-    { className: syntax.number, pattern: tokenPattern(String.raw`\b\d+(?:\.\d+)?\b`) },
-  ]
+  return FALLBACK_RULES
 }
 
 // 高亮结果缓存：键 = 语言 + 源码。虚拟列表会卸载屏外气泡，往回翻或切回同一会话时同一批
@@ -447,6 +441,40 @@ function mermaidThemeVariables() {
   }
 }
 
+type SharedCodeViewportObserver = {
+  observer: IntersectionObserver
+  callbacks: Map<Element, (entry: IntersectionObserverEntry) => void>
+}
+const sharedCodeViewportObservers = new WeakMap<Element, SharedCodeViewportObserver>()
+
+function observeCodeBlockNearViewport(
+  viewport: Element,
+  figure: HTMLElement,
+  callback: (entry: IntersectionObserverEntry) => void,
+): () => void {
+  let shared = sharedCodeViewportObservers.get(viewport)
+  if (!shared) {
+    const callbacks = new Map<Element, (entry: IntersectionObserverEntry) => void>()
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        callbacks.get(entry.target)?.(entry)
+      }
+    }, { root: viewport, rootMargin: '640px 0px' })
+    shared = { observer, callbacks }
+    sharedCodeViewportObservers.set(viewport, shared)
+  }
+  shared.callbacks.set(figure, callback)
+  shared.observer.observe(figure)
+  return () => {
+    shared.callbacks.delete(figure)
+    shared.observer.unobserve(figure)
+    if (shared.callbacks.size === 0) {
+      shared.observer.disconnect()
+      sharedCodeViewportObservers.delete(viewport)
+    }
+  }
+}
+
 function highlightNearViewport(code: string) {
   return code.length > 1024 && typeof IntersectionObserver !== 'undefined'
 }
@@ -458,19 +486,46 @@ function CodeBlock({ code, language, actions }: { code: string; language: string
   // 所以这里自己读：定稿变 false 后仍会重渲，再走缓存高亮。岛一旦 hydrate 不拆这块，<pre>/<code> 仍在。
   const streaming = useContext(MarkdownStreamingContext)
   const figureRef = useRef<HTMLElement>(null)
-  const [approached, setApproached] = useState(false)
+  const hasCachedTokens = highlightCache.has(`${language}\n${normalizedCode}`)
+  const [approached, setApproached] = useState(hasCachedTokens)
   // A single virtual message can contain many screens of code. Keep its full
   // selectable text and toolbar in layout, and mount the expensive token spans
   // just ahead of the reader. Keep them mounted when scrolling back.
-  const waitForViewport = highlightNearViewport(code)
+  const waitForViewport = !hasCachedTokens && highlightNearViewport(code)
   useEffect(() => {
     const figure = figureRef.current
     if (streaming || !waitForViewport || approached || !figure) return
-    const observer = new IntersectionObserver(([entry]) => {
-      if (entry?.isIntersecting) setApproached(true)
-    }, { root: figure.closest('.chat-scroll-viewport'), rootMargin: '640px 0px' })
-    observer.observe(figure)
-    return () => observer.disconnect()
+    const viewport = figure.closest('.chat-scroll-viewport')
+    if (!viewport) {
+      setApproached(true)
+      return
+    }
+    let settleTimer: number | undefined
+    const clearTimer = () => {
+      if (settleTimer !== undefined) {
+        window.clearTimeout(settleTimer)
+        settleTimer = undefined
+      }
+    }
+    const scheduleApproach = () => {
+      clearTimer()
+      if (import.meta.env.MODE !== 'test' && !isMessageNavigationEagerHydrate()) {
+        const waitMs = remainingChatScrollQuietMs()
+        if (waitMs > 0) {
+          settleTimer = window.setTimeout(scheduleApproach, waitMs)
+          return
+        }
+      }
+      setApproached(true)
+    }
+    const unobserve = observeCodeBlockNearViewport(viewport, figure, (entry) => {
+      if (entry.isIntersecting) scheduleApproach()
+      else clearTimer()
+    })
+    return () => {
+      clearTimer()
+      unobserve()
+    }
   }, [approached, streaming, waitForViewport])
   const highlighted = useMemo(
     () => (streaming || (waitForViewport && !approached) ? null : highlightCode(normalizedCode, language)),
@@ -516,27 +571,23 @@ function CodeBlock({ code, language, actions }: { code: string; language: string
 }
 
 function DeferredCodeBlock({ code, language }: { code: string; language: string }) {
-  // 会话切换 / 导航·回底 settle / 流式中 / 流式结束短窗：同步 hydrate。
-  // 流式时若仍 180ms 延迟，代码块从占位撑开 → 高度突跳 → 贴底丢帧再抽。
-  // 平常回翻历史仍延迟，省成本。
-  const { loading: conversationOpening } = useConversationTransition()
+  // 会话切换 / 导航·回底 settle / 流式中 / 流式结束短窗 / 已命中高亮缓存：同步 hydrate。
+  // 挂载时读一次切换快照即可，避免订阅外部 store 让每次切换开关都重渲全屏所有代码块。
+  const [conversationOpening] = useState(() => getConversationTransitionSnapshot().loading)
   const streaming = useContext(MarkdownStreamingContext)
+  const normalizedCode = useMemo(() => normalizeCodeBlockText(code), [code])
+  const hasCachedTokens = highlightCache.has(`${language}\n${normalizedCode}`)
   // ⚠️ fallback 必须与 CodeBlock 逐像素同几何：同 figure（my-3 + border）、同 pre
   // padding（pt-10 pb-4 px-4）、同 nowrap 横向滚动、渲染**全文**（不截断）。
-  // 回翻历史时行先按 fallback 首测入列，空闲时 hydrate 换真身；
-  // fallback 与真身的任何高度差都需要补偿，也会移动行内的阅读位置。旧 fallback 是裸
-  // pre（少 24px 外边距/边框、py-4 vs pt-10）+ pre-wrap（长行换行）+ >14k 截断，
-  // 三处全在制造高度差。纯文本是单个 text node，渲染很便宜 —— 贵的是高亮 token
-  // span，所以全文照渲、只延后高亮。
   return (
     <ChatHeavyIsland
       minHeight={0}
       delayMs={180}
-      eager={conversationOpening || streaming || highlightNearViewport(code)}
+      eager={conversationOpening || streaming || hasCachedTokens || highlightNearViewport(code)}
       fallback={(
         <figure className="not-prose relative my-3 overflow-hidden rounded-lg border border-[var(--border-input)] bg-[var(--bg-input)] text-neutral-950 shadow-sm">
           <pre className="custom-scrollbar m-0 max-w-full overflow-x-auto bg-transparent px-4 pb-4 pt-10 text-[13px] leading-6 text-neutral-900">
-            <code className="font-mono">{normalizeCodeBlockText(code)}</code>
+            <code className="font-mono">{normalizedCode}</code>
           </pre>
         </figure>
       )}
@@ -723,7 +774,7 @@ function MermaidBlock({ code }: { code: string }) {
   const themeKey = useThemeKey()
   const cacheKey = `${themeKey}\n${normalizedCode}`
   const hasCached = mermaidSvgCache.has(cacheKey)
-  const { loading: conversationOpening } = useConversationTransition()
+  const [conversationOpening] = useState(() => getConversationTransitionSnapshot().loading)
 
   // 将 import('mermaid') 与 mermaid.render() 放在 ChatHeavyIsland 内部，
   // 真正把非命中缓存的图表推迟到空闲帧；已缓存图和切会话首屏保持 eager 同步挂载。
@@ -1722,10 +1773,28 @@ function InlinePluginEntity({ plugin }: { plugin: ComposerPluginItem }) {
   )
 }
 
-function MarkdownInlineCode(props: AstElementProps<'code'>) {
-  const context = useContext(MarkdownReferencesContext)
+function MarkdownAtInlineCode({
+  trimmed,
+  conversationId,
+  fallbackProps,
+}: {
+  trimmed: string
+  conversationId?: string | null
+  fallbackProps: AstElementProps<'code'>
+}) {
   const { bots } = useBotsSnapshot()
   const plugins = useComposerPlugins()
+  const bot = resolveBotByRef(bots, { name: trimmed })
+  if (bot) return <InlineBotEntity bot={bot} />
+  const plugin = resolvePluginByRef(plugins, trimmed)
+  if (plugin) return <InlinePluginEntity plugin={plugin} />
+  const fileFromAt = parseInlineFileReference(trimmed.slice(1), true)
+  if (fileFromAt) return <InlineFileEntity file={fileFromAt} conversationId={conversationId} />
+  return <PlainInlineCode {...fallbackProps} />
+}
+
+function MarkdownInlineCode(props: AstElementProps<'code'>) {
+  const context = useContext(MarkdownReferencesContext)
   const raw = codeChildrenToString(props.children)
   if (props.className?.includes('language-') || raw.includes('\n')) {
     return <PlainInlineCode {...props} />
@@ -1733,12 +1802,13 @@ function MarkdownInlineCode(props: AstElementProps<'code'>) {
   const trimmed = raw.trim()
   if (!trimmed) return <PlainInlineCode {...props} />
   if (trimmed.startsWith('@')) {
-    const bot = resolveBotByRef(bots, { name: trimmed })
-    if (bot) return <InlineBotEntity bot={bot} />
-    const plugin = resolvePluginByRef(plugins, trimmed)
-    if (plugin) return <InlinePluginEntity plugin={plugin} />
-    const fileFromAt = parseInlineFileReference(trimmed.slice(1), true)
-    if (fileFromAt) return <InlineFileEntity file={fileFromAt} conversationId={context.conversationId} />
+    return (
+      <MarkdownAtInlineCode
+        trimmed={trimmed}
+        conversationId={context.conversationId}
+        fallbackProps={props}
+      />
+    )
   }
   const cmdOrSkill = parseInlineCommandOrSkill(trimmed)
   if (cmdOrSkill) {
@@ -1848,14 +1918,15 @@ function parseStreamingBlocks(markdown: string): string[] {
 // this block from the surrounding Markdown. Only bypass inline parsing when
 // every cell is plain text and every row has exactly the declared columns.
 function renderPlainDataTable({ content, components }: BlockProps) {
-  if (content.length < 4096 || !content.startsWith('|') || !components) return null
+  if (!content.startsWith('|') || !components) return null
   const lines = content.trimEnd().split('\n')
   if (lines.length < 3 || !lines.every(line => line.startsWith('|') && line.endsWith('|'))) return null
   const cells = (line: string) => line.slice(1, -1).split('|').map(cell => cell.replace(/^[ \t]+|[ \t]+$/g, ''))
   const delimiters = cells(lines[1])
   if (!delimiters.every(cell => /^:?-+:?$/.test(cell))) return null
   const rows = [lines[0], ...lines.slice(2)].map(cells)
-  if (!rows.every(row => row.length === delimiters.length && row.every(cell => /^[\p{L}\p{N} -]*$/u.test(cell)))) return null
+  if (!rows.every(row => row.length === delimiters.length
+    && row.every(cell => /^[\p{L}\p{N} .,:%+;/()（）#—–'"、，。：；-]*$/u.test(cell) && !/https?:\/\/|www\.|mailto:/i.test(cell)))) return null
   const styles = delimiters.map(cell => {
     const left = cell.startsWith(':')
     if (cell.endsWith(':')) return { textAlign: left ? 'center' as const : 'right' as const }
@@ -1871,13 +1942,133 @@ function renderPlainDataTable({ content, components }: BlockProps) {
   </Table>
 }
 
+const SIMPLE_PLAIN_SEGMENT_RE = /^[^*`\n\r_~[\]<>$@\\!&]+$/
+const SIMPLE_URL_RE = /https?:\/\/|www\.|mailto:/i
+const SIMPLE_BLOCK_START_RE = /^(?:[\p{L}“”‘’「」（(]|\*\*[\p{L}\p{N}]|`[^`\s])/u
+const SIMPLE_INLINE_TOKEN_RE = /`([^`\n\r]+)`|\*\*([\p{L}\p{N}](?:[^*`\n\r_~[\]<>$@\\!&]*[\p{L}\p{N}])?)\*\*/gu
+
+function tokenizeSimpleInlineLine(line: string, components: Components | undefined): ReactNode[] | null {
+  if (!line || line.includes('\n') || line.includes('\r')) return null
+  if (!line.includes('*') && !line.includes('`')) {
+    return SIMPLE_PLAIN_SEGMENT_RE.test(line) && !SIMPLE_URL_RE.test(line) ? [line] : null
+  }
+  const CodeTag = components?.code ?? 'code'
+  const StrongTag = components?.strong ?? 'strong'
+  const nodes: ReactNode[] = []
+  let cursor = 0
+  let tokenKey = 0
+  SIMPLE_INLINE_TOKEN_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = SIMPLE_INLINE_TOKEN_RE.exec(line)) !== null) {
+    const start = match.index
+    const rawToken = match[0]
+    const end = start + rawToken.length
+    if (start > cursor) {
+      const plain = line.slice(cursor, start)
+      if (!SIMPLE_PLAIN_SEGMENT_RE.test(plain) || SIMPLE_URL_RE.test(plain)) return null
+      nodes.push(plain)
+    }
+    if (match[1] !== undefined) {
+      const codeText = match[1]
+      // Reject adjacent backticks (``code``) or leading/trailing space stripping edge cases
+      if (
+        (start > 0 && line[start - 1] === '`')
+        || (end < line.length && line[end] === '`')
+        || codeText.startsWith(' ')
+        || codeText.endsWith(' ')
+      ) {
+        return null
+      }
+      nodes.push(<CodeTag key={`c-${tokenKey++}`}>{codeText}</CodeTag>)
+    } else if (match[2] !== undefined) {
+      const boldText = match[2]
+      if (
+        (start > 0 && line[start - 1] === '*')
+        || (end < line.length && line[end] === '*')
+        || SIMPLE_URL_RE.test(boldText)
+      ) {
+        return null
+      }
+      nodes.push(<StrongTag key={`b-${tokenKey++}`}>{boldText}</StrongTag>)
+    }
+    cursor = end
+  }
+  if (cursor < line.length) {
+    const tail = line.slice(cursor)
+    if (!SIMPLE_PLAIN_SEGMENT_RE.test(tail) || SIMPLE_URL_RE.test(tail)) return null
+    nodes.push(tail)
+  }
+  return nodes.length > 0 ? nodes : null
+}
+
+function renderSimpleInlineBlock(source: string, components: Components | undefined): ReactNode | null {
+  // 1. Single-line paragraph with plain text, **bold**, and/or `inline code`
+  if (!source.includes('\n') && !source.includes('\r')) {
+    if (!SIMPLE_BLOCK_START_RE.test(source)) return null
+    if (!source.includes('*') && !source.includes('`')) {
+      return SIMPLE_PLAIN_SEGMENT_RE.test(source) && !SIMPLE_URL_RE.test(source) ? <p>{source}</p> : null
+    }
+    const tokens = tokenizeSimpleInlineLine(source, components)
+    if (!tokens) return null
+    const PTag = components?.p ?? 'p'
+    return <PTag>{tokens}</PTag>
+  }
+  // 2. Flat unordered list (`- item`) with plain text, **bold**, and/or `inline code`
+  if (source.startsWith('- ')) {
+    const lines = source.split('\n')
+    const UlTag = components?.ul ?? 'ul'
+    const LiTag = components?.li ?? 'li'
+    const items: ReactNode[] = []
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      if (!line.startsWith('- ')) return null
+      const body = line.slice(2)
+      // Reject nested block constructs (`- ## Heading`, `- > Quote`, `- 1. Ordered`, `- - Sublist`, `- [x] Task`)
+      if (!SIMPLE_BLOCK_START_RE.test(body)) return null
+      const tokens = tokenizeSimpleInlineLine(body, components)
+      if (!tokens) return null
+      items.push(<LiTag key={i}>{tokens}</LiTag>)
+    }
+    return <UlTag>{items}</UlTag>
+  }
+  return null
+}
+
 const ChatMarkdownBlock = memo(function ChatMarkdownBlock(props: BlockProps) {
   const streaming = useContext(MarkdownStreamingContext)
   // Only reuse a cached element at mount. A live reply keeps its mounted
   // images, previews and selection when its final text is committed.
-  const [warm] = useState(() => streaming || props.isIncomplete ? null : {
-    content: props.content,
-    children: readSettledBlock(props.shouldNormalizeHtmlIndentation ? normalizeHtmlIndentation(props.content) : props.content),
+  const [warm] = useState(() => {
+    if (streaming || props.isIncomplete) return null
+    const source = props.shouldNormalizeHtmlIndentation ? normalizeHtmlIndentation(props.content) : props.content
+    let children = readSettledBlock(source)
+    if (!children && source.startsWith('#')) {
+      const heading = /^(#{1,6}) ([^\n\r`*_~[\]<>$@\\!&]+)$/.exec(source)
+      if (heading && !SIMPLE_URL_RE.test(heading[2])) {
+        const tag = `h${heading[1].length}` as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6'
+        const HeadingTag = props.components?.[tag] ?? tag
+        children = <HeadingTag>{heading[2].replace(/ #+$/, '')}</HeadingTag>
+        rememberSettledBlock(source, children)
+      }
+    }
+    // Streamdown has already split this top-level block. A plain closed fence
+    // contains literal text. Leave nested fences, info strings and custom
+    // language plugins to the full Markdown pipeline.
+    if (!children && source.startsWith('```')) {
+      const fence = /^`{3}([a-z0-9]+)\n([^`\r\0]*\n)`{3}$/.exec(source)
+      if (fence && Object.hasOwn(LANGUAGE_LABELS, fence[1]) && fence[1] !== 'html' && fence[1] !== 'mermaid') {
+        children = <MarkdownPre><code className={`language-${fence[1]}`}>{fence[2]}</code></MarkdownPre>
+        rememberSettledBlock(source, children)
+      }
+    }
+    if (!children) {
+      const inlineBlock = renderSimpleInlineBlock(source, props.components)
+      if (inlineBlock) {
+        children = inlineBlock
+        rememberSettledBlock(source, children)
+      }
+    }
+    return { content: props.content, children }
   })
   if (!props.content.trim()) return null
   if (warm?.children != null && warm.content === props.content && !streaming && !props.isIncomplete) return <>{warm.children}</>
@@ -1916,8 +2107,10 @@ const MarkdownDocument = memo(function MarkdownDocument({
   // 同步切块并直接渲染 Block：Streamdown 外壳的 streaming 模式会把块数组延迟到
   // useEffect + startTransition 提交，导致流式每帧渲染两遍、settle 那一帧测量到旧高度。
   const blocks = useMemo(
-    () => (streaming ? parseStreamingBlocks : parseMarkdownIntoBlocks)(entry.normalized),
-    [entry.normalized, streaming],
+    () => (streaming
+      ? parseStreamingBlocks(entry.normalized)
+      : (entry.blocks ??= parseMarkdownIntoBlocks(entry.normalized))),
+    [entry, streaming],
   )
   const outlineItems = useMemo<MarkdownHeadingOutlineItem[]>(() => {
     if (!outlineSourceId || streaming || !entry.outline) return []
@@ -1928,14 +2121,14 @@ const MarkdownDocument = memo(function MarkdownDocument({
     const root = documentRoot
     if (!root) return
     let published = false
-    const apply = () => {
+    const apply = (): boolean => {
       // Match the outline parser's root-only heading policy. Nested headings
       // and empty headings must not shift every subsequent anchor by one.
       const headings = [...root.querySelectorAll<HTMLElement>('h1, h2, h3')].filter((heading) => (
         !heading.closest('blockquote, li, details')
         && (heading.textContent?.trim() || [...heading.querySelectorAll('img')].some((image) => image.alt.trim()))
       ))
-      if (headings.length < outlineItems.length) return
+      if (headings.length < outlineItems.length) return false
       outlineItems.forEach((item, index) => {
         const heading = headings[index]
         if (heading) heading.id = item.anchorId
@@ -1944,12 +2137,19 @@ const MarkdownDocument = memo(function MarkdownDocument({
         published = true
         onOutlineSourceChange?.({ ownerMessageId: outlineOwnerMessageId, sourceId: outlineSourceId, items: outlineItems })
       }
+      return true
+    }
+    if (apply()) {
+      return () => {
+        onOutlineSourceChange?.({ ownerMessageId: outlineOwnerMessageId, sourceId: outlineSourceId, items: null })
+      }
     }
     const observer = typeof MutationObserver === 'undefined'
       ? null
-      : new MutationObserver(apply)
+      : new MutationObserver(() => {
+          if (apply()) observer?.disconnect()
+        })
     observer?.observe(root, { childList: true, subtree: true })
-    apply()
     return () => {
       observer?.disconnect()
       onOutlineSourceChange?.({ ownerMessageId: outlineOwnerMessageId, sourceId: outlineSourceId, items: null })
@@ -1986,6 +2186,9 @@ const MarkdownDocument = memo(function MarkdownDocument({
 })
 
 
+const EMPTY_ARTIFACT_MAP: ReadonlyMap<string, ChatToolArtifact> = new Map()
+const EMPTY_ARTIFACT_LOOKUP = buildArtifactLookup(EMPTY_ARTIFACTS)
+
 function ChatMarkdownComponent({
   content,
   artifacts = EMPTY_ARTIFACTS,
@@ -2010,8 +2213,10 @@ function ChatMarkdownComponent({
   const [documentRoot, setDocumentRoot] = useState<HTMLDivElement | null>(null)
   useEffect(preloadMarkdownMathWhenIdle, [])
   const artifactContext = useMemo(() => ({
-    artifacts: new Map(artifacts.filter(a => artifactId(a)).map(a => [artifactId(a), a])),
-    artifactLookup: buildArtifactLookup(artifacts),
+    artifacts: artifacts.length === 0
+      ? EMPTY_ARTIFACT_MAP
+      : new Map(artifacts.filter(a => artifactId(a)).map(a => [artifactId(a), a])),
+    artifactLookup: artifacts.length === 0 ? EMPTY_ARTIFACT_LOOKUP : buildArtifactLookup(artifacts),
     citations,
     conversationId,
     onImageClick,

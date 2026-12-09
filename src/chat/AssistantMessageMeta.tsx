@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { useT } from '../components/i18n'
 import { Check, Copy, Gauge, GitBranch, NotebookPen, RotateCcw } from 'lucide-react'
 import { IconButton } from '../components/Button'
@@ -41,7 +41,7 @@ function realUsageTokens(usage?: MessageUsage | null): { total: number; label: s
   return null
 }
 
-export function AssistantMessageMeta({
+export const AssistantMessageMeta = memo(function AssistantMessageMeta({
   readOnly = false,
   content,
   reasoning,
@@ -60,10 +60,12 @@ export function AssistantMessageMeta({
   const [copied, setCopied] = useState(false)
   const [saved, setSaved] = useState(false)
   // 优先显示 provider 报告的真实用量；provider 不报时回落到 chars 估算（带 ~ 前缀）。
-  const realUsage = realUsageTokens(usage)
-  const tokenLabel = realUsage
-    ? realUsage.label
-    : `~${formatTokensK(estimateTokens(`${content}${reasoning ? `\n${reasoning}` : ''}`))} tokens`
+  const tokenLabel = useMemo(() => {
+    const realUsage = realUsageTokens(usage)
+    if (realUsage) return realUsage.label
+    const estimated = estimateTokens(content) + (reasoning ? estimateTokens(reasoning) : 0)
+    return `~${formatTokensK(estimated)} tokens`
+  }, [content, reasoning, usage])
   const speed =
     tokensPerSec != null && Number.isFinite(tokensPerSec)
       ? Math.max(1, Math.round(tokensPerSec))
@@ -159,4 +161,4 @@ export function AssistantMessageMeta({
       <span className="text-neutral-400 dark:text-neutral-500">{tokenLabel}</span>
     </div>
   )
-}
+})

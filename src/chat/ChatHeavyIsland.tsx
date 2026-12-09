@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import {
   isMessageNavigationEagerHydrate,
+  remainingChatScrollQuietMs,
   useMessageNavigationEagerHydrate,
 } from './messageNavigationStore'
 
@@ -46,7 +47,15 @@ export function ChatHeavyIsland({
     let idleId: number | undefined
     let timeoutId: number | undefined
     const hydrate = () => {
-      if (!cancelled) setHydrated(true)
+      if (cancelled) return
+      if (import.meta.env.MODE !== 'test' && !isMessageNavigationEagerHydrate()) {
+        const waitMs = remainingChatScrollQuietMs()
+        if (waitMs > 0) {
+          timeoutId = window.setTimeout(hydrate, waitMs)
+          return
+        }
+      }
+      setHydrated(true)
     }
 
     if (idleWindow.requestIdleCallback && import.meta.env.MODE !== 'test') {

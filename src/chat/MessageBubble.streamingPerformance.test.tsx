@@ -293,6 +293,29 @@ describe('live message Markdown render boundary', () => {
     expect(screen.getByText('Trailing live summary')).toBeVisible()
   })
 
+  it('renders completed earlier text segments through the settled fast path while the trailing segment streams', () => {
+    markdownRender.mockClear()
+    const message: ChatMessage = {
+      id: 'settled-earlier-segments',
+      role: 'assistant',
+      timestamp: 1,
+      content: 'Streaming tail **in progress**',
+      tool_calls: [{ id: 'tool-1', name: 'read', status: 'completed' }],
+      segments: [
+        { id: 'done-plain', kind: 'text', phase: 'answer', order: 0, text: 'Completed plain step zero.' },
+        { id: 'done-table', kind: 'text', phase: 'answer', order: 1, text: '| Stage | State |\n| --- | --- |\n| Prep | ok |' },
+        { id: 'tool-seg', kind: 'tool', phase: 'tool_loop', order: 2, tool_call_id: 'tool-1' },
+        { id: 'live-tail', kind: 'text', phase: 'answer', order: 3, text: 'Streaming tail **in progress**' },
+      ],
+    }
+    render(<MessageBubble message={message} messageStreaming />)
+    expect(screen.getByText('Completed plain step zero.')).toBeVisible()
+    expect(screen.getByRole('table')).toBeVisible()
+    // Earlier plain paragraph and plain table both bypass Streamdown Block via settled fast paths;
+    // only the live trailing segment runs the streaming Block pipeline.
+    expect(markdownRender.mock.calls.map(([text]) => text)).toEqual(['Streaming tail **in progress**'])
+  })
+
   it('avoids parsing JSON arguments for non-Kivio tools while keeping Kivio and tool:// invocations intact', () => {
     const parseSpy = vi.spyOn(JSON, 'parse')
     try {

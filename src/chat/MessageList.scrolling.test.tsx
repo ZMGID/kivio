@@ -40,7 +40,9 @@ it('restores a streamed answer by its message identity after switching away', as
   Object.defineProperty(viewport, 'scrollHeight', { configurable: true, value: 5000 })
   Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 800 })
   fireEvent.wheel(viewport, { deltaY: -100 })
-  viewport.scrollTop = list.getVirtualItems().find(item => item.index === 2)!.start + 10
+  // Newly opened conversations start at the tail; the reader can scroll back
+  // to this answer even when it was outside the initially mounted range.
+  viewport.scrollTop = list.measurementsCache[2].start + 10
   list.scrollOffset = viewport.scrollTop
   const before = viewport.scrollTop
   rerender(<MessageList conversationId="reading-b" messages={[]} />)

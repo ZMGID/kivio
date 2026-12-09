@@ -10,10 +10,12 @@ pub(crate) fn is_primary(path: &Path) -> bool {
 }
 
 pub(super) fn reader(path: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(
+    let db = Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?)
+    )?;
+    db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4000;")?;
+    Ok(db)
 }
 
 pub(crate) fn read_body(path: &Path) -> Result<String> {
@@ -85,9 +87,21 @@ pub(super) fn read_view<T>(
 ) -> Result<T> {
     let mut db = reader(path)?;
     let tx = db.transaction()?;
-    let source: String =
-        tx.query_row("SELECT source FROM snapshot WHERE singleton=1", [], |r| {
-            r.get(0)
-        })?;
-    operation(&snapshot(&tx, &source)?.ok_or("Missing conversation projection")?)
+    let view = tx
+        .query_row(
+            "SELECT source,revision,total,turns FROM snapshot WHERE singleton=1",
+            [],
+            |row| {
+                Ok(View {
+                    db: &tx,
+                    source: row.get(0)?,
+                    revision: row.get::<_, i64>(1)? as u64,
+                    total: row.get::<_, i64>(2)? as usize,
+                    turn_count: row.get::<_, i64>(3)? as usize,
+                })
+            },
+        )
+        .optional()?
+        .ok_or("Missing conversation projection")?;
+    operation(&view)
 }

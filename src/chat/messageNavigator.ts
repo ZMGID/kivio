@@ -33,13 +33,32 @@ export type MessageNavigatorNode =
     }
 
 const PREVIEW_CHAR_LIMIT = 280
+const PREVIEW_SCAN_LIMIT = PREVIEW_CHAR_LIMIT * 4
+const messagePreviewCache = new WeakMap<ChatMessage, { raw: string; preview: string }>()
 
 export function normalizeMessageNavigatorPreview(content: string): string {
   const botSummary = summarizeBotSystemTurnPreview(content)
   if (botSummary) return botSummary
+  if (content.length > PREVIEW_SCAN_LIMIT) {
+    const head = content.slice(0, PREVIEW_SCAN_LIMIT).replace(/\s+/g, ' ').trimStart()
+    if (head.length > PREVIEW_CHAR_LIMIT) {
+      return `${head.slice(0, PREVIEW_CHAR_LIMIT).trimEnd()}…`
+    }
+  }
   const normalized = content.replace(/\s+/g, ' ').trim()
   if (normalized.length <= PREVIEW_CHAR_LIMIT) return normalized
   return `${normalized.slice(0, PREVIEW_CHAR_LIMIT).trimEnd()}…`
+}
+
+function cachedMessageNavigatorPreview(message: ChatMessage | undefined): string {
+  if (!message) return ''
+  const raw = message.content ?? ''
+  if (!raw) return ''
+  const hit = messagePreviewCache.get(message)
+  if (hit && hit.raw === raw) return hit.preview
+  const preview = normalizeMessageNavigatorPreview(raw)
+  messagePreviewCache.set(message, { raw, preview })
+  return preview
 }
 
 function messageModel(message: ChatMessage): string {
@@ -71,8 +90,8 @@ function finishTurn(draft: TurnDraft | null): MessageNavigatorNode | null {
     id: `turn-${draft.user.id}`,
     targetRenderIndex: draft.targetRenderIndex,
     userMessageId: draft.user.id,
-    title: normalizeMessageNavigatorPreview(draft.user.content),
-    answerPreview: normalizeMessageNavigatorPreview(answer?.content ?? ''),
+    title: cachedMessageNavigatorPreview(draft.user),
+    answerPreview: cachedMessageNavigatorPreview(answer),
     modelLabel: modelLabel(draft.assistants),
   }
 }

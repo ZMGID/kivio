@@ -127,6 +127,7 @@ fn open_database(path: &Path) -> Result<Connection> {
         }
     }
     let db = Connection::open(path)?;
+    db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4000;")?;
     schema(&db)?;
     Ok(db)
 }
@@ -204,9 +205,11 @@ pub(crate) fn read<T>(
     if conversation_db::is_primary(&source) {
         return conversation_db::read_view(&source, operation).map_err(|e| e.to_string());
     }
-    File::open(&source).map_err(|e| format!("读取对话失败（{id}）：{e}"))?;
+    let file = File::open(&source).map_err(|e| format!("读取对话失败（{id}）：{e}"))?;
+    let initial_stamp = stamp(&file).ok();
+    drop(file);
     let result = open_database(&database_path(&source))
-        .and_then(|mut db| with_snapshot(&mut db, &source, &operation));
+        .and_then(|mut db| with_snapshot(&mut db, &source, initial_stamp.as_deref(), &operation));
     match result {
         Ok(value) => Ok(value),
         Err(error)
@@ -220,7 +223,7 @@ pub(crate) fn read<T>(
             let fallback = || -> Result<T> {
                 let mut db = Connection::open_in_memory()?;
                 schema(&db)?;
-                with_snapshot(&mut db, &source, operation)
+                with_snapshot(&mut db, &source, initial_stamp.as_deref(), operation)
             };
             fallback().map_err(|e| e.to_string())
         }
@@ -231,12 +234,19 @@ pub(crate) fn read<T>(
 fn with_snapshot<T>(
     db: &mut Connection,
     source: &Path,
+    known_stamp: Option<&str>,
     operation: impl FnOnce(&View<'_>) -> Result<T>,
 ) -> Result<T> {
-    let file = File::open(source)?;
-    let source_stamp = stamp(&file)?;
+    let owned_stamp;
+    let source_stamp = match known_stamp {
+        Some(existing) => existing,
+        None => {
+            owned_stamp = stamp(&File::open(source)?)?;
+            &owned_stamp
+        }
+    };
     let tx = db.transaction()?;
-    if let Some(view) = snapshot(&tx, &source_stamp)? {
+    if let Some(view) = snapshot(&tx, source_stamp)? {
         return operation(&view);
     }
     drop(tx);
@@ -576,7 +586,7 @@ pub(crate) struct ProviderTokenUsage {
 
 impl View<'_> {
     pub(crate) fn usage(&self) -> Result<Vec<ProviderTokenUsage>> {
-        let mut statement = self.db.prepare(
+        let mut statement = self.db.prepare_cached(
             "SELECT provider_id, SUM(MAX(0,input-COALESCE(cache_read,0))),
                 SUM(input+COALESCE(cache_write,0)), SUM(cache_read), SUM(output)
              FROM message_usage GROUP BY provider_id",
@@ -825,45 +835,59 @@ impl View<'_> {
     }
 
     fn load_rows(&self, ranges: &[Range<usize>], defer: bool) -> Result<Page> {
-        let mut messages = Vec::new();
+        let total_expected: usize = ranges.iter().map(|r| r.len()).sum();
+        let mut messages = Vec::with_capacity(total_expected);
         let mut deferred = DeferredToolResults::new();
-        let mut rows = self.db.prepare_cached("SELECT m.ordinal,m.payload,i.bytes!=i.inline_bytes FROM messages AS m
+        let mut rows = self.db.prepare_cached("SELECT m.payload,i.bytes!=i.inline_bytes FROM messages AS m
             JOIN items AS i ON i.ordinal=m.ordinal WHERE m.ordinal>=?1 AND m.ordinal<?2 ORDER BY m.ordinal")?;
-        let mut details = self.db.prepare_cached("SELECT tool,digest,CASE WHEN ?2 THEN NULL ELSE preview END FROM results WHERE ordinal=?1")?;
-        let mut ambiguous = self
-            .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE id=?1 LIMIT 1 OFFSET 1)")?;
+        let mut range_details = self.db.prepare_cached(
+            "SELECT r.ordinal,r.tool,r.digest,
+                CASE WHEN m.can_defer THEN NULL ELSE r.preview END,
+                m.can_defer
+             FROM (
+                SELECT ordinal,
+                    (?3 AND NOT EXISTS (SELECT 1 FROM items AS other WHERE other.id=items.id AND other.ordinal!=items.ordinal LIMIT 1)) AS can_defer
+                FROM items
+                WHERE ordinal>=?1 AND ordinal<?2 AND bytes!=inline_bytes
+             ) AS m
+             JOIN results AS r ON r.ordinal=m.ordinal
+             ORDER BY r.ordinal",
+        )?;
         for range in ranges {
+            let base_idx = messages.len();
+            let mut has_any_results = false;
             for row in rows.query_map(params![range.start as i64, range.end as i64], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, bool>(2)?,
-                ))
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
             })? {
-                let (ordinal, payload, has_results) = row?;
-                let mut message: ChatMessage = serde_json::from_str(&payload)?;
-                if !has_results {
-                    messages.push(message);
-                    continue;
-                }
-                let lazy = defer && !ambiguous.query_row([&message.id], |r| r.get::<_, bool>(0))?;
-                let mut tools = details.query(params![ordinal, lazy])?;
-                while let Some(tool) = tools.next()? {
-                    let id: String = tool.get(0)?;
-                    if lazy {
-                        deferred
-                            .entry(message.id.clone())
-                            .or_default()
-                            .insert(id, tool.get(1)?);
-                    } else if let Some(call) = message.tool_calls.iter_mut().find(|t| t.id == id) {
-                        call.result_preview = tool.get(2)?;
-                    }
-                }
+                let (payload, has_results) = row?;
+                has_any_results |= has_results;
+                let message: ChatMessage = serde_json::from_str(&payload)?;
                 messages.push(message);
             }
+            if messages.len() - base_idx != range.len() {
+                return Err(rusqlite::Error::QueryReturnedNoRows.into());
+            }
+            if !has_any_results {
+                continue;
+            }
+            let mut tools =
+                range_details.query(params![range.start as i64, range.end as i64, defer])?;
+            while let Some(tool) = tools.next()? {
+                let ordinal = tool.get::<_, i64>(0)? as usize;
+                let id: String = tool.get(1)?;
+                let lazy: bool = tool.get(4)?;
+                let message = &mut messages[base_idx + (ordinal - range.start)];
+                if lazy {
+                    deferred
+                        .entry(message.id.clone())
+                        .or_default()
+                        .insert(id, tool.get(2)?);
+                } else if let Some(call) = message.tool_calls.iter_mut().find(|t| t.id == id) {
+                    call.result_preview = tool.get(3)?;
+                }
+            }
         }
-        if messages.len() != ranges.iter().map(|r| r.len()).sum::<usize>() {
+        if messages.len() != total_expected {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
         let mut needed: Vec<_> = super::artifacts::missing_history_artifact_ids(&messages)
@@ -926,7 +950,7 @@ mod tests {
 
     fn reopen<T>(path: &Path, query: impl FnOnce(&View<'_>) -> Result<T>) -> T {
         let mut db = open_database(&database_path(path)).unwrap();
-        with_snapshot(&mut db, path, query).unwrap()
+        with_snapshot(&mut db, path, None, query).unwrap()
     }
 
     #[test]

@@ -41,7 +41,7 @@ import { findPluginMentions, useComposerPlugins, type ComposerPluginItem } from 
 import { PluginEntityIcon } from './PluginEntityIcon'
 import { record } from '../api/subagents'
 import { copyToClipboard } from '../utils/clipboard'
-import { messageBodySegments, messageBodyText } from './messageBody'
+import { messageBodySegments } from './messageBody'
 import { AssistantMessageMeta } from './AssistantMessageMeta'
 import { TurnChangesCard } from './TurnChangesCard'
 import { resolveTurnChanges } from './turnChanges'
@@ -664,23 +664,38 @@ function TimelineToolSegment({
   )
 }
 
-function TimelineTextSegment({
+const TimelineTextSegment = memo(function TimelineTextSegment({
   segment,
   artifacts,
   citations,
   conversationId,
-  outlineSource,
+  outlineOwnerMessageId,
+  outlineSourceId,
+  onOutlineSourceChange,
+  settled = false,
 }: {
   segment: ChatMessageSegment
   artifacts: ChatToolArtifact[]
   citations?: Map<CitationKey, CitationView>
   conversationId?: string | null
-  outlineSource?: ChatMarkdownOutlineSource
+  outlineOwnerMessageId?: string
+  outlineSourceId?: string
+  onOutlineSourceChange?: (update: MarkdownOutlineSourceUpdate) => void
+  settled?: boolean
 }) {
   const onSendPrompt = useContext(MessagePromptSenderContext)
+  const outlineSource = useMemo<ChatMarkdownOutlineSource | undefined>(() => (
+    outlineOwnerMessageId && outlineSourceId
+      ? {
+        ownerMessageId: outlineOwnerMessageId,
+        sourceId: outlineSourceId,
+        onChange: onOutlineSourceChange,
+      }
+      : undefined
+  ), [onOutlineSourceChange, outlineOwnerMessageId, outlineSourceId])
   const text = segmentText(segment).trim()
   if (!text) return null
-  return (
+  const markdown = (
     <div data-chat-reading-segment={segment.id}>
       <ChatMarkdown
         content={text}
@@ -693,7 +708,10 @@ function TimelineTextSegment({
       />
     </div>
   )
-}
+  return settled
+    ? <MarkdownStreamingContext.Provider value={false}>{markdown}</MarkdownStreamingContext.Provider>
+    : markdown
+})
 
 const TimelineSegmentNode = memo(function TimelineSegmentNode({
   segment,
@@ -1016,10 +1034,11 @@ function TurnWorkHeader({ work, title }: { work: TurnWorkDisclosure | undefined;
     title={title ?? workingGroupTitle(t, work.active)} onToggle={() => work.onOpenChange(!work.open)} />
 }
 
-function TimelineGroupBlock({
+const TimelineGroupBlock = memo(function TimelineGroupBlock({
   segments,
   allProcessSegments,
   showHeader,
+  precomputedSummary,
   userOpen,
   defaultOpen,
   animateDisclosure,
@@ -1042,6 +1061,7 @@ function TimelineGroupBlock({
   segments: ChatMessageSegment[]
   allProcessSegments: ChatMessageSegment[]
   showHeader: boolean
+  precomputedSummary?: ReturnType<typeof summarizeToolGroup> | null
   userOpen: boolean | null
   defaultOpen: boolean
   animateDisclosure: boolean
@@ -1065,8 +1085,10 @@ function TimelineGroupBlock({
   const externalAgentId = useContext(ExternalSubagentRuntimeContext)
   const generating = messageStreaming
   const summary = useMemo(
-    () => showHeader ? summarizeToolGroup(allProcessSegments, toolCalls, toolCallById, messageStreaming) : null,
-    [showHeader, allProcessSegments, toolCalls, toolCallById, messageStreaming],
+    () => showHeader
+      ? (precomputedSummary ?? summarizeToolGroup(allProcessSegments, toolCalls, toolCallById, messageStreaming))
+      : null,
+    [showHeader, precomputedSummary, allProcessSegments, toolCalls, toolCallById, messageStreaming],
   )
   const renderDetails = userOpen ?? defaultOpen
 
@@ -1113,7 +1135,7 @@ function TimelineGroupBlock({
       </ChatDisclosureBody>}
     </section>
   )
-}
+})
 
 function awaitingAskUserPhase(value: unknown): boolean {
   if (!value || typeof value !== 'object' || !('askUser' in value)) return false
@@ -1136,6 +1158,25 @@ function isPendingPermissionTool(tool: ToolCallRecord): boolean {
   const status = normalizeToolCallStatus(tool.status)
   return status === 'pending' || status === 'running'
 }
+
+type CachedSettledTimelineSegments = {
+  completed: boolean
+  delegationAnchorId: string | undefined
+  toolCalls: readonly ToolCallRecord[]
+  actionReceipts: ReadonlyMap<ToolCallRecord, McpActionReceiptData | null> | undefined
+  toolCallById: Map<string, ToolCallRecord>
+  citations: Map<CitationKey, CitationView>
+  headerSummary?: ReturnType<typeof summarizeToolGroup>
+  prepared: {
+    reasoningSegmentCount: number
+    groupItems: TimelineGroupItem[]
+    processGroups: Extract<TimelineGroupItem, { type: 'group' }>[]
+    allProcessSegments: ChatMessageSegment[]
+    presentationExclusions: Map<string, ReadonlySet<string>>
+    fallbackIds: string[]
+  }
+}
+const settledTimelineSegmentsCache = new WeakMap<readonly ChatMessageSegment[], CachedSettledTimelineSegments>()
 
 function TimelineSegments({
   segments,
@@ -1196,34 +1237,117 @@ function TimelineSegments({
     if (turnWork) turnWork.onOpenChange(true)
     else setManualOpen(true)
   }, [turnWork, setManualOpen])
-  const toolCallById = useMemo(() => {
-    const toolCallById = new Map<string, ToolCallRecord>()
+
+  const livePreparedRef = useRef<{
+    segments: readonly ChatMessageSegment[]
+    toolCalls: readonly ToolCallRecord[]
+    actionReceipts: ReadonlyMap<ToolCallRecord, McpActionReceiptData | null> | undefined
+    delegationAnchorId: string | undefined
+    toolCallById: Map<string, ToolCallRecord>
+    citations: Map<CitationKey, CitationView>
+    headerSummary?: ReturnType<typeof summarizeToolGroup>
+    prepared: CachedSettledTimelineSegments['prepared']
+  } | null>(null)
+
+  const toolLookup = useMemo(() => {
+    const byId = new Map<string, ToolCallRecord>()
     for (const toolCall of toolCalls) {
       const id = toolRecordId(toolCall)
-      if (id) toolCallById.set(id, toolCall)
+      if (id) byId.set(id, toolCall)
     }
-    return toolCallById
+    return {
+      toolCallById: byId,
+      citations: buildCitationMap(toolCalls),
+      prepareCandidateIds: [...new Set(toolCalls.flatMap(tool => {
+        const presentation = artifactPresentationFromToolCall(tool)
+        return presentation?.mode === 'prepare' ? presentation.artifactIds : []
+      }))],
+    }
   }, [toolCalls])
-  const citations = useMemo(() => buildCitationMap(toolCalls), [toolCalls])
-  const prepared = useMemo(() => {
+
+  const timelineData = useMemo(() => {
+    if (!messageStreaming) {
+      const cached = settledTimelineSegmentsCache.get(segments)
+      if (
+        cached
+        && cached.completed === completed
+        && cached.delegationAnchorId === delegationAnchorId
+        && cached.toolCalls === toolCalls
+        && cached.actionReceipts === actionReceipts
+      ) {
+        return cached
+      }
+    } else {
+      const prev = livePreparedRef.current
+      // Fast path for live text_delta bursts: when only the trailing answer/tool_loop
+      // text segment grew and toolCalls + all preceding segment references match,
+      // update only the trailing text group item in O(1) instead of scanning thousands of segments.
+      if (
+        prev
+        && prev.segments.length === segments.length
+        && segments.length >= 2
+        && prev.toolCalls === toolCalls
+        && prev.actionReceipts === actionReceipts
+        && prev.delegationAnchorId === delegationAnchorId
+        && prev.segments[segments.length - 2] === segments[segments.length - 2]
+        && prev.segments[0] === segments[0]
+      ) {
+        const lastSeg = segments[segments.length - 1]
+        const prevLastSeg = prev.segments[prev.segments.length - 1]
+        const prevLastGroup = prev.prepared.groupItems.at(-1)
+        if (
+          lastSeg.kind === 'text'
+          && prevLastSeg.kind === 'text'
+          && lastSeg.id === prevLastSeg.id
+          && lastSeg.phase === prevLastSeg.phase
+          && prevLastGroup?.type === 'text'
+          && prevLastGroup.segment === prevLastSeg
+          && prev.prepared.presentationExclusions.size === 0
+          && toolLookup.prepareCandidateIds.length === 0
+        ) {
+          const nextGroupItems = prev.prepared.groupItems.slice()
+          nextGroupItems[nextGroupItems.length - 1] = { ...prevLastGroup, segment: lastSeg }
+          const fastResult = {
+            completed,
+            delegationAnchorId,
+            toolCalls,
+            actionReceipts,
+            toolCallById: prev.toolCallById,
+            citations: prev.citations,
+            headerSummary: prev.headerSummary,
+            prepared: {
+              ...prev.prepared,
+              groupItems: nextGroupItems,
+            },
+          }
+          livePreparedRef.current = { ...fastResult, segments }
+          return fastResult
+        }
+      }
+    }
+    const { toolCallById, citations, prepareCandidateIds } = toolLookup
     const ordered = segments
-    const reasoningSegmentCount = ordered.filter((segment) => segment.kind === 'reasoning').length
-    const referencedToolIds = new Set(
-      ordered
-        .filter((segment) => segment.kind === 'tool')
-        .map((segment) => segmentToolCallId(segment))
-        .filter(Boolean),
-    )
-    const orphanTools = toolCalls
-      .filter((toolCall) => {
-        const id = toolRecordId(toolCall)
-        return id && !referencedToolIds.has(id)
-      })
-      .sort((left, right) => {
-        const leftStarted = left.startedAt ?? left.started_at ?? 0
-        const rightStarted = right.startedAt ?? right.started_at ?? 0
-        return leftStarted - rightStarted
-      })
+    let reasoningSegmentCount = 0
+    const referencedToolIds = new Set<string>()
+    for (const segment of ordered) {
+      if (segment.kind === 'reasoning') reasoningSegmentCount++
+      else if (segment.kind === 'tool') {
+        const id = segmentToolCallId(segment)
+        if (id) referencedToolIds.add(id)
+      }
+    }
+    const orphanTools = referencedToolIds.size === toolCallById.size
+      ? []
+      : toolCalls
+        .filter((toolCall) => {
+          const id = toolRecordId(toolCall)
+          return id && !referencedToolIds.has(id)
+        })
+        .sort((left, right) => {
+          const leftStarted = left.startedAt ?? left.started_at ?? 0
+          const rightStarted = right.startedAt ?? right.started_at ?? 0
+          return leftStarted - rightStarted
+        })
 
     // Older histories can contain tool records without timeline segments.
     // They still belong to this Work, never a second tool list after the answer.
@@ -1232,7 +1356,7 @@ function TimelineSegments({
       order: index, tool_call_id: toolRecordId(tool),
     }))
     const groupItems = groupTimelineSegments(
-      [...orphanSegments, ...ordered],
+      orphanSegments.length > 0 ? [...orphanSegments, ...ordered] : ordered,
       messageStreaming ? 'running' : completed ? 'completed' : 'stopped',
       (segment, afterReply) => {
         if (segment.id === delegationAnchorId) return 'presentation'
@@ -1247,28 +1371,48 @@ function TimelineSegments({
         if (tool.source === 'external_cli') return 'external_cli'
       },
     )
-    const processGroups = groupItems.filter(item => item.type === 'group')
+    const processGroups = groupItems.filter((item): item is Extract<TimelineGroupItem, { type: 'group' }> => item.type === 'group')
     const allProcessSegments = processGroups.flatMap(item => item.segments)
-    const answerTexts = groupItems.filter(item => item.type === 'text').map(item => segmentText(item.segment))
-    const referencedIds = referencedArtifactIds(answerTexts)
-    let inlineImageIds: Set<string> | undefined
-    const presentedIds = new Set<string>()
+    const hasPresentationItems = groupItems.some(item => item.type === 'presentation')
     const presentationExclusions = new Map<string, ReadonlySet<string>>()
-    for (const item of groupItems) {
-      if (item.type !== 'presentation') continue
-      const tool = toolCallById.get(segmentToolCallId(item.segment))
-      const presentation = tool ? artifactPresentationFromToolCall(tool) : null
-      const inAnswer = presentation?.mode === 'generated_image'
-        ? (inlineImageIds ??= referencedArtifactIds(answerTexts, 'image')) : referencedIds
-      presentationExclusions.set(item.segment.id, new Set([...inAnswer, ...presentedIds]))
-      presentation?.artifactIds.forEach(id => presentedIds.add(id))
+    let fallbackIds: string[] = []
+    if (hasPresentationItems || prepareCandidateIds.length > 0) {
+      const answerTexts = groupItems.filter(item => item.type === 'text').map(item => segmentText(item.segment))
+      const referencedIds = referencedArtifactIds(answerTexts)
+      let inlineImageIds: Set<string> | undefined
+      const presentedIds = new Set<string>()
+      for (const item of groupItems) {
+        if (item.type !== 'presentation') continue
+        const tool = toolCallById.get(segmentToolCallId(item.segment))
+        const presentation = tool ? artifactPresentationFromToolCall(tool) : null
+        const inAnswer = presentation?.mode === 'generated_image'
+          ? (inlineImageIds ??= referencedArtifactIds(answerTexts, 'image')) : referencedIds
+        presentationExclusions.set(item.segment.id, new Set([...inAnswer, ...presentedIds]))
+        presentation?.artifactIds.forEach(id => presentedIds.add(id))
+      }
+      fallbackIds = prepareCandidateIds.filter(id => !referencedIds.has(id) && !presentedIds.has(id))
     }
-    const fallbackIds = [...new Set(toolCalls.flatMap(tool => {
-      const presentation = artifactPresentationFromToolCall(tool)
-      return presentation?.mode === 'prepare' ? presentation.artifactIds : []
-    }))].filter(id => !referencedIds.has(id) && !presentedIds.has(id))
-    return { reasoningSegmentCount, groupItems, processGroups, allProcessSegments, presentationExclusions, fallbackIds }
-  }, [segments, toolCalls, toolCallById, actionReceipts, completed, messageStreaming, delegationAnchorId])
+    const headerSummary = allProcessSegments.length > 0
+      ? summarizeToolGroup(allProcessSegments, toolCalls, toolCallById, messageStreaming)
+      : undefined
+    const computed: CachedSettledTimelineSegments = {
+      completed,
+      delegationAnchorId,
+      toolCalls,
+      actionReceipts,
+      toolCallById,
+      citations,
+      headerSummary,
+      prepared: { reasoningSegmentCount, groupItems, processGroups, allProcessSegments, presentationExclusions, fallbackIds },
+    }
+    if (!messageStreaming) {
+      settledTimelineSegmentsCache.set(segments, computed)
+    } else {
+      livePreparedRef.current = { ...computed, segments }
+    }
+    return computed
+  }, [segments, toolCalls, toolLookup, actionReceipts, completed, messageStreaming, delegationAnchorId])
+  const { toolCallById, citations, headerSummary, prepared } = timelineData
 
   const { reasoningSegmentCount, groupItems, processGroups, allProcessSegments, presentationExclusions, fallbackIds } = prepared
   const readingWork = !messageStreaming && Boolean(readingAnchor && (readingAnchor.inWork
@@ -1307,6 +1451,11 @@ function TimelineSegments({
     onOutlineSourceChange({ ownerMessageId, sourceId, items: timelineOutline.items })
     return () => onOutlineSourceChange({ ownerMessageId, sourceId, items: null })
   }, [timelineOutline, onOutlineSourceChange, ownerMessageId])
+  const handleWorkToggle = useCallback(() => {
+    setSearchOpened(false)
+    setDismissedReadingAnchor(readingAnchor)
+    setManualOpen(!(userOpen ?? defaultOpen))
+  }, [defaultOpen, readingAnchor, setManualOpen, userOpen])
   const showFallbackFiles = !messageStreaming && completed && fallbackIds.length > 0
   if (turnWork && !turnWork.open && !showFallbackFiles && !delegationRow
     && groupItems.every(item => item.type === 'group' || (item.type === 'text' && !showAnswer))) return null
@@ -1333,16 +1482,13 @@ function TimelineSegments({
         segments={segments}
         allProcessSegments={allProcessSegments}
         showHeader={showHeader}
+        precomputedSummary={showHeader ? headerSummary : null}
         userOpen={turnWork?.open ?? userOpen}
         defaultOpen={defaultOpen}
         animateDisclosure={turnWork !== undefined || (!searchOpened && !readingOpened && manualOpen !== null)}
         onReasoningExpand={handleReasoningExpand}
         revealReasoning={revealReasoning}
-        onToggle={() => {
-          setSearchOpened(false)
-          setDismissedReadingAnchor(readingAnchor)
-          setManualOpen(!(userOpen ?? defaultOpen))
-        }}
+        onToggle={handleWorkToggle}
         toolCalls={toolCalls}
         toolCallById={toolCallById}
         actionReceipts={actionReceipts}
@@ -1369,6 +1515,16 @@ function TimelineSegments({
   )
   let delegationPlaced = false
   let lastTextRowIndex = -1
+  let lastTextGroupIndex = -1
+  if (messageStreaming) {
+    for (let i = groupItems.length - 1; i >= 0; i--) {
+      const candidate = groupItems[i]
+      if (candidate.type === 'text' && segmentText(candidate.segment).trim()) {
+        lastTextGroupIndex = i
+        break
+      }
+    }
+  }
   const rows: ReactElement[] = []
   groupItems.forEach((item: TimelineGroupItem, index) => {
     if (item.type === 'presentation') {
@@ -1404,26 +1560,24 @@ function TimelineSegments({
         deferredKeys.add(item.segment.id)
       }
       const sourceId = JSON.stringify([ownerMessageId, item.segment.id])
+      const workSource = timelineOutline?.sources.has(sourceId) ? sourceId : undefined
+      const isSettledEarlierText = messageStreaming && (index < lastWorkIndex || index < lastTextGroupIndex)
+      const hasOutlineTarget = Boolean(outlineEligible && onOutlineSourceChange)
       // Segments can be regrouped as tools arrive; entrance fades would
       // briefly hide text the user has already read.
       lastTextRowIndex = rows.length
       rows.push(
-        <div key={item.segment.id} data-chat-work-source={timelineOutline?.sources.has(sourceId) ? sourceId : undefined}>
+        <div key={item.segment.id} data-chat-work-source={workSource}>
           <TimelineTextSegment
             segment={item.segment}
             artifacts={artifacts}
             citations={citations}
             conversationId={conversationId}
-            outlineSource={
-              outlineEligible && onOutlineSourceChange
-                ? {
-                  ownerMessageId,
-                  // Segment ids are only unique within their owning message.
-                  sourceId,
-                  onChange: indexHeadings ? undefined : onOutlineSourceChange,
-                }
-                : undefined
-            }
+            settled={isSettledEarlierText}
+            outlineOwnerMessageId={hasOutlineTarget ? ownerMessageId : undefined}
+            // Segment ids are only unique within their owning message.
+            outlineSourceId={hasOutlineTarget ? sourceId : undefined}
+            onOutlineSourceChange={hasOutlineTarget && !indexHeadings ? onOutlineSourceChange : undefined}
           />
         </div>,
       )
@@ -1760,6 +1914,60 @@ function UserMessageText({ text, conversationId }: { text: string; conversationI
   )
 }
 
+const settledTurnChangesCache = new WeakMap<ChatMessage, ReturnType<typeof resolveTurnChanges>>()
+function getCachedTurnChanges(message: ChatMessage): ReturnType<typeof resolveTurnChanges> {
+  if (settledTurnChangesCache.has(message)) {
+    return settledTurnChangesCache.get(message) ?? null
+  }
+  const value = resolveTurnChanges(message)
+  settledTurnChangesCache.set(message, value)
+  return value
+}
+
+type PreparedMessageBubble = {
+  bodyText: string
+  delegationAnchorId: string | undefined
+  delegationHostAnchorId: string | undefined
+  attachments: NonNullable<ChatMessage['attachments']>
+  toolCalls: ToolCallRecord[]
+  actionReceipts: Map<ToolCallRecord, McpActionReceiptData | null>
+  timelineSegments: ChatMessageSegment[]
+  hasTimelineSegments: boolean
+  renderArtifacts: ChatToolArtifact[]
+  galleryImageArtifacts: ChatToolArtifact[]
+  generatedFileArtifacts: ChatToolArtifact[]
+  isDirectImageGenerationPending: boolean
+  hasAnswerContent: boolean
+  hasGeneratedImages: boolean
+  hasGeneratedFiles: boolean
+}
+
+type CachedLiveMessagePrep = {
+  recordedCalls: readonly ToolCallRecord[]
+  delegated: ReturnType<typeof delegationForMessage>
+  botDirectReceiptOwners: ReadonlyMap<string, { messageId: string; toolId: string }>
+  conversationArtifactsById: ReadonlyMap<string, ChatToolArtifact> | undefined
+  externalAgentId: string | null | undefined
+  cancelled: boolean
+  attachments: ChatMessage['attachments']
+  messageArtifacts: ChatMessage['artifacts']
+  segments: readonly ChatMessageSegment[]
+  prefixBodyText: string
+  rawPrefixJoined: string
+  canFastPathTrailingText: boolean
+  value: PreparedMessageBubble
+}
+
+type CachedSettledMessagePrep = {
+  cancelled: boolean
+  externalAgentId: string | null | undefined
+  conversationArtifactsById: ReadonlyMap<string, ChatToolArtifact> | undefined
+  delegations: readonly unknown[]
+  botDirectReceiptOwners: ReadonlyMap<string, { messageId: string; toolId: string }>
+  value: PreparedMessageBubble
+}
+const settledMessagePrepCache = new WeakMap<ChatMessage, CachedSettledMessagePrep>()
+
 function MessageBubbleComponent({
   readOnly = false,
   message,
@@ -1810,11 +2018,12 @@ function MessageBubbleComponent({
   const showAnswer = !turnWork?.foldAnswer || turnWork.open
   const streamOutcome = message.stream_outcome ?? message.streamOutcome
   const cancelled = streamOutcome === 'cancelled'
-    || Boolean(message.segments?.some(segment => /^seg_\d+_cancelled_synthesis$/.test(segment.id)))
+    || Boolean(message.segments?.some(segment => segment.id.endsWith('_cancelled_synthesis')
+      && /^seg_\d+_cancelled_synthesis$/.test(segment.id)))
   // 停止出字不一定是成功完成；取消、错误和中断后保留已有正文。
   const completed = !messageStreaming && !cancelled && (!streamOutcome || streamOutcome === 'completed')
-  const bodyText = useMemo(() => messageBodyText(message), [message])
   const prevRenderArtifactsRef = useRef<ChatToolArtifact[]>([])
+  const livePrepRef = useRef<CachedLiveMessagePrep | null>(null)
   // 历史消息会被虚拟列表反复卸载/挂载；只让真正的流式预览播放进入动画，
   // 否则滚动时每个重新进入 DOM 的旧气泡都会淡入并上移，看起来像刷新且阻滞滚动。
   const playEntranceAnimation = messageStreaming && animateEntrance
@@ -1832,7 +2041,88 @@ function MessageBubbleComponent({
     () => delegationForMessage(delegations, message.id, recordedCalls, messageStreaming),
     [delegations, message.id, messageStreaming, recordedCalls],
   )
-  const prepared = useMemo(() => {
+  const prepared = useMemo<PreparedMessageBubble>(() => {
+    if (!messageStreaming) {
+      const cached = settledMessagePrepCache.get(message)
+      if (
+        cached
+        && cached.cancelled === cancelled
+        && cached.externalAgentId === externalAgentId
+        && cached.conversationArtifactsById === conversationArtifactsById
+        && cached.delegations === delegations
+        && cached.botDirectReceiptOwners === botDirectReceiptOwners
+      ) {
+        return cached.value
+      }
+    } else if (!isUser && !message.degraded) {
+      const prev = livePrepRef.current
+      const rawSegments = message.segments
+      if (
+        prev
+        && prev.canFastPathTrailingText
+        && rawSegments
+        && rawSegments.length >= 2
+        && rawSegments.length === prev.segments.length
+        && prev.recordedCalls === recordedCalls
+        && prev.delegated === delegated
+        && prev.botDirectReceiptOwners === botDirectReceiptOwners
+        && prev.conversationArtifactsById === conversationArtifactsById
+        && prev.externalAgentId === externalAgentId
+        && prev.cancelled === cancelled
+        && prev.attachments === message.attachments
+        && prev.messageArtifacts === message.artifacts
+      ) {
+        const lastIndex = rawSegments.length - 1
+        const lastSeg = rawSegments[lastIndex]
+        const prevLastSeg = prev.segments[lastIndex]
+        if (
+          lastSeg.kind === 'text'
+          && prevLastSeg.kind === 'text'
+          && lastSeg.id === prevLastSeg.id
+          && lastSeg.phase === prevLastSeg.phase
+          && lastSeg.order === prevLastSeg.order
+          && !lastSeg.id.endsWith('_synthesis_text')
+          && !lastSeg.id.endsWith('_cancelled_synthesis')
+        ) {
+          let samePrefix = true
+          for (let i = 0; i < lastIndex; i++) {
+            if (rawSegments[i] !== prev.segments[i]) {
+              samePrefix = false
+              break
+            }
+          }
+          if (samePrefix) {
+            const lastRaw = lastSeg.text ?? ''
+            const lastTrimmed = lastRaw.trim()
+            const joinedBody = prev.prefixBodyText
+              ? (lastTrimmed ? `${prev.prefixBodyText}\n\n${lastTrimmed}` : prev.prefixBodyText)
+              : lastTrimmed
+            const contentTrimmed = message.content.trim()
+            const isMirror = !contentTrimmed
+              || contentTrimmed === lastTrimmed
+              || contentTrimmed === joinedBody
+              || contentTrimmed === (prev.rawPrefixJoined + lastRaw).trim()
+            if (isMirror) {
+              const nextTimelineSegments = prev.value.timelineSegments.slice()
+              nextTimelineSegments[nextTimelineSegments.length - 1] = lastSeg
+              const nextBodyText = joinedBody || message.content
+              const fastValue: PreparedMessageBubble = {
+                ...prev.value,
+                bodyText: nextBodyText,
+                timelineSegments: nextTimelineSegments,
+                hasAnswerContent: contentTrimmed !== DIRECT_IMAGE_GENERATION_PENDING && nextBodyText.trim().length > 0,
+              }
+              livePrepRef.current = {
+                ...prev,
+                segments: rawSegments,
+                value: fastValue,
+              }
+              return fastValue
+            }
+          }
+        }
+      }
+    }
     const attachments = message.attachments ?? []
     const deliveredMessageIds = new Set(recordedCalls.filter(messageFromKivioTool).map(toolRecordId))
     const directMessageIds = new Set<string>()
@@ -1854,13 +2144,16 @@ function MessageBubbleComponent({
       || isNativeWaitToolCall(tool) || isNativeIrcToolCall(tool) || isExternalChildToolCall(tool) || hiddenBotReceipt(tool)))
     const hiddenCallIds = new Set([...hiddenCalls].map(toolRecordId).filter(Boolean))
     const visibleCalls = hiddenCalls.size ? recordedCalls.filter(tool => !hiddenCalls.has(tool)) : recordedCalls
+    const hasNativeTaskCall = visibleCalls.some(isNativeTaskToolCall)
     const lifecycleAgentsByCall = new Map<string, string[]>()
-    for (const segment of message.segments ?? []) {
-      if (!isSubagentTimelineSegment(segment)) continue
-      const { parentToolCallId, agentId } = segment.kind.subagent
-      const agentIds = lifecycleAgentsByCall.get(parentToolCallId)
-      if (agentIds) agentIds.push(agentId)
-      else lifecycleAgentsByCall.set(parentToolCallId, [agentId])
+    if (hasNativeTaskCall) {
+      for (const segment of message.segments ?? []) {
+        if (!isSubagentTimelineSegment(segment)) continue
+        const { parentToolCallId, agentId } = segment.kind.subagent
+        const agentIds = lifecycleAgentsByCall.get(parentToolCallId)
+        if (agentIds) agentIds.push(agentId)
+        else lifecycleAgentsByCall.set(parentToolCallId, [agentId])
+      }
     }
     const stopped = cancelled && !messageStreaming
     const toolCalls = lifecycleAgentsByCall.size || stopped ? visibleCalls.map((tool): ToolCallRecord => {
@@ -1879,7 +2172,28 @@ function MessageBubbleComponent({
     }) : visibleCalls
     // 错误卡片由消息列表统一展示，正文和分段都跳过旧消息里的同文副本。
     const degradedText = message.degraded?.text.trim() ?? ''
-    const bodySegments = messageBodySegments(message).filter(
+    const rawBodySegments = isUser ? [] : messageBodySegments(message)
+    let bodyText: string
+    if (message.role !== 'assistant') {
+      bodyText = message.content
+    } else {
+      const joined = rawBodySegments
+        .filter(segment => segment.kind === 'text')
+        .map(segment => (segment.text ?? '').trim())
+        .filter(Boolean)
+        .join('\n\n')
+      if (joined) {
+        bodyText = joined
+      } else if (message.segments?.some(segment => segment.kind === 'text'
+        && segment.id.endsWith('_cancelled_synthesis')
+        && /^seg_\d+_cancelled_synthesis$/.test(segment.id)
+        && segment.text?.trim() === message.content.trim())) {
+        bodyText = ''
+      } else {
+        bodyText = message.content
+      }
+    }
+    const bodySegments = rawBodySegments.filter(
       segment => !degradedText || segment.kind !== 'text' || segmentText(segment).trim() !== degradedText,
     )
     const delegationCallIds = new Set([...delegated.represented, ...delegated.remainingReceipts.keys()].map(toolRecordId).filter(Boolean))
@@ -1978,7 +2292,8 @@ function MessageBubbleComponent({
       actionReceipts.set(superseded, null)
     }
 
-    return {
+    const computed: PreparedMessageBubble = {
+      bodyText,
       delegationAnchorId,
       delegationHostAnchorId,
       attachments,
@@ -1994,8 +2309,76 @@ function MessageBubbleComponent({
       hasGeneratedImages,
       hasGeneratedFiles,
     }
-  }, [bodyText, botDirectReceiptOwners, cancelled, conversationArtifactsById, delegated, externalAgentId, isUser, message, messageStreaming, recordedCalls])
+    if (!messageStreaming) {
+      settledMessagePrepCache.set(message, {
+        cancelled,
+        externalAgentId,
+        conversationArtifactsById,
+        delegations,
+        botDirectReceiptOwners,
+        value: computed,
+      })
+    } else if (!isUser) {
+      const rawSegments = message.segments
+      const tailSeg = rawSegments && rawSegments.length >= 2 ? rawSegments[rawSegments.length - 1] : undefined
+      let tailSortsLast = Boolean(
+        tailSeg
+        && tailSeg.kind === 'text'
+        && !tailSeg.id.endsWith('_synthesis_text')
+        && !tailSeg.id.endsWith('_cancelled_synthesis')
+        && rawBodySegments.at(-1) === tailSeg
+        && timelineSegments.at(-1) === tailSeg,
+      )
+      if (tailSortsLast && rawSegments && tailSeg) {
+        for (let i = 0; i < rawSegments.length - 1; i++) {
+          const item = rawSegments[i]
+          if (item.order > tailSeg.order || (item.order === tailSeg.order && item.id.localeCompare(tailSeg.id) > 0)) {
+            tailSortsLast = false
+            break
+          }
+        }
+      }
+      const canFastPathArtifacts = !conversationArtifactsById?.size
+        && legacyMessageArtifacts.length === 0
+        && generatedImages.length === 0
+        && legacyToolCalls.every(tool => tool.artifacts.length === 0)
+      const canFastPathTrailingText = tailSortsLast && !degradedText && canFastPathArtifacts
+      let prefixBodyText = ''
+      let rawPrefixJoined = ''
+      if (canFastPathTrailingText) {
+        const trimmedParts: string[] = []
+        const rawParts: string[] = []
+        for (let i = 0; i < rawBodySegments.length - 1; i++) {
+          const seg = rawBodySegments[i]
+          if (seg.kind !== 'text') continue
+          const raw = seg.text ?? ''
+          rawParts.push(raw)
+          const trimmed = raw.trim()
+          if (trimmed) trimmedParts.push(trimmed)
+        }
+        prefixBodyText = trimmedParts.join('\n\n')
+        rawPrefixJoined = rawParts.join('')
+      }
+      livePrepRef.current = rawSegments ? {
+        recordedCalls,
+        delegated,
+        botDirectReceiptOwners,
+        conversationArtifactsById,
+        externalAgentId,
+        cancelled,
+        attachments: message.attachments,
+        messageArtifacts: message.artifacts,
+        segments: rawSegments,
+        prefixBodyText,
+        rawPrefixJoined,
+        canFastPathTrailingText,
+        value: computed,
+      } : null
+    }
+    return computed
+  }, [botDirectReceiptOwners, cancelled, conversationArtifactsById, delegated, delegations, externalAgentId, isUser, message, messageStreaming, recordedCalls])
   const {
+    bodyText,
     delegationAnchorId,
     delegationHostAnchorId,
     attachments,
@@ -2011,8 +2394,16 @@ function MessageBubbleComponent({
     hasGeneratedImages,
     hasGeneratedFiles,
   } = prepared
-  const runningTools = messageStreaming ? toolCalls.filter(tool => normalizeToolCallStatus(tool.status) === 'running') : []
-  const waitingForWake = runningTools.length > 0 && runningTools.every(antigravitySchedule)
+  const waitingForWake = useMemo(() => {
+    if (!messageStreaming) return false
+    let hasRunning = false
+    for (const tool of toolCalls) {
+      if (normalizeToolCallStatus(tool.status) !== 'running') continue
+      hasRunning = true
+      if (!antigravitySchedule(tool)) return false
+    }
+    return hasRunning
+  }, [messageStreaming, toolCalls])
   const activeWorkTitle = connectingTitle ?? (waitingForWake ? t.chatWaitingForScheduledWake : undefined)
   const outlineSource = useMemo<ChatMarkdownOutlineSource | undefined>(() => {
     if (!outlineEligible || messageStreaming || !onOutlineSourceChange) return undefined
@@ -2081,7 +2472,7 @@ function MessageBubbleComponent({
     && !turnWork?.foldAnswer
     && !isDirectImageGenerationPending
   const turnChanges = useMemo(
-    () => (turnSettledForChanges ? resolveTurnChanges(message) : null),
+    () => (turnSettledForChanges ? getCachedTurnChanges(message) : null),
     [message, turnSettledForChanges],
   )
 

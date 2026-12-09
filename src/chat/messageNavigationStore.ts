@@ -13,6 +13,23 @@ import { useSyncExternalStore } from 'react'
 let eagerHydrate = false
 let settleGeneration = 0
 let timedEndTimer: ReturnType<typeof setTimeout> | null = null
+let lastScrollActivityAt = 0
+
+export const CHAT_SCROLL_QUIET_MS = 120
+
+export function noteChatViewportScrollActivity(now: number = performance.now()): void {
+  lastScrollActivityAt = now
+}
+
+export function remainingChatScrollQuietMs(
+  quietMs: number = CHAT_SCROLL_QUIET_MS,
+  now: number = performance.now(),
+): number {
+  if (lastScrollActivityAt <= 0) return 0
+  const elapsed = now - lastScrollActivityAt
+  if (elapsed < 0 || elapsed >= quietMs) return 0
+  return Math.ceil(quietMs - elapsed)
+}
 
 const listeners = new Set<() => void>()
 
@@ -84,6 +101,7 @@ export function useMessageNavigationEagerHydrate(): boolean {
 /** 测试 / 会话切换时清掉残留 settle。 */
 export function resetMessageNavigationStore(): void {
   clearTimedEndTimer()
+  lastScrollActivityAt = 0
   settleGeneration += 1
   if (!eagerHydrate) return
   eagerHydrate = false
