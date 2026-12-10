@@ -48,6 +48,9 @@ pub struct AcpModelsProbe {
 /// `session/new` each get their own budget so a slow one doesn't starve the other.
 const ACP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(30);
+/// Long conversations replay history and start MCP servers during `session/load` /
+/// `session/resume` and can exceed the 30s fresh-session timeout (matching Codex's 120s).
+const ACP_SESSION_RESUME_TIMEOUT: Duration = Duration::from_secs(120);
 
 use crate::external_agents::spawn::{fold_stderr, join_stderr_tail as join_tail};
 
@@ -3018,7 +3021,7 @@ impl AcpSession {
                             terminals.as_mut(),
                             model_catalog.handshake(Some(sid), None),
                             id,
-                            ACP_SESSION_NEW_TIMEOUT,
+                            ACP_SESSION_RESUME_TIMEOUT,
                         )
                         .await
                         .map_err(|err| format!("{method}: {err}"))?

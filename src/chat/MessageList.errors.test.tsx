@@ -119,3 +119,32 @@ it('shows queued input immediately in the transcript and reconciles a delivered 
   rerender(<MessageList conversationId="steering" messages={delivered} pendingInjections={[]} />)
   expect(screen.getAllByText(pending[0].content)).toHaveLength(1)
 })
+
+it('shows a visible retry button below an external CLI failure and hides it once the user sends a follow-up', () => {
+  const regenerate = vi.fn(async () => {})
+  const question = { id: 'u1', role: 'user' as const, content: '第一。检查整个架构', timestamp: 1 }
+  const cliError = {
+    id: 'a1',
+    role: 'assistant' as const,
+    content: 'Antigravity CLI 连接或握手超时，本轮消息尚未发出。',
+    timestamp: 2,
+    stream_outcome: 'error',
+  }
+  const { rerender } = render(
+    <MessageList conversationId="cli-retry" onRegenerateMessage={regenerate} messages={[question, cliError]} />,
+  )
+  const retry = screen.getByRole('button', { name: '重试' })
+  expect(retry).toBeVisible()
+  expect(screen.queryByRole('status')).toBeNull()
+  fireEvent.click(retry)
+  expect(regenerate.mock.calls).toEqual([['u1']])
+
+  rerender(
+    <MessageList
+      conversationId="cli-retry"
+      onRegenerateMessage={regenerate}
+      messages={[question, cliError, { id: 'u2', role: 'user', content: '继续', timestamp: 3 }]}
+    />,
+  )
+  expect(screen.queryByRole('button', { name: '重试' })).toBeNull()
+})

@@ -56,8 +56,19 @@ for line in sys.stdin:
     method = request.get('method')
     rid = request.get('id')
     if method == 'initialize':
-        send(dict(id=rid, result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=mode != 'no-load',mcpCapabilities=dict(http=mode in ('peer-output', 'user-message'))))))
+        if mode == 'fail-first-init' and not (root / 'init-failed').exists():
+            (root / 'init-failed').write_text('1')
+            send(dict(id=rid, error=dict(code=-32000, message='ACP handshake timeout')))
+            continue
+        caps = dict(loadSession=mode != 'no-load', mcpCapabilities=dict(http=mode in ('peer-output', 'user-message')))
+        if mode == 'fail-first-init':
+            caps['_meta'] = dict(antigravity=dict(systemPrompt=dict(append=True)))
+        send(dict(id=rid, result=dict(protocolVersion=1, agentCapabilities=caps)))
     elif method in ('session/new', 'session/load'):
+        if mode == 'fail-first-load' and method == 'session/load' and not (root / 'load-failed').exists():
+            (root / 'load-failed').write_text('1')
+            send(dict(id=rid, error=dict(code=-32000, message='ACP handshake timeout')))
+            continue
         if mode in ('peer-output', 'user-message'): mcp = next(iter(request['params']['mcpServers']), None)
         result = dict(sessionId=native, configOptions=[dict(id='effort', category='reasoning')],
             models=dict(currentModelId='fixture-model', availableModels=[dict(modelId='fixture-model', name='Fixture')]))
@@ -3226,5 +3237,150 @@ fn kivio_server_nested_orchestration_keeps_direct_ownership_and_ancestor_grants(
                 .as_deref()
                 .is_some_and(|s| s.contains("ancestor")));
         })
+    });
+}
+
+#[test]
+fn error_continuation_carries_unsent_request_on_resumed_session() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("fail-first-load", |app, directory| {
+        run_peer(async {
+            let id = "conv_error_continue_resumed";
+            let repo = repository(app);
+            let mut chat = conversation(id);
+            chat.messages = vec![
+                message("u1", "user", "earlier question"),
+                message("a1", "assistant", "earlier answer"),
+            ];
+            repo.create(app, chat).await.unwrap();
+            let cwd =
+                crate::external_agents::workspace::ensure_effective_cwd(app, id, None).unwrap();
+            let handle = crate::external_agents::session::LiveSessionHandle {
+                supports_load: true,
+                agent_id: "grok".into(),
+                protocol: persistent_protocol_tag(StreamFormat::AcpJsonRpc).into(),
+                native_id: "fixture-native".into(),
+                native_path: None,
+                cwd: cwd.to_string_lossy().into_owned(),
+            };
+            crate::external_agents::session::save_live_handle(app, id, &handle).unwrap();
+            let send = |content: &str| {
+                crate::chat::commands::send::chat_send_message(
+                    app.clone(),
+                    app.state(),
+                    id.into(),
+                    content.to_owned(),
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+
+            let failed_question = "第一。dsivio account 部分做的太少，整体调研一下给我";
+            let _ = send(failed_question).await.unwrap();
+            let after_fail = repo.get(app, id).await.unwrap();
+            let error_reply = after_fail.messages.last().unwrap();
+            assert_eq!(error_reply.stream_outcome.as_deref(), Some("error"));
+            assert!(
+                error_reply.content.contains("本轮消息尚未发出"),
+                "{}",
+                error_reply.content
+            );
+
+            let response = send("继续").await.unwrap();
+            assert_eq!(response["success"], true, "{response}");
+            app.state::<AppState>()
+                .external_live_sessions()
+                .close_all()
+                .await;
+
+            let requests = wire(directory);
+            let prompts: Vec<_> = requests
+                .iter()
+                .filter(|r| r["method"] == "session/prompt")
+                .map(|r| r["params"]["prompt"][0]["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(prompts.len(), 1, "{prompts:?}");
+            assert!(prompts[0].contains(failed_question), "{prompts:?}");
+            assert!(prompts[0].contains("继续"), "{prompts:?}");
+        });
+    });
+}
+
+#[test]
+fn first_turn_antigravity_handshake_error_does_not_persist_fake_session_or_drop_request() {
+    if isolated_peer_test() {
+        return;
+    }
+    with_acp_peer("fail-first-init", |app, directory| {
+        run_peer(async {
+            let id = "conv_agy_first_turn_error";
+            let repo = repository(app);
+            let mut chat = conversation(id);
+            chat.agent_runtime.external_agent_id = Some("antigravity".into());
+            repo.create(app, chat).await.unwrap();
+            let send = |content: &str| {
+                crate::chat::commands::send::chat_send_message(
+                    app.clone(),
+                    app.state(),
+                    id.into(),
+                    content.to_owned(),
+                    vec![],
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+
+            let first_question = "第一。请检查整个账号架构并整理给我";
+            let _ = send(first_question).await.unwrap();
+            let after_fail = repo.get(app, id).await.unwrap();
+            let error_reply = after_fail.messages.last().unwrap();
+            assert_eq!(error_reply.stream_outcome.as_deref(), Some("error"));
+            assert!(
+                error_reply.content.contains("本轮消息尚未发出"),
+                "{}",
+                error_reply.content
+            );
+            assert!(
+                crate::external_agents::session::load_session(app, id).is_none(),
+                "failed first turn must not persist a phantom session id"
+            );
+
+            let response = send("继续").await.unwrap();
+            assert_eq!(response["success"], true, "{response}");
+            app.state::<AppState>()
+                .external_live_sessions()
+                .close_all()
+                .await;
+
+            let requests = wire(directory);
+            let session_new = requests
+                .iter()
+                .find(|r| r["method"] == "session/new")
+                .expect("second turn should create a fresh session");
+            assert!(
+                session_new
+                    .pointer("/params/_meta/antigravity/systemPrompt/append")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()),
+                "second turn after failed first turn must still send native systemPrompt.append: {session_new}"
+            );
+            let prompts: Vec<_> = requests
+                .iter()
+                .filter(|r| r["method"] == "session/prompt")
+                .map(|r| r["params"]["prompt"][0]["text"].as_str().unwrap())
+                .collect();
+            assert_eq!(prompts.len(), 1, "{prompts:?}");
+            assert!(prompts[0].contains(first_question), "{prompts:?}");
+            assert!(prompts[0].contains("继续"), "{prompts:?}");
+        });
     });
 }

@@ -662,21 +662,18 @@ async fn run_external_cli_reply_owned(
                 effective_user_message_cow.as_ref(),
             ))
         }
-        // A successful session/load can still end at the last completed model
-        // response. Carry only the interrupted exchange on the first continuation.
-        (None, None) if !is_slash && interrupted_tail(prefix) => {
-            let start = prefix
-                .iter()
-                .rposition(|message| message.role == "user")
-                .unwrap_or(0);
+        // A successful resume can still end at the last completed model response
+        // when the trailing turn(s) failed, were interrupted, or went unanswered.
+        // Carry the unsettled tail once so a continuation like "继续" keeps it.
+        (None, None) if !is_slash => unsettled_tail_start(conversation, prefix).map(|start| {
             let delta =
                 super::prompt::resume_handoff(conversation, prefix, start, &composed.full_prompt);
-            Some(super::prompt::compose_provider_prompt(
+            super::prompt::compose_provider_prompt(
                 composed.clone(),
                 &delta,
                 effective_user_message_cow.as_ref(),
-            ))
-        }
+            )
+        }),
         _ => None,
     };
     let mut composed = composed;
@@ -1164,6 +1161,7 @@ async fn run_external_cli_reply_owned(
         .map(|spawned| drain_stderr(&mut spawned.child));
 
     finalizes_reply.store(true, std::sync::atomic::Ordering::Release);
+    let turn_delivery = crate::external_agents::session::live::TurnDelivery::default();
     let read_result = finish_turn_after_cancel(
         async {
             if is_slash && def.id == "antigravity" {
@@ -1270,6 +1268,7 @@ async fn run_external_cli_reply_owned(
                     history_transition.as_ref().map(|history| history.id.clone()),
                     recover_history_prompt,
                     &mut history_attempt,
+                    &turn_delivery,
                     &mut |event, actor| {
                         if matches!(&event, UnifiedAgentEvent::Usage { usage } if usage.context_tokens.is_some())
                             || matches!(&event, UnifiedAgentEvent::CliCompacted { .. })
@@ -1297,6 +1296,7 @@ async fn run_external_cli_reply_owned(
                     .as_mut()
                     .expect("non-persistent path spawns a child");
                 let model = conversation.agent_runtime.external_model.as_deref();
+                turn_delivery.mark_possibly_sent();
                 crate::external_agents::session::pi_rpc::run_pi_rpc_session(
                     &mut spawned.child,
                     &composed.full_prompt,
@@ -1362,8 +1362,13 @@ async fn run_external_cli_reply_owned(
             stream_outcome = "cancelled".to_string();
         } else {
             stream_outcome = "error".to_string();
-            let classified =
-                crate::external_agents::errors::classify(err, exit_code, &stderr_output, &agent_id);
+            let classified = crate::external_agents::errors::classify_with_delivery(
+                err,
+                exit_code,
+                &stderr_output,
+                &agent_id,
+                turn_delivery.possibly_sent(),
+            );
             let bubble = classified.render_bubble();
             failure_message = Some(classified.user_message);
             append_final_text(
@@ -1474,9 +1479,12 @@ async fn run_external_cli_reply_owned(
         def.stream_format,
         StreamFormat::PiRpc | StreamFormat::AntigravityAcp
     ) || claude_forked;
-    if state
-        .chat_runtime()
-        .is_generation_active(&conversation_id, run_generation)
+    let delivered_session = stream_outcome == "completed"
+        || (stream_outcome == "cancelled" && turn_delivery.possibly_sent());
+    if delivered_session
+        && state
+            .chat_runtime()
+            .is_generation_active(&conversation_id, run_generation)
     {
         crate::chat::repository::repository(app)
             .with_existing_conversation_storage(app, &conversation_id, move |app, id| {
@@ -1959,10 +1967,47 @@ async fn replacement_history_prompt(
     compose(&latest)
 }
 
-fn interrupted_tail(prefix: &[crate::chat::types::ChatMessage]) -> bool {
-    prefix.last().is_some_and(|message| {
-        message.role == "assistant" && message.stream_outcome.as_deref() == Some("interrupted")
-    })
+fn unsettled_tail_start(
+    conversation: &Conversation,
+    prefix: &[crate::chat::types::ChatMessage],
+) -> Option<usize> {
+    let clear = conversation.context_clear_start_index().min(prefix.len());
+    let is_timeline = |message: &crate::chat::types::ChatMessage| {
+        matches!(message.role.as_str(), "user" | "assistant")
+            && crate::chat::agent_handoff::timeline_message(message)
+            && !crate::chat::commands::context::group_answer_excluded_from_context(
+                conversation,
+                message,
+            )
+    };
+    let is_unsettled_assistant = |message: &crate::chat::types::ChatMessage| {
+        message.role == "assistant"
+            && matches!(
+                message.stream_outcome.as_deref(),
+                Some("interrupted" | "error")
+            )
+    };
+    let last_idx = (clear..prefix.len())
+        .rev()
+        .find(|&idx| is_timeline(&prefix[idx]))?;
+    let last = &prefix[last_idx];
+    if last.role != "user" && !is_unsettled_assistant(last) {
+        return None;
+    }
+    let start = (clear..last_idx)
+        .rev()
+        .find(|&idx| {
+            let message = &prefix[idx];
+            is_timeline(message) && message.role == "assistant" && !is_unsettled_assistant(message)
+        })
+        .map_or(clear, |idx| idx + 1);
+    let has_substance = prefix[start..].iter().any(|message| {
+        is_timeline(message)
+            && ((message.role == "user" && !is_cli_slash_input(&message.content))
+                || (message.role == "assistant"
+                    && message.stream_outcome.as_deref() == Some("interrupted")))
+    });
+    has_substance.then_some(start)
 }
 
 /// The visible history before the request being sent (everything before the last user message).
@@ -2043,6 +2088,7 @@ async fn run_persistent_turn<E, C>(
     mut history_transition: Option<String>,
     recover_history_prompt: Option<impl Fn(&Conversation) -> Result<String, String>>,
     history_attempt: &mut Option<crate::external_agents::session::HistoryAttempt>,
+    turn_delivery: &crate::external_agents::session::live::TurnDelivery,
     emit: &mut E,
     cancel: &C,
     // 本轮的工具审批出口。`None` = 不接（协议不支持 / 用户没选会询问的权限档位）——
@@ -2401,7 +2447,8 @@ where
                 let missing_binding_after_crash = resumable_native.is_none()
                     && !argv_resumes
                     && history_transition.is_none()
-                    && interrupted_tail(history_before_request(&conversation.messages));
+                    && unsettled_tail_start(conversation, history_before_request(&conversation.messages))
+                        .is_some();
                 if (intended_resume || missing_binding_after_crash)
                     && !connected.resumed
                     && !dropped_resume
@@ -2543,7 +2590,7 @@ where
                 )
                 .await;
         }
-        let delivery = crate::external_agents::session::live::TurnDelivery::default();
+        let delivery = turn_delivery;
         let outcome = drive_persistent_turn(
             &control,
             &delivery,
@@ -7608,6 +7655,85 @@ mod tests {
             .collect();
         assert_eq!(kept, ["1", "a"]);
         assert!(history_before_request(&[]).is_empty());
+    }
+
+    #[test]
+    fn unsettled_tail_start_covers_error_interrupted_consecutive_failures_and_unanswered_user() {
+        let msg = |id: &str, role: &str, content: &str, outcome: Option<&str>| -> crate::chat::types::ChatMessage {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "role": role,
+                "content": content,
+                "timestamp": 0,
+                "stream_outcome": outcome,
+            }))
+            .unwrap()
+        };
+        let mut chat: crate::chat::types::Conversation = serde_json::from_value(serde_json::json!({
+            "id": "c1",
+            "title": "t",
+            "provider_id": "p",
+            "model": "m",
+            "messages": [],
+            "created_at": 0,
+            "updated_at": 0,
+        }))
+        .unwrap();
+
+        let completed = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "done", Some("completed")),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &completed), None);
+
+        let cancelled = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "", Some("cancelled")),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &cancelled), None);
+
+        let failed = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "done", Some("completed")),
+            msg("u2", "user", "第一。dsivio account 没做全", None),
+            msg("a2", "assistant", "超时", Some("error")),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &failed), Some(2));
+
+        let consecutive = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "done", Some("completed")),
+            msg("u2", "user", "第一。dsivio account 没做全", None),
+            msg("a2", "assistant", "超时", Some("error")),
+            msg("u3", "user", "继续", None),
+            msg("a3", "assistant", "又超时", Some("error")),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &consecutive), Some(2));
+
+        let unanswered = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "done", Some("completed")),
+            msg("u2", "user", "dangling", None),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &unanswered), Some(2));
+
+        let rejected_slash = vec![
+            msg("u1", "user", "first", None),
+            msg("a1", "assistant", "done", Some("completed")),
+            msg("u2", "user", "/compact", None),
+            msg("a2", "assistant", "未公布 /compact", Some("error")),
+        ];
+        assert_eq!(unsettled_tail_start(&chat, &rejected_slash), None);
+
+        chat.messages = consecutive.clone();
+        chat.context_state.clear_boundaries.push(
+            crate::chat::types::ContextClearBoundaryRecord {
+                id: "clr1".into(),
+                source_until_message_id: "a2".into(),
+                created_at: 1,
+            },
+        );
+        assert_eq!(unsettled_tail_start(&chat, &consecutive), Some(4));
     }
 
     #[test]

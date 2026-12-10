@@ -215,6 +215,19 @@ pub fn classify(
     stderr_tail: &str,
     agent_id: &str,
 ) -> ClassifiedError {
+    classify_with_delivery(raw, exit_code, stderr_tail, agent_id, true)
+}
+
+/// Same as [`classify`], plus whether the user prompt may have been written to the CLI.
+/// When `possibly_sent` is `false` (failed during spawn, handshake, resume, or pre-turn config),
+/// the bubble states explicitly that this turn's message was never sent.
+pub fn classify_with_delivery(
+    raw: &str,
+    exit_code: Option<i32>,
+    stderr_tail: &str,
+    agent_id: &str,
+    possibly_sent: bool,
+) -> ClassifiedError {
     let (name, policy) = agent_error_policy(agent_id);
     if let Some(user_message) = command_rejection(raw, name) {
         return ClassifiedError {
@@ -257,16 +270,26 @@ pub fn classify(
             }
         }
         ExternalAgentErrorKind::Timeout => {
-            format!("{name} 握手或响应超时。可能是网络缓慢或 CLI 无响应，请稍后重试。")
+            if !possibly_sent {
+                format!("{name} 连接或握手超时，本轮消息尚未发出。可能是网络缓慢或 CLI 无响应，请稍后重试。")
+            } else {
+                format!("{name} 握手或响应超时。可能是网络缓慢或 CLI 无响应，请稍后重试。")
+            }
         }
         ExternalAgentErrorKind::Transport => format!(
             "{name} 的模型流式响应中途断开，本轮未完成。通常是模型中转站、上游服务或网络连接暂时异常，请重试。"
         ),
-        ExternalAgentErrorKind::Exited => match exit_code {
-            Some(code) => {
+        ExternalAgentErrorKind::Exited => match (possibly_sent, exit_code) {
+            (false, Some(code)) => format!(
+                "{name} 进程在发送前意外退出（退出码 {code}），本轮消息尚未发出。请确认 CLI 可正常启动后重试。"
+            ),
+            (false, None) => format!(
+                "{name} 进程在发送前意外退出，本轮消息尚未发出。请确认 CLI 可正常启动后重试。"
+            ),
+            (true, Some(code)) => {
                 format!("{name} 进程意外退出（退出码 {code}），请确认 CLI 可正常启动后重试。")
             }
-            None => format!("{name} 进程意外退出，请确认 CLI 可正常启动后重试。"),
+            (true, None) => format!("{name} 进程意外退出，请确认 CLI 可正常启动后重试。"),
         },
         ExternalAgentErrorKind::Quota => format!(
             "{name} 的可用额度已耗尽。请等待额度恢复或检查账号配额与 AI credits 后再试。"
@@ -302,6 +325,11 @@ pub fn classify(
                 format!("{name} 通信出错，请重试；若持续失败请检查 CLI 版本与登录状态。")
             }
         }
+    };
+    let user_message = if !possibly_sent && !user_message.contains("尚未发") {
+        format!("本轮消息尚未发出。{user_message}")
+    } else {
+        user_message
     };
 
     let mut detail = format!("原始错误：{raw}");
@@ -670,5 +698,37 @@ mod tests {
         assert!(classify("no capacity [flexUnavailable]", None, "", "codex")
             .user_message
             .contains("Flex"));
+    }
+
+    #[test]
+    fn classify_with_delivery_marks_unsent_pre_dispatch_failures() {
+        let timeout = classify_with_delivery(
+            "session/load: ACP handshake timeout",
+            None,
+            "",
+            "antigravity",
+            false,
+        );
+        assert_eq!(timeout.kind, ExternalAgentErrorKind::Timeout);
+        assert!(timeout.user_message.contains("本轮消息尚未发出"));
+
+        let exited = classify_with_delivery("spawn exited", Some(1), "", "codex", false);
+        assert_eq!(exited.kind, ExternalAgentErrorKind::Exited);
+        assert!(exited.user_message.contains("本轮消息尚未发出"));
+
+        let auth = classify_with_delivery("Authentication required", None, "", "claude", false);
+        assert_eq!(auth.kind, ExternalAgentErrorKind::Auth);
+        assert!(auth.user_message.contains("本轮消息尚未发出"));
+        assert!(auth.user_message.contains("claude /login"));
+
+        let config = classify_with_delivery(
+            "external CLI launch configuration changed",
+            None,
+            "",
+            "antigravity",
+            false,
+        );
+        assert_eq!(config.kind, ExternalAgentErrorKind::Configuration);
+        assert_eq!(config.user_message.matches("尚未发").count(), 1);
     }
 }

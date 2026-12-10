@@ -61,6 +61,8 @@ use crate::external_agents::types::{ExternalCliSlashCommand, UnifiedAgentEvent};
 use crate::proc::NoConsoleWindow;
 
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Long dsh sessions replay history during `session/open(resume=true)` and can exceed 45s.
+const RESUME_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const SLASH_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const ADAPTER_RETRY_ATTEMPTS: u32 = 20;
 const ADAPTER_RETRY_DELAY: Duration = Duration::from_millis(250);
@@ -608,7 +610,12 @@ impl DshJsonRpcSession {
             write_rpc(&mut stdin, open_id, "session/open", open_params)
                 .await
                 .map_err(|e| format!("{open_error}: {e}"))?;
-            let opened = read_until_response(&mut reader, &mut stdin, open_id, INITIALIZE_TIMEOUT)
+            let open_timeout = if wants_resume {
+                RESUME_OPEN_TIMEOUT
+            } else {
+                INITIALIZE_TIMEOUT
+            };
+            let opened = read_until_response(&mut reader, &mut stdin, open_id, open_timeout)
                 .await
                 .map_err(|e| format!("{open_error}: {e}"))?;
             let resumed = opened

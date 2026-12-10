@@ -710,7 +710,7 @@ type LiveRenderItem =
   }
 
 type RenderItem = HistoryRenderItem | LiveRenderItem
-  | { kind: 'error'; key: 'error'; degraded: DegradedAnswer; retryMessageId: string | null }
+  | { kind: 'error'; key: 'error'; degraded?: DegradedAnswer; retryMessageId: string | null }
 
 function readingRowKey(item: RenderItem): string {
   if (item.kind === 'message') return item.message.id
@@ -1860,12 +1860,16 @@ function MessageListBase({
     const last = tail.at(-1)
     let index = tail.length - 1
     let degraded: DegradedAnswer | undefined
+    let hasExternalError = false
     let hasOtherReply = false
     // 只检查当前轮。按原问题重试会替换此后的回复，所以要保留同轮其他有效回答。
     for (; index >= 0 && tail[index].role === 'assistant'; index--) {
       const message = tail[index]
       if (message.degraded && message.degraded.kind !== 'collaboration_incomplete') {
         degraded ??= message.degraded
+      } else if ((message.stream_outcome ?? message.streamOutcome) === 'error'
+        && !message.id.startsWith('subagent-result-') && !(message.irc_message ?? message.ircMessage)) {
+        hasExternalError = true
       } else if ((message.stream_outcome ?? message.streamOutcome) !== 'error'
         && !message.id.startsWith('subagent-result-') && !(message.irc_message ?? message.ircMessage)) {
         hasOtherReply = true
@@ -1877,10 +1881,15 @@ function MessageListBase({
         ? saved
         : streamErrorDegraded(error, i18n[lang])
     }
-    if (!degraded) return null
-    const retryMessageId = hasOtherReply ? null : tail[index]?.id ?? null
+    const retryMessageId = hasOtherReply ? null : tail[index]?.role === 'user' ? tail[index].id : null
+    if (!degraded) {
+      if (!hasExternalError || !retryMessageId || !onRegenerateMessage || streaming || streamFrozen) {
+        return null
+      }
+      return { kind: 'error', key: 'error', retryMessageId }
+    }
     return { kind: 'error', key: 'error', degraded, retryMessageId }
-  }, [error, lang, tail])
+  }, [error, lang, onRegenerateMessage, streamFrozen, streaming, tail])
 
   const [multiAnswerViewMode] = useMultiAnswerViewMode()
   const hasHistoryGroup = useMemo(
@@ -3833,7 +3842,7 @@ function MessageListBase({
           // the preview state, guards against concurrent regeneration.
           return (
             <div className="chat-motion-fade-up flex w-full min-w-0 flex-col items-start gap-2 py-3">
-              <DegradedAnswerCard degraded={degraded} />
+              {degraded && <DegradedAnswerCard degraded={degraded} />}
               {retryMessageId && onRegenerateMessage && (
                 <Button size="sm" onClick={() => void onRegenerateMessage(retryMessageId)}>
                   <RotateCcw size={13} strokeWidth={2} />
