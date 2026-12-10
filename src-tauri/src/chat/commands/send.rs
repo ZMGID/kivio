@@ -220,6 +220,53 @@ pub(crate) async fn send_user_message_when_idle(
     }
 }
 
+/// Backend-initiated user send from an external IM channel, supporting downloaded inbound
+/// attachment paths and waiting cleanly until the target Bot conversation is idle.
+pub(crate) async fn send_im_user_message_when_idle<T>(
+    app: &AppHandle,
+    conversation_id: &str,
+    content: String,
+    attachments: Vec<String>,
+    cancelled: tokio_util::sync::CancellationToken,
+    on_acquired: impl FnOnce() -> Option<T>,
+) -> Result<QueuedSendOutcome, String> {
+    let state = app.state::<AppState>();
+    let send_reservation = tokio::select! {
+        biased;
+        _ = cancelled.cancelled() => return Ok(QueuedSendOutcome::Cancelled),
+        reservation = ChatSendReservation::acquire_when_idle(state.inner(), conversation_id) => reservation,
+    };
+    if cancelled.is_cancelled() {
+        return Ok(QueuedSendOutcome::Cancelled);
+    }
+    // Drop the IM registration before releasing the conversation reservation.
+    let Some(_turn) = on_acquired() else {
+        return Ok(QueuedSendOutcome::Cancelled);
+    };
+    let user_message_id = format!("msg_{}", Uuid::new_v4());
+    let reply = send_backend_user_message(
+        app,
+        conversation_id,
+        content,
+        &user_message_id,
+        None,
+        attachments,
+        &send_reservation,
+        &|| {},
+        None,
+    )
+    .await?;
+    match queued_turn_reply(&reply, &user_message_id)? {
+        QueuedReply::Completed(completed) => Ok(QueuedSendOutcome::Sent {
+            user_message_id,
+            assistant_message_id: completed.message_id.map(str::to_owned),
+            reply_text: completed.text.to_owned(),
+            usage: completed.usage,
+        }),
+        QueuedReply::Interrupted => Ok(QueuedSendOutcome::Interrupted),
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn send_automation_message_when_idle(
     app: &AppHandle,

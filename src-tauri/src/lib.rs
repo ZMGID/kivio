@@ -9,6 +9,7 @@ pub use app_mcp::stdio::{run_stdio_mcp_bridge, STDIO_MCP_BRIDGE_ARG};
 pub mod automation;
 pub mod backup;
 pub mod bots;
+pub mod im;
 pub mod capture_geometry;
 pub mod chat;
 pub mod commands;
@@ -412,6 +413,12 @@ pub fn run() {
                     .map_err(|err| format!("app_data_dir unavailable: {err}"))?
                     .join("bots"),
             )?);
+            app.manage(im::ImGateway::load(
+                app.path()
+                    .app_data_dir()
+                    .map_err(|err| format!("app_data_dir unavailable: {err}"))?
+                    .join("im"),
+            )?);
             app.manage(chat::media_station::MediaStation::default());
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
@@ -469,6 +476,7 @@ pub fn run() {
                 app.state::<app_mcp::KivioServer>().resume_developer(app.handle());
             }
             crate::bots::peer::spawn_delivery_worker(app.handle().clone());
+            crate::im::start_all(app.handle());
             if let Err(err) = setup_tray(&app.handle()) {
                 eprintln!("Failed to setup tray: {err}");
             }
@@ -1008,6 +1016,21 @@ pub fn run() {
             bots::commands::bots_list_memory_history,
             bots::commands::bots_undo_memory_change,
             bots::commands::bots_run_tidy_up_now,
+            im::commands::im_snapshot,
+            im::commands::im_create_channel,
+            im::commands::im_update_channel,
+            im::commands::im_delete_channel,
+            im::commands::im_reconnect_channel,
+            im::commands::im_test_channel,
+            im::commands::im_approve_pairing,
+            im::commands::im_reject_pairing,
+            im::commands::im_remove_allowed_sender,
+            im::commands::im_start_wechat_qr,
+            im::commands::im_poll_wechat_qr,
+            im::commands::im_start_feishu_qr,
+            im::commands::im_poll_feishu_qr,
+            im::commands::im_start_qq_qr,
+            im::commands::im_poll_qq_qr,
         ];
             handler(invoke)
         })
@@ -1101,6 +1124,7 @@ pub fn run() {
             // 桌宠只在最终退出时拆掉。ExitRequested 在用户关窗（code 为空）
             // 和子进程清理未完成时都会 prevent_exit，那种路径进程还活着。
             tauri::RunEvent::Exit => {
+                crate::im::shutdown(app_handle);
                 desktop_pet::shutdown(app_handle);
             }
             #[cfg(target_os = "macos")]

@@ -33,6 +33,8 @@
 | MCP 会话与 schema 快照 | `mcp::McpRuntimeState` | session actor 及缓存生命周期仍由 MCP 管理；现有 session 句柄是领域 Interface | 前序批次，R3 保持 |
 | 自动化执行 | `automation::AutomationRunState` | 句柄内部字段私有；运行转换与取消由 automation 管理 | 前序批次，R3 保持 |
 | 定时任务 | `scheduled_tasks::ScheduledTasks`（与 AppState 并列 manage） | 任务、运行记录、排队集合均私有；调度、手动运行、对话工具都走它的方法 | 新增 |
+| 数字员工（Bots） | `bots::BotsService`（与 AppState 并列 manage） | 持有 `bots.sqlite`、Bot 家目录（`SOUL.md` / `MEMORY.md` / 专属技能 / 交付事项）与 Bot 间私聊往来；对外暴露领域服务方法 | 新增 |
+| 消息渠道（IM） | `im::ImGateway`（与 AppState 并列 manage） | 持有 `im/im.sqlite`、本机私有凭据目录 `im/credentials/`（严禁系统钥匙串）、5 平台适配器生命周期、`ImActiveTurns` 与入站去抖器；按 `generation` 隔离迟到事件与重连 | 新增 |
 | settings 值、epoch/revision、直连 HTTP OnceLock | `AppState` 私有设置/CAS 与客户端构造实现 | `settings_read` 只读 guard；写入经版本校验的行为入口；无外部裸 mutable 字段 | 已封装，保持 |
 | `macos_ocr`、`offline_models`、`rapidocr`、`sub_agents` | 既有 OCR/model manager / `SubAgentManager` | 暴露的是封装了内部状态的领域句柄；不因本次整理另建可变副本 | 保留 |
 | `usage_dir`、`http` | 应用组合资源 | 路径与 HTTP Client 依赖，非可任意写入的同步原语或领域索引 | 保留 |

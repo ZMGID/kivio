@@ -1614,6 +1614,19 @@ async fn execute(
             usage,
         }) => {
             let trimmed = reply_text.trim();
+            if !trimmed.is_empty() && !crate::bots::connector::should_suppress_outbound_reply(trimmed) {
+                if let Ok(conv) = crate::chat::storage::load_conversation(app, &task.conversation_id) {
+                    if let Some(bot_id) = conv.bot_id.as_deref() {
+                        let preview: String = trimmed.chars().take(1800).collect();
+                        crate::im::notify_proactive_for_bot(
+                            app,
+                            bot_id,
+                            &format!("定时任务完成 · {}", task.name),
+                            &preview,
+                        );
+                    }
+                }
+            }
             let (output_snapshot, output_truncated) = if trimmed.is_empty() {
                 (None, false)
             } else {

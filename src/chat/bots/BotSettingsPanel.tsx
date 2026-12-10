@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Check, Copy, FolderOpen, Library, Pause, Plug, Save, Sparkles, Trash2 } from 'lucide-react'
+import { ArrowLeft, Check, Copy, FolderOpen, Library, Pause, Save, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../../api/tauri'
 import type { TidyUpFrequency } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
@@ -9,6 +9,7 @@ import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
 import { kbListLibraries, onKbIndex, type KnowledgeLibrary } from '../knowledgeBase'
 import { BotAvatarEditor } from './BotAvatar'
+import { BotImSection } from '../../settings/public/im'
 import { BotRuntimeFields } from './BotRuntimeFields'
 import { SmoothCollapse } from './SmoothCollapse'
 import { confirmAndDeleteBot, botErrorMessage, botUsingLook, findBotById, refreshBotsSnapshot, saveBotRuntime, useBotsSnapshot, usePendingBotRuntime } from './botsStore'
@@ -515,23 +516,8 @@ export function BotSettingsPanel({
         </div>
       </section>
 
-      {/* 5. 外部渠道连接器（单槽位平铺说明） */}
-      <section className="space-y-1 py-3.5">
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text)]">
-            <Plug size={13} className="text-[var(--text-muted)]" />
-            <span>{zh ? '外部渠道连接器（单槽位）' : 'External IM Connector (Single Slot)'}</span>
-          </span>
-          <span className="text-[11px] text-[var(--text-muted)]">
-            {zh ? '即将推出' : 'Coming soon'}
-          </span>
-        </div>
-        <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-          {zh
-            ? '预留 1 个独立外部 IM 接入位，入站安全围栏与静默 NO_REPLY 协议已就绪。'
-            : 'Reserves 1 dedicated IM connector slot with inbound fencing.'}
-        </p>
-      </section>
+      {/* 5. 外部消息渠道（1 Bot <-> N IM 渠道） */}
+      <BotImSection botId={bot.id} lang={lang} />
 
       {/* 6. 删除区（平铺，不再套红底卡片） */}
       <section className="space-y-2.5 py-3.5">

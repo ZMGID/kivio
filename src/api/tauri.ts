@@ -28,6 +28,18 @@ import type {
   ScheduledTasksSnapshot,
 } from './scheduledTaskContracts'
 import type {
+  ImChannelCreateInput,
+  ImChannelSecrets,
+  ImChannelSummary,
+  ImChannelUpdateInput,
+  ImPlatform,
+  ImPlatformOptions,
+  ImQrPollResult,
+  ImQrStartResult,
+  ImSnapshot,
+  ImTestResult,
+} from './imContracts'
+import type {
   BotConversationRef,
   BotCreatedResult,
   BotCreateInput,
@@ -2909,6 +2921,38 @@ export const api = {
     invoke<TidyUpOutcome>('bots_run_tidy_up_now', { botId }),
   onBotsChanged: (listener: (snapshot: BotsSnapshot) => void) =>
     on<BotsSnapshot>('bots-changed', (payload) => listener(payload)),
+
+  // ========== 消息渠道（IM Gateway） ==========
+  imSnapshot: () => invoke<ImSnapshot>('im_snapshot'),
+  imCreateChannel: (input: ImChannelCreateInput) =>
+    invoke<ImChannelSummary>('im_create_channel', { input }),
+  imUpdateChannel: (id: string, patch: ImChannelUpdateInput) =>
+    invoke<ImChannelSummary>('im_update_channel', { id, patch }),
+  imDeleteChannel: (id: string) => invoke<void>('im_delete_channel', { id }),
+  imReconnectChannel: (id: string) => invoke<ImSnapshot>('im_reconnect_channel', { id }),
+  imTestChannel: (args: {
+    channelId?: string
+    platform: ImPlatform
+    secrets?: ImChannelSecrets
+    platformOptions?: ImPlatformOptions
+  }) => invoke<ImTestResult>('im_test_channel', args),
+  imApprovePairing: (code: string) => invoke<ImSnapshot>('im_approve_pairing', { code }),
+  imRejectPairing: (code: string) => invoke<ImSnapshot>('im_reject_pairing', { code }),
+  imRemoveAllowedSender: (channelId: string, senderId: string) =>
+    invoke<ImSnapshot>('im_remove_allowed_sender', { channelId, senderId }),
+  imStartWechatQr: (platformOptions?: ImPlatformOptions) =>
+    invoke<ImQrStartResult>('im_start_wechat_qr', { platformOptions }),
+  imPollWechatQr: (sessionId: string) =>
+    invoke<ImQrPollResult>('im_poll_wechat_qr', { sessionId }),
+  imStartFeishuQr: (platformOptions?: ImPlatformOptions) =>
+    invoke<ImQrStartResult>('im_start_feishu_qr', { platformOptions }),
+  imPollFeishuQr: (sessionId: string) =>
+    invoke<ImQrPollResult>('im_poll_feishu_qr', { sessionId }),
+  imStartQqQr: () => invoke<ImQrStartResult>('im_start_qq_qr'),
+  imPollQqQr: (sessionId: string) =>
+    invoke<ImQrPollResult>('im_poll_qq_qr', { sessionId }),
+  onImChanged: (listener: (snapshot: ImSnapshot) => void) =>
+    on<ImSnapshot>('im-changed', (payload) => listener(payload)),
 
   // ========== 工作区看板（Workspace Board） ==========
   workspaceBoardSnapshot: () => invoke<WorkspaceBoardSnapshotResponse>('workspace_board_snapshot'),

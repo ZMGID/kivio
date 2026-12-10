@@ -42,6 +42,22 @@ pub(crate) const THEME_GUIDE: &str = "Use :root theme vars, e.g. --foreground, -
 pub(crate) const LAYOUT_GUIDE: &str = "Fluid column (~728px, responsive on narrow screens; 8px outer gutter is pre-applied). html/body/outer: no background/card/border/banner title/side padding. Background boxes: 16px padding, var(--radius). Charts: fixed px height. Content height; no vh/svh/lvh/dvh or html/body height:100%.";
 pub(crate) const INTERACTION_GUIDE: &str = "Interactive controls may call window.sendPrompt(text) inside a user click handler to send a follow-up message to the chat.";
 
+pub(crate) async fn render_html_card_png(
+    app: &AppHandle,
+    html: &str,
+    width: u32,
+) -> Result<Vec<u8>, String> {
+    let exe = browser::executable(app).await?;
+    let capture =
+        browser::capture_steps(&exe, html, width.clamp(360, 960), false, Vec::new()).await?;
+    if capture.content_height > capture.captured_height {
+        return Err("IM card exceeds the screenshot height limit".into());
+    }
+    STANDARD
+        .decode(capture.png_base64)
+        .map_err(|err| format!("Decode IM card PNG: {err}"))
+}
+
 pub(crate) fn design_guidelines(topic: &str) -> Result<&'static str, String> {
     match topic.trim().to_ascii_lowercase().as_str() {
         "chart" => Ok(
@@ -1772,6 +1788,26 @@ mod tests {
         fs::File,
         io::{Seek, SeekFrom, Write},
     };
+
+    #[tokio::test]
+    #[ignore = "requires a locally installed Chromium-family browser"]
+    async fn captures_a_generated_im_card_with_local_chromium() {
+        let exe = browser::system_browser().expect("install a Chromium-family browser");
+        let html = crate::im::t2i::render_markdown_to_card_html(
+            "## 收件箱\n\n| 项目 | 状态 |\n| --- | --- |\n| 测试 | 完成 |",
+            Some("今日摘要"),
+        );
+        let capture = browser::capture_steps(&exe, &html, 680, false, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(capture.content_height, capture.captured_height);
+        assert!(capture.captured_height > 180);
+        let png = STANDARD.decode(capture.png_base64).unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (680, capture.captured_height));
+        assert_eq!(image.get_pixel(16, 16).0, [250, 250, 249, 255]);
+        assert_eq!(image.get_pixel(45, 45).0, [255, 255, 255, 255]);
+    }
 
     fn reference(title: &str, id: &str) -> HtmlRenderReference {
         HtmlRenderReference {

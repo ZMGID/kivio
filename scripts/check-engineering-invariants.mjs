@@ -15,6 +15,10 @@ const CANONICAL_CONTROL_STYLE_OWNERS = new Set([
   'src/styles/chat-01-main.css',
 ])
 
+const LEGACY_KEYRING_MIGRATION_ALLOWLIST = new Set([
+  'src-tauri/src/provider_oauth.rs',
+])
+
 const PROGRESS_RING_DURATION_ALLOWLIST = new Set([
   'src/chat/ContextIndicator.tsx',
   'src/chat/ExternalCliAccount.tsx',
@@ -238,11 +242,32 @@ export function validateCommitMessage(message) {
   return violations
 }
 
+export function checkNoNewKeyringUsage(root) {
+  const violations = []
+  const rsFiles = walkFiles(path.join(root, 'src-tauri/src'), (name) => name.endsWith('.rs'))
+  for (const file of rsFiles) {
+    const rel = relPath(root, file)
+    if (LEGACY_KEYRING_MIGRATION_ALLOWLIST.has(rel)) continue
+    const stripped = stripJsComments(fs.readFileSync(file, 'utf8'))
+    for (const match of stripped.matchAll(/\b(?:use\s+keyring\b|keyring::)/g)) {
+      const line = stripped.slice(0, match.index).split('\n').length
+      violations.push({
+        kind: 'os_keyring_forbidden',
+        file: rel,
+        line,
+        detail: 'OS Keychain / `keyring` crate is strictly forbidden; store credentials in app_data_dir() private JSON files (0700 dir / 0600 file).',
+      })
+    }
+  }
+  return violations
+}
+
 export function collectEngineeringViolations(root) {
   return [
     ...checkCssInvariants(root),
     ...checkTsMotionAndScrollbarInvariants(root),
     ...checkAppStateEncapsulation(root),
+    ...checkNoNewKeyringUsage(root),
     ...checkLegacyLintCeilings(root),
     ...checkMarkdownLinks(root),
   ]
@@ -271,5 +296,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     }
     process.exit(1)
   }
-  console.log('Engineering invariants passed (CSS controls, scrollbars, motion tokens, AppState encapsulation, doc links).')
+  console.log('Engineering invariants passed (CSS controls, scrollbars, motion tokens, AppState encapsulation, no OS keyring, doc links).')
 }

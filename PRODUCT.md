@@ -38,8 +38,8 @@ web
 
 - 聊天支持工具循环、子代理、Skills、MCP、知识库、附件与多模型回答；内置运行时与外部 CLI 代理具有不同的能力与历史所有权，不将它们视为可任意互换的后端。
 - 屏幕工具包含快速翻译、选中翻译、截图 OCR 翻译、替换翻译与 Lens；OCR 使用系统引擎或可选的 RapidOCR 离线包。
-- 客户端还包含笔记、定时任务、自动化、媒体生成、插件及连接器等已有能力。
-- 无需 Kivio 账号；设置、对话、知识库与笔记保存在本机，无遥测。模型请求发往用户配置的供应商；本机保存不等于模型处理全程离线。
+- 客户端还包含数字员工（Bots）、面向 Bot 的 13 大平台消息渠道（飞书、企业微信、个人微信、QQ 官方与 OneBot 个人号、Telegram、钉钉、Discord、Slack、KOOK、Mattermost、Matrix、macOS iMessage，全部免公网 IP 接入，支持本地文转图、实时分段、语音转文字与群聊上下文）、笔记、定时任务、自动化、媒体生成、插件及连接器等已有能力。
+- 无需 Kivio 账号；设置、对话、知识库、笔记及敏感凭据均保存在本机应用数据目录（凭据采用私有 JSON 文件与 `0700`/`0600` 权限，严禁使用系统钥匙串），无遥测。模型请求发往用户配置的供应商；本机保存不等于模型处理全程离线。
 - 供应商可按用途与对话配置；API Key 可留空时直接请求所配置地址，不伪造认证成功；OAuth 仍需登录。
 - 数据所有权与领域命名以 `CONTEXT.md` 为准：使用“外部 CLI 代理”“内置运行时”“原生会话”“会话绑定”“工作目录”“集”“项目”等既有术语。导入用于显示历史并建立绑定，不转移原生会话的所有权；续聊由原 CLI 承担。
 - 定时任务向绑定对话发送消息；自动化运行独立的节点工作流，两者不是同一能力。
@@ -54,7 +54,8 @@ web
 ## Evidence on Hand
 
 - `README.md`、`README.en.md`：产品介绍、功能、系统要求、安装与使用说明。
-- `CONTEXT.md`：领域术语及会话、项目、定时任务与自动化的语义。
+- `CONTEXT.md`：领域术语及会话、项目、Bot、消息渠道（IM）、定时任务与自动化的语义。
+- `docs/im-channels.md`：消息渠道（IM Gateway）架构、五大平台协议能力、对话化路由与本地凭据隔离说明。
 - `docs/screenshots/chat-client.png`、`docs/screenshots/settings.png`、`docs/screenshots/screenshot-translation.png`、`docs/screenshots/lens-formula-extraction.gif`：现有产品展示素材；不假定这些素材与当前界面逐像素一致。
 - `docs/releases/`（当前至 `v4.0.5`）：已有版本记录。
 - `LICENSE`：现有 GPL-3.0-or-later 许可依据。

@@ -880,6 +880,7 @@ pub async fn update_bot_and_sync(
     let bots = service(app);
     let runtime_changed = patch.runtime.is_some();
     let name_changed = patch.name.is_some();
+    let paused_changed = patch.paused.is_some();
     let unpaused = patch.paused == Some(false);
     {
         // Peer routing also takes admission before the Bot home/creation lock.
@@ -943,6 +944,9 @@ pub async fn update_bot_and_sync(
 
     if unpaused {
         items::drain_owed_item_mail(app).await;
+    }
+    if paused_changed {
+        crate::im::on_bot_pause_changed(app, bot_id);
     }
 
     let snapshot = service(app).store.snapshot()?;
@@ -1023,6 +1027,7 @@ pub async fn delete_bot_and_cleanup(app: &AppHandle, bot_id: &str) -> Result<(),
     .map_err(crate::chat::repository::repository_error)?;
 
     bots.store.delete_bot(bot_id)?;
+    crate::im::on_bot_deleted(app, bot_id);
     bots.memory_turns.evict_bot(bot_id);
     bots.context_cache.evict_conversations(&roots);
     bots.home_locks.lock().remove(bot_id);

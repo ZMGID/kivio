@@ -87,6 +87,12 @@ Kivio-server 在同一个回环监听器上通过 `/peer/v1` 接收已配对实�
 - 持久设置的默认值、迁移和规范化归后端；前端校验用于输入反馈，不能成为另一套权威规则。共享协议使用现有生成契约。
 - 锁、CAS、原子文件替换、权限检查、取消及迟到结果隔离是正确性约束，不是应删除的“多余层”。简化应隐藏其使用细节，而非移除保护。
 
+### 严禁使用系统钥匙串存储凭据
+
+- **绝对不允许**使用操作系统钥匙串（macOS Keychain、Windows Credential Manager、Linux Secret Service 及 Rust `keyring` crate）保存任何业务密钥、Bot 凭据、API Key 或 OAuth Token。原因：桌面应用在本地开发重编译或版本升级签名变更后，系统钥匙串会反复弹出密码授权窗口，严重破坏可用性。
+- **统一存储规范**：敏感凭据必须存放在 `app_data_dir()` 下的领域专属私有目录（如 `provider-oauth/`、`im/credentials/`），使用临时文件 + `fsync` + 原子 `rename` 写入独立 JSON 文件，Unix 下强制设置目录 `0700` 与文件 `0600` 权限，且严禁将原始密钥写入业务 SQLite、前端 IPC 快照或日志。
+- **自动化守卫**：仅 `src-tauri/src/provider_oauth.rs` 为兼容历史旧版保留了只读迁移清理逻辑，任何新代码或存量模块改造均不得新增 `keyring` 引用；`npm run architecture:check` 会拦截违规提交。
+
 ## 5. 流程必须能直读
 
 - 每个用例从一个入口读出正常路径及失败路径。调用方不需要依赖多个 hook 的执行顺序、跨 hook 回填 ref 或事件接力才能完成一次本地操作。

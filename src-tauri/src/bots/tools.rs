@@ -926,6 +926,14 @@ pub async fn execute_bot_tool(
                     } else {
                         conversation_id
                     };
+                    let previous = args
+                        .number
+                        .map(|number| {
+                            bots.store.with_conn(|conn| {
+                                items::load_item_by_number(conn, Some(&bot.id), number)
+                            })
+                        })
+                        .transpose()?;
                     let item = items::save_item(
                         &bots.store,
                         &bot.id,
@@ -949,6 +957,28 @@ pub async fn execute_bot_tool(
                         },
                     )?;
                     super::emit_changed(app);
+                    if item.status == BotItemStatus::NeedsYou
+                        && previous.as_ref().is_none_or(|before| {
+                            before.status != BotItemStatus::NeedsYou
+                                || before.question != item.question
+                        })
+                    {
+                        let q_summary = item
+                            .question
+                            .as_ref()
+                            .and_then(|q| {
+                                q.comment.clone().or_else(|| {
+                                    q.asks.first().map(|a| a.question.clone())
+                                })
+                            })
+                            .unwrap_or_else(|| item.description.clone());
+                        crate::im::notify_proactive_for_bot(
+                            app,
+                            &bot.id,
+                            &format!("{} · 事项 #{} 需要你拍板", bot.name, item.number),
+                            &format!("**{}**\n\n{}", item.title, q_summary),
+                        );
+                    }
                     Ok(json!({ "item": item }))
                 }
                 "comment" => {

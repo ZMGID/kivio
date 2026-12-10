@@ -7,6 +7,7 @@ import {
   checkAppStateEncapsulation,
   checkCssInvariants,
   checkMarkdownLinks,
+  checkNoNewKeyringUsage,
   checkTsMotionAndScrollbarInvariants,
   validateCommitMessage,
 } from './check-engineering-invariants.mjs'
@@ -75,6 +76,18 @@ test('checks relative markdown links', () => {
   const issues = checkMarkdownLinks(root, ['AGENTS.md'])
   assert.equal(issues.length, 1)
   assert.equal(issues[0].kind, 'broken_markdown_link')
+})
+
+test('rejects new OS keyring usage outside legacy provider_oauth migration', () => {
+  const root = makeTempWorkspace({
+    'src-tauri/src/provider_oauth.rs': 'fn legacy() { let _ = keyring::Entry::new("svc", "id"); }\n',
+    'src-tauri/src/im/good.rs': '// never use keyring::Entry here\npub fn ok() {}\n',
+    'src-tauri/src/im/bad.rs': 'pub fn save() { let _ = keyring::Entry::new("svc", "id"); }\n',
+  })
+  const issues = checkNoNewKeyringUsage(root)
+  assert.equal(issues.length, 1)
+  assert.equal(issues[0].kind, 'os_keyring_forbidden')
+  assert.equal(issues[0].file, 'src-tauri/src/im/bad.rs')
 })
 
 test('validates commit subject format and external-project mimicry ban', () => {

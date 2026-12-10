@@ -4,7 +4,7 @@ import { useModelDatabase } from '../data/useModelDatabase'
 import { forwardRef, useImperativeHandle, useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore, type ReactNode, type SetStateAction } from 'react'
 import {
   X, RefreshCw,
-  ArrowLeft, Palette, CloudUpload,
+  ArrowLeft, Palette, CloudUpload, MessageSquareMore,
 } from 'lucide-react'
 import { confirm, open, save } from '@tauri-apps/plugin-dialog'
 import {
@@ -78,6 +78,7 @@ import {
   SettingsGroup,
 } from './components'
 import { WebSearchPanel } from './WebSearchPanel'
+import { ImChannelsTab } from './im/ImChannelsTab'
 
 import type { SettingsTab } from './public/tabs'
 
@@ -879,6 +880,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       items: [
         { id: 'chat' as const, label: t.tabChatClient, icon: ChatIcon },
         { id: 'externalAgents' as const, label: t.tabExternalAgents, icon: CliIcon },
+        { id: 'im' as const, label: t.chatNavIm, icon: MessageSquareMore },
         { id: 'memory' as const, label: t.tabMemory, icon: MemoryIcon },
         { id: 'webSearch' as const, label: t.tabWebSearch, icon: WebSearchIcon },
         { id: 'computerControl' as const, label: zh ? '电脑操控' : 'Computer control', icon: ComputerIcon },
@@ -963,6 +965,12 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
       subtitle: lang === 'zh'
         ? '本机的外部 CLI 代理：安装更新、供应商、模型与扩展。'
         : 'External CLI agents on this machine: install and update, providers, models, and extensions.',
+    },
+    im: {
+      title: t.chatNavIm,
+      subtitle: lang === 'zh'
+        ? '为 Bot 接入飞书、企业微信、微信（个人）、QQ 与 Telegram，集中管理在线状态与陌生人配对。'
+        : 'Connect Feishu, WeCom, WeChat, QQ, and Telegram to your Bots and manage pairing requests.',
     },
     hooks: {
       title: t.tabHooks,
@@ -1293,6 +1301,10 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
                 settings={settings}
                 updateChat={updateChat}
               />
+            )}
+
+            {activeTab === 'im' && (
+              <ImChannelsTab lang={lang} />
             )}
 
             {activeTab === 'computerControl' && (

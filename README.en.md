@@ -118,6 +118,7 @@ Always ready in the system tray — translate or inspect anything on screen via 
 </tr>
 </table>
 
+- **Resident Bots & Multi-Platform IM Channels** — Create persistent digital coworkers with isolated home directories, long-term memory, and deliverable items, then mount **13 zero-public-IP IM platforms** under **Settings → IM Channels** (Feishu / Lark, WeCom, WeChat, QQ Official & OneBot v11, Telegram, DingTalk, Discord, Slack Socket Mode, KOOK, Mattermost, Matrix, and macOS iMessage) with QR onboarding, smart DM/group routing, real-time segmented bubbles, local Markdown-to-Image cards, voice STT, group context memory, and remote tool approvals (see [IM Channels](docs/im-channels.md)).
 - **Automations & Scheduled Tasks** — Under **Tasks**, build n8n-style node **Automations** (connecting triggers, modular Agent slots, HTTP, shell commands, and `IF / Switch` branches) or bind recurring **Scheduled Tasks** to any conversation.
 - **Kivio Study Academic Workbench** — Opt-in built-in extension with nested paper collections, DOI lookup, isolated **PDF2zh** formula-preserving bilingual PDF translation, page-grounded Q&A, and Pandoc export.
 - **Built-in Productivity Suite** — Local knowledge bases, Milkdown rich-text notes, image/video media studio, Skills & MCP plugin center, 12 dual-mode themes, and a native in-process Momo desktop pet.
@@ -180,7 +181,7 @@ cargo test --manifest-path src-tauri/Cargo.toml   # Windows: powershell -File sc
 
 - **Dev Isolation**: `Kivio Dev` uses `com.zmair.kivio.dev` with isolated data, skills, and ports, leaving production `com.zmair.kivio` untouched (avoid continuing the same external CLI native session in both builds at once). Run `npm run protocol:generate && npm run protocol:check` after changing `chat-protocol`; model metadata lives in [`kivio-models`](https://github.com/ZMGID/kivio-models).
 - **Shared Rust Build Cache Across Worktrees (Optional)**: If heavy multi-worktree development causes `src-tauri/target` disk bloat or repeated dependency rebuilds, you may optionally use the third-party Cargo fork [`huacnlee/cargo`](https://huacnlee.github.io/cargo/) locally for shared caching and automatic size limits (not required; CI and release builds continue to use standard Cargo).
-- **Further Reading**: [Architecture](docs/ARCHITECTURE.md) · [Domain Language](CONTEXT.md) · [Engineering Standards](docs/engineering-standards.md) · [Kivio Agent SDK](crates/kivio-agent-sdk/README.md) · [Backup & Restore](docs/backup.md) · [Chat Probe](docs/chat-probe.md)
+- **Further Reading**: [Architecture](docs/ARCHITECTURE.md) · [Domain Language](CONTEXT.md) · [Engineering Standards](docs/engineering-standards.md) · [IM Channels](docs/im-channels.md) · [Kivio Agent SDK](crates/kivio-agent-sdk/README.md) · [Backup & Restore](docs/backup.md) · [Chat Probe](docs/chat-probe.md)
 - **Where Data Lives**: Stored locally under `~/Library/Application Support/com.zmair.kivio` (macOS) or `%APPDATA%\com.zmair.kivio` (Windows).
 - **Why Imported CLI Chats Stay on Their Original CLI**: Importing creates a display snapshot and session binding while the CLI retains ownership of its native session ([ADR-0001](docs/adr/0001-imported-cli-conversations-stay-on-their-cli.md), [ADR-0002](docs/adr/0002-imported-history-is-a-snapshot.md)).
 

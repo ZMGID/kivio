@@ -2509,6 +2509,7 @@ fn upsert_segment(
 fn emit_protocol<R: tauri::Runtime>(app: &AppHandle<R>, event: ChatProtocolEvent) {
     crate::desktop_pet::observe_protocol(app, &event);
     crate::chat::turn_diff::observe_protocol(&event);
+    crate::im::observe_protocol(app, &event);
     #[cfg(debug_assertions)]
     notify_protocol_debug_sink(&event);
     let conversation_id = event.conversation_id().to_string();

@@ -23,6 +23,11 @@ AppState (composition root)
   ├─ AutomationRunState
   ├─ MCP runtime state
   └─ Settings persistence gate + platform focus owner
+
+Managed beside AppState:
+  ├─ ScheduledTasks (`scheduled_tasks`)
+  ├─ BotsService (`bots`)
+  └─ ImGateway (`im`)
 ```
 
 `architecture-boundaries.json` declares logical Modules and their roles. `npm run architecture:check` resolves static, type-only, re-exported and literal dynamic TypeScript imports. It checks both the file graph and the graph aggregated by declared Module, reports an exact edge witness for every Module cycle, and rejects adapter-to-feature and other disallowed reverse edges. Cross-feature edges must target a `public/*` module, except at the explicit composition roots (`App.tsx`, `Lens.tsx`, and `main.tsx`). Unmapped source paths fail closed. The temporary violation baseline is empty; a green graph proves dependency direction, not platform behavior.
@@ -33,7 +38,7 @@ AppState (composition root)
 - `src/chat/hooks/useComposerDraft.ts` owns the complete draft used before a conversation exists. The Chat navigation controller controls route-load and popout commit rights. Conversation preparation owns ordered draft patches and returns a recoverable partial conversation on failure. The execution owner holds send claims, in-flight identity, optimistic messages and run generations. Send, run-command, stream-lifecycle, queue, interaction-inbox and popout owners coordinate outcomes and cleanup; run-display modules project stream and tool events. `Chat.tsx` composes these interfaces and renders the page rather than maintaining a second run-terminal authority.
 - `src/lens/useLensHistory.ts` owns Lens history ordering, de-duplication, persistence and image eviction.
 - `src/lens/useLensSessionCoordinator.ts` owns Lens capture readiness, opening and request generations, cancellation and stale-response isolation. The content controller combines conversation, selection, annotation, translation, history and session owners behind open/hide/restore/handoff transitions; bar motion remains separately owned. History owns image commitment, thumbnails and latest completed-turn snapshots. Closing first conceals the surface, then commits content cleanup only after native hide succeeds; a failed hide restores the same opening. OS window animation timing, canvas and viewport layout remain in the Lens page.
-- `src/chat/public/*` and `src/settings/public/*` are deliberately small contracts. They are not general barrels.
+- `src/chat/public/*` and `src/settings/public/*` are deliberately small contracts. They are not general barrels. `src/settings/public/im.ts` exposes the IM channel hooks and `BotImSection` for Bot settings without leaking Settings internals into Chat.
 - `src/components/i18n.ts` owns application-wide language selection and translations; Settings edits the language through its canonical/draft state and passes the current draft language to embedded Chat-owned views. Chat and Onboarding do not reach through Settings for i18n.
 - `src/styles/app.css` is the ordered stylesheet composition root. Global tokens stay in `index.css`; Chat, Settings, Notes and shared window surfaces own separate files. Their import order preserves the previous cascade.
 
@@ -61,6 +66,7 @@ Settings UI state separates the backend canonical snapshot, the acknowledged edi
   - A claimed run uses one definition revision for both prompt and conversation. Durable edits, pause and deletion cancel waiting runs under the same task lock; acquiring Chat's idle reservation and passing owner admission marks the start of sending, after which the reply may complete. The recursive-tool guard begins at admission and ends before Chat releases its reservation, never while an ordinary user reply has a schedule queued behind it. Deleted tasks reject late history writes, and old definitions cannot disable or clear errors on replacements.
   - `scheduled_tasks_snapshot` reads definitions and all active runs under the owner's locks. Frontend subscription starts listening before loading that snapshot, reconciles concurrent events, and restores active labels after a window reopens. Calendar rules extend their search past a DST gap instead of completing the recurring task. Storage treats only missing files as empty: other read errors abort loading; corrupt JSON/UTF-8 must be backed up successfully before replacement, including run history.
 - MCP owns the session pool and persisted tool snapshots. `McpManager` receives a narrow immutable configuration and persistence interface rather than `AppState`; the outer pool lock is never held across transport handshake work.
+- IM Gateway (`im::ImGateway`, managed beside `AppState`; see [IM channels](./im-channels.md)) owns the global channel registry (`im/im.sqlite`), local private credential store (`im/credentials/*.json`), active adapter transports (13 zero-public-IP platforms: Feishu, WeCom, WeChat iLink, QQ Bot v2, Telegram, DingTalk Stream, Discord Gateway v10, Slack Socket Mode, OneBot v11, KOOK Gateway v3, Mattermost WS v4, Matrix v3 `/sync`, and macOS iMessage), inbound debouncer, group context ring buffer, per-chat rate limiter, local T2I Markdown card renderer (reusing `html_render`), optional voice STT, QR onboarding sessions, pairing approvals, and real-time `ChatProtocolEvent` streaming/approval bridging. Each channel belongs to one Bot while a Bot may mount multiple channels.
 - Settings persistence owns the full-save permit; platform focus owns the two macOS foreground-return slots. Immutable resources and encapsulated domain handles remain in the composition root.
 
 Callers use narrow operations instead of locking domain maps directly. A state owner must document create, cancel, completion and error cleanup before adding an asynchronous resource. Application-level orchestration still uses `AppState` at command boundaries without reopening mutable domain fields.
@@ -76,6 +82,8 @@ MCP form elicitation supports the explicitly validated schema subset documented 
 Conversation files remain the source of truth. The existing repository contract continues to own keyed locks, revision/CAS, migration barriers and index locks. Conversation, index, project, set, assistant, migration and search implementations are private `chat::storage` modules behind the existing facade. Search tolerates a corrupt conversation as a skipped result rather than blocking valid conversations.
 
 Atomic writes keep the established order: write a temporary file, flush it, then atomically replace the destination. Rename-failure tests prove that an old record stays readable and no temporary file is leaked; restart tests create a fresh storage owner and re-read the committed record from disk. Do not introduce another repository or a second write path for the same logical record.
+
+Local sensitive credentials (model OAuth tokens under `provider-oauth/`, IM channel secrets under `im/credentials/`) MUST be stored as private JSON files inside `app_data_dir()` with atomic writes and Unix `0700` directory / `0600` file permissions. OS Keychain (`keyring` crate) is strictly forbidden for all new and refactored features (enforced by `npm run architecture:check`; see [engineering standards](./engineering-standards.md#严禁使用系统钥匙串存储凭据)).
 
 ## Required checks
 
