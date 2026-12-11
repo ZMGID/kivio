@@ -29,6 +29,8 @@ const CHANGED_EVENT: &str = "remote-web-changed";
 pub struct RemoteWebGateway {
     root: PathBuf,
     auth: Mutex<AuthStore>,
+    /// Serializes durable `auth.json` writes so `auth` is never held across `fsync`.
+    persist_lock: Mutex<()>,
     config: Mutex<RemoteWebConfig>,
     lifecycle: tokio::sync::Mutex<()>,
     runtime: Mutex<GatewayRuntime>,
@@ -82,6 +84,7 @@ impl RemoteWebGateway {
         Ok(Self {
             root,
             auth: Mutex::new(auth),
+            persist_lock: Mutex::new(()),
             config: Mutex::new(config),
             lifecycle: tokio::sync::Mutex::default(),
             runtime: Mutex::default(),
@@ -91,6 +94,11 @@ impl RemoteWebGateway {
 
     pub fn is_running(&self) -> bool {
         self.runtime.lock().bound_addr.is_some()
+    }
+
+    pub fn should_auto_start(&self) -> bool {
+        let config = self.config.lock();
+        config.enabled && config.auto_start
     }
 
     pub fn snapshot(&self, now: DateTime<Utc>) -> RemoteWebSnapshot {
@@ -151,7 +159,10 @@ impl RemoteWebGateway {
         config: RemoteWebConfig,
     ) -> Result<RemoteWebSnapshot, AuthError> {
         let _guard = self.lifecycle.lock().await;
-        let config = auth::save_config(&self.root, config)?;
+        let root = self.root.clone();
+        let config = tokio::task::spawn_blocking(move || auth::save_config(&root, config))
+            .await
+            .map_err(|error| AuthError::Storage(format!("Save Remote Web config: {error}")))??;
         *self.config.lock() = config.clone();
         self.reconcile_listener(app, &config).await;
         Ok(self.publish_snapshot(app))
@@ -261,10 +272,31 @@ impl RemoteWebGateway {
             .map_err(|error| error.to_string())
     }
 
-    fn login(&self, credential: &str, label: &str, ip: IpAddr) -> Result<String, AuthError> {
+    fn verify_session_cookie(&self, raw_token: &str, ip: IpAddr) -> Option<Uuid> {
         let now = Utc::now();
+        let (session_id, should_flush) =
+            self.auth
+                .lock()
+                .verify_session_cookie_in_memory(raw_token, ip, now);
+        if should_flush {
+            if let Some(_io) = self.persist_lock.try_lock() {
+                let snapshot = self.auth.lock().stored_snapshot();
+                let _ = auth::persist_auth(&self.root, &snapshot);
+            }
+        }
+        session_id
+    }
+
+    fn login(&self, credential: &str, label: &str, ip: IpAddr) -> Result<String, AuthError> {
+        let _io = self.persist_lock.lock();
+        let now = Utc::now();
+        let prepared = self
+            .auth
+            .lock()
+            .prepare_login(credential, label, ip, now)?;
+        auth::persist_auth(&self.root, &prepared.candidate)?;
         let mut auth = self.auth.lock();
-        let (_, token) = auth.verify_login(credential, label, ip, now)?;
+        let (_, token) = auth.commit_login(prepared);
         // Login can also evict an older device at the session limit.
         for (id, device) in &self.runtime.lock().active_ws_sessions {
             if !auth.session_is_valid(*id, now) {
@@ -275,17 +307,27 @@ impl RemoteWebGateway {
     }
 
     fn revoke_session(&self, session: Uuid) -> Result<(), AuthError> {
-        let mut auth = self.auth.lock();
-        auth.revoke_session(session)?;
-        if let Some(device) = self.runtime.lock().active_ws_sessions.get(&session) {
+        let _io = self.persist_lock.lock();
+        let candidate = self.auth.lock().prepare_revoke_session(session);
+        if let Some(candidate) = candidate {
+            auth::persist_auth(&self.root, &candidate)?;
+            let mut auth = self.auth.lock();
+            auth.commit_revoke_session(session);
+            if let Some(device) = self.runtime.lock().active_ws_sessions.get(&session) {
+                device.revoked.send_replace(Some("session_revoked"));
+            }
+        } else if let Some(device) = self.runtime.lock().active_ws_sessions.get(&session) {
             device.revoked.send_replace(Some("session_revoked"));
         }
         Ok(())
     }
 
     fn reset_master_token(&self) -> Result<(), AuthError> {
+        let _io = self.persist_lock.lock();
+        let candidate = self.auth.lock().prepare_reset_master_token();
+        auth::persist_auth(&self.root, &candidate)?;
         let mut auth = self.auth.lock();
-        auth.reset_master_token()?;
+        auth.commit_reset_master_token(candidate);
         for device in self.runtime.lock().active_ws_sessions.values() {
             device.revoked.send_replace(Some("master_token_reset"));
         }

@@ -219,4 +219,18 @@ describe('RemoteAccessTab', () => {
     unmount()
     expect(unsubscribe).toHaveBeenCalledOnce()
   })
+
+  it('shows a cleartext HTTP and settings access warning only when LAN bind mode is selected', async () => {
+    const { rerender } = render(<RemoteAccessTab lang="en" />)
+    await screen.findByText('Running')
+    expect(screen.queryByText(/plaintext HTTP/i)).not.toBeInTheDocument()
+
+    act(() => emitSnapshot?.({ ...sample, config: { ...sample.config, bindMode: 'lan' } }))
+    const note = screen.getByRole('note')
+    expect(note).toHaveTextContent(/0\.0\.0\.0 serves plaintext HTTP/i)
+    expect(note).toHaveTextContent(/Tailscale/i)
+
+    rerender(<RemoteAccessTab lang="zh" />)
+    expect(screen.getByRole('note')).toHaveTextContent(/0\.0\.0\.0 会以明文 HTTP/)
+  })
 })

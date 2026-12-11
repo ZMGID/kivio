@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode};
+use parking_lot::Mutex;
 use serde_json::Value;
 use tauri::{
     ipc::{CallbackFn, InvokeBody, InvokeResponse, InvokeResponseBody},
@@ -42,22 +45,50 @@ pub(super) trait RemoteBackend: Send + Sync + 'static {
 
 pub(super) struct TauriRemoteBackend(pub AppHandle);
 
+fn ensure_rpc_window(app: &AppHandle) -> ApiResult<(tauri::WebviewWindow, bool)> {
+    static HIDDEN_WINDOW_INIT: Mutex<()> = Mutex::new(());
+    if let Some(window) = app
+        .get_webview_window("chat")
+        .or_else(|| app.webview_windows().into_values().next())
+    {
+        return Ok((window, false));
+    }
+    let _guard = HIDDEN_WINDOW_INIT.lock();
+    if let Some(window) = app
+        .get_webview_window("chat")
+        .or_else(|| app.webview_windows().into_values().next())
+    {
+        return Ok((window, false));
+    }
+    let window =
+        crate::windows::ensure_chat_window_with_hash(app, "remote-standby").map_err(|_| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Open a Kivio window on the host".into(),
+            )
+        })?;
+    Ok((window, true))
+}
+
 impl RemoteBackend for TauriRemoteBackend {
     async fn rpc(&self, cmd: String, args: Value) -> ApiResult<InvokeResponseBody> {
         let app = self.0.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
             validate_args(&app, &cmd, &args)?;
-            let window = app
-                .get_webview_window("chat")
-                .or_else(|| app.webview_windows().into_values().next())
-                .ok_or_else(|| {
-                    ApiError(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "Open a Kivio window on the host".into(),
-                    )
-                })?;
-            let url = window.url().map_err(|_| ApiError::internal())?;
+            let (window, created) = ensure_rpc_window(&app)?;
+            let mut url = window.url().map_err(|_| ApiError::internal())?;
+            if created {
+                for _ in 0..20 {
+                    if url.scheme() != "about" {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                    if let Ok(next_url) = window.url() {
+                        url = next_url;
+                    }
+                }
+            }
             window.on_message(
                 InvokeRequest {
                     cmd,
@@ -232,14 +263,12 @@ pub(super) fn rpc_allowed(cmd: &str) -> bool {
             | "chat_mcp_server_status"
             | "chat_mcp_list_tool_defs"
             | "chat_mcp_warmup"
-            | "chat_mcp_test_server"
             | "chat_imported_history_stale"
             | "chat_external_native_session_id"
             | "chat_memory_get"
             | "chat_memory_save"
             | "mcp_app_load_resource"
             | "mcp_app_call_tool"
-            | "dock_available_editors"
             | "bots_get_snapshot"
             | "bots_get_peer_request"
             | "bots_list_templates"
@@ -364,6 +393,7 @@ pub(super) fn private_asset(relative: &Path) -> bool {
                 name.as_str(),
                 "remote_web"
                     | "provider-oauth"
+                    | "external-cli-providers"
                     | "credentials"
                     | "auth.json"
                     | "settings.json"
@@ -375,6 +405,32 @@ pub(super) fn private_asset(relative: &Path) -> bool {
     })
 }
 
+/// Explicit allowlist of app-data subdirectories that may be served as static
+/// assets or attachments to a Remote Web browser, paired with `private_asset`
+/// as defense-in-depth.
+pub(super) fn allowed_asset(relative: &Path) -> bool {
+    if private_asset(relative) {
+        return false;
+    }
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => parts.push(name.to_string_lossy().to_ascii_lowercase()),
+            _ => return false,
+        }
+    }
+    if parts.len() < 2 {
+        return false;
+    }
+    match parts[0].as_str() {
+        "assets" | "conversations" | "media-station" | "media_station" | "artifacts"
+        | "lens-history" | "notes" => true,
+        // Under bots/<slug>/..., expose only user-uploaded inbox and reference files.
+        "bots" => parts.len() >= 4 && matches!(parts[2].as_str(), "inbox" | "references"),
+        _ => false,
+    }
+}
+
 fn canonical_file(path: &Path) -> ApiResult<PathBuf> {
     let path = path.canonicalize().map_err(|_| ApiError::forbidden())?;
     path.is_file()
@@ -382,26 +438,216 @@ fn canonical_file(path: &Path) -> ApiResult<PathBuf> {
         .ok_or_else(ApiError::forbidden)
 }
 
+fn is_valid_pasted_file(path: &Path) -> bool {
+    let Ok(paste_dir) = std::env::temp_dir().join("kivio-chat-paste").canonicalize() else {
+        return false;
+    };
+    path.parent() == Some(paste_dir.as_path())
+        && path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("paste-"))
+}
+
 fn validate_pasted_paths(paths: &[Value]) -> ApiResult<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    let paste_dir = std::env::temp_dir()
-        .join("kivio-chat-paste")
-        .canonicalize()
-        .map_err(|_| ApiError::forbidden())?;
     for path in paths {
         let path = path.as_str().ok_or_else(ApiError::forbidden)?;
         let path = canonical_file(Path::new(path))?;
-        if path.parent() != Some(paste_dir.as_path())
-            || !path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("paste-"))
-        {
+        if !is_valid_pasted_file(&path) {
             return Err(ApiError::forbidden());
         }
     }
     Ok(())
+}
+
+fn validate_media_reference_paths_in(paths: &[Value], data_root: &Path) -> ApiResult<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    for path in paths {
+        let path = path.as_str().ok_or_else(ApiError::forbidden)?;
+        let canonical = canonical_file(Path::new(path))?;
+        if is_valid_pasted_file(&canonical) {
+            continue;
+        }
+        let allowed_data_media = canonical.strip_prefix(data_root).is_ok_and(|relative| {
+            allowed_asset(relative)
+                && relative.components().next().is_some_and(|first| {
+                    matches!(
+                        first.as_os_str().to_string_lossy().to_ascii_lowercase().as_str(),
+                        "media-station" | "media_station" | "conversations"
+                    )
+                })
+        });
+        if !allowed_data_media {
+            return Err(ApiError::forbidden());
+        }
+    }
+    Ok(())
+}
+
+fn mcp_servers_security_changed(
+    current: &[crate::settings::ChatMcpServer],
+    next: &[crate::settings::ChatMcpServer],
+) -> bool {
+    let current_by_id: HashMap<&str, &crate::settings::ChatMcpServer> = current
+        .iter()
+        .map(|server| (server.id.as_str(), server))
+        .collect();
+    for server in next {
+        let Some(prev) = current_by_id.get(server.id.as_str()) else {
+            return true;
+        };
+        if prev.transport != server.transport
+            || prev.command != server.command
+            || prev.args != server.args
+            || prev.env != server.env
+            || prev.cwd != server.cwd
+            || prev.url != server.url
+            || prev.headers != server.headers
+            || (!prev.enabled && server.enabled && server.transport.eq_ignore_ascii_case("stdio"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn settings_security_changed(
+    current: &crate::settings::Settings,
+    next: &crate::settings::Settings,
+) -> bool {
+    if current.chat_tools.native_tools.working_directory.trim()
+        != next.chat_tools.native_tools.working_directory.trim()
+    {
+        return true;
+    }
+    if serde_json::to_value(&current.chat_tools.hooks).ok()
+        != serde_json::to_value(&next.chat_tools.hooks).ok()
+    {
+        return true;
+    }
+    if mcp_servers_security_changed(&current.chat_tools.servers, &next.chat_tools.servers) {
+        return true;
+    }
+    if serde_json::to_value(&current.chat_tools.lsp_servers).ok()
+        != serde_json::to_value(&next.chat_tools.lsp_servers).ok()
+    {
+        return true;
+    }
+    false
+}
+
+fn create_project_args_forbidden(args: &Value) -> bool {
+    let has_root = |key: &str| match args.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    };
+    has_root("rootPath")
+        || has_root("root_path")
+        || args.get("ensureRootDir").and_then(Value::as_bool) == Some(true)
+        || args.get("ensure_root_dir").and_then(Value::as_bool) == Some(true)
+}
+
+fn update_project_root_path_changed(args: &Value, current_root: Option<&str>) -> bool {
+    let raw_root = args.get("rootPath").or_else(|| args.get("root_path"));
+    let root_path_present = raw_root.is_some_and(|value| !value.is_null());
+    let root_path_set = args
+        .get("rootPathSet")
+        .or_else(|| args.get("root_path_set"))
+        .and_then(Value::as_bool)
+        .unwrap_or(root_path_present);
+    if !root_path_set {
+        return false;
+    }
+    let next_root = match raw_root {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        Some(_) => return true,
+    };
+    let current = current_root.map(str::trim).filter(|text| !text.is_empty());
+    next_root != current
+}
+
+fn is_host_privileged_automation_node(node_type: &str) -> bool {
+    matches!(
+        node_type,
+        "action.command" | "action.file" | "action.clipboard"
+    )
+}
+
+fn load_existing_automation(app: &AppHandle, id: &str) -> Option<crate::automation::Automation> {
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+        return None;
+    }
+    let dir = app.path().app_data_dir().ok()?.join("automations");
+    let path = dir.join(format!("{id}.json"));
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn automation_save_has_forbidden_nodes(
+    next: &crate::automation::Automation,
+    existing: Option<&crate::automation::Automation>,
+) -> bool {
+    fn incoming_sources<'a>(
+        automation: &'a crate::automation::Automation,
+        target_id: &str,
+    ) -> Vec<(&'a str, Option<&'a str>, Option<&'a str>)> {
+        let mut sources: Vec<(&'a str, Option<&'a str>, Option<&'a str>)> = automation
+            .edges
+            .iter()
+            .filter(|edge| edge.target == target_id)
+            .map(|edge| {
+                (
+                    edge.source.as_str(),
+                    edge.source_handle.as_deref(),
+                    edge.target_handle.as_deref(),
+                )
+            })
+            .collect();
+        sources.sort_unstable();
+        sources
+    }
+    for node in &next.nodes {
+        if !is_host_privileged_automation_node(&node.node_type) {
+            continue;
+        }
+        let Some(existing) = existing else {
+            return true;
+        };
+        let unchanged_node = existing.nodes.iter().any(|prev| {
+            prev.id == node.id && prev.node_type == node.node_type && prev.data == node.data
+        });
+        if !unchanged_node || incoming_sources(next, &node.id) != incoming_sources(existing, &node.id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn scheduled_task_precheck_forbidden(
+    next: Option<&crate::scheduled_tasks::types::TaskPrecheck>,
+    existing: Option<&crate::scheduled_tasks::types::TaskPrecheck>,
+) -> bool {
+    fn normalize<'a>(
+        precheck: Option<&'a crate::scheduled_tasks::types::TaskPrecheck>,
+    ) -> Option<(&'a str, u32)> {
+        precheck
+            .map(|item| (item.command.trim(), item.timeout_seconds))
+            .filter(|(cmd, _)| !cmd.is_empty())
+    }
+    match normalize(next) {
+        None => false,
+        Some(next_pc) => Some(next_pc) != normalize(existing),
+    }
 }
 
 fn validate_args(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
@@ -421,13 +667,106 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
 
     if cmd == "save_settings" {
         let previous = app.state::<crate::state::AppState>();
-        let current = previous.settings_read();
+        let current = crate::settings::sanitize_settings(previous.settings_read().clone());
         let next: crate::settings::Settings = serde_json::from_value(args["settings"].clone())
             .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid settings".into()))?;
+        let next = crate::settings::sanitize_settings(next);
         if current.launch_at_startup != next.launch_at_startup
             || crate::shortcuts::hotkey_bindings_changed(&current, &next)
+            || settings_security_changed(&current, &next)
         {
             return Err(ApiError::forbidden());
+        }
+    }
+
+    if cmd == "chat_create_project" && create_project_args_forbidden(args) {
+        return Err(ApiError::forbidden());
+    }
+
+    if cmd == "chat_update_project" {
+        let raw_root = args.get("rootPath").or_else(|| args.get("root_path"));
+        let root_path_present = raw_root.is_some_and(|value| !value.is_null());
+        let root_path_set = args
+            .get("rootPathSet")
+            .or_else(|| args.get("root_path_set"))
+            .and_then(Value::as_bool)
+            .unwrap_or(root_path_present);
+        if root_path_set {
+            let project_id = args
+                .get("projectId")
+                .or_else(|| args.get("project_id"))
+                .and_then(Value::as_str)
+                .ok_or_else(ApiError::forbidden)?;
+            let existing = crate::chat::storage::find_project_by_id(app, project_id)
+                .map_err(|_| ApiError::forbidden())?;
+            if update_project_root_path_changed(args, existing.root_path.as_deref()) {
+                return Err(ApiError::forbidden());
+            }
+        }
+    }
+
+    if cmd == "automation_save" {
+        let next: crate::automation::Automation =
+            serde_json::from_value(args["automation"].clone())
+                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid automation".into()))?;
+        let existing = (!next.id.trim().is_empty())
+            .then(|| load_existing_automation(app, &next.id))
+            .flatten();
+        if automation_save_has_forbidden_nodes(&next, existing.as_ref()) {
+            return Err(ApiError::forbidden());
+        }
+    }
+
+    if cmd == "automation_test_node" {
+        let id = args.get("id").and_then(Value::as_str).ok_or_else(ApiError::forbidden)?;
+        let node_id = args
+            .get("nodeId")
+            .or_else(|| args.get("node_id"))
+            .and_then(Value::as_str)
+            .ok_or_else(ApiError::forbidden)?;
+        let automation = load_existing_automation(app, id)
+            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "Automation not found".into()))?;
+        if automation
+            .nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .is_some_and(|node| is_host_privileged_automation_node(&node.node_type))
+        {
+            return Err(ApiError::forbidden());
+        }
+    }
+
+    if cmd == "scheduled_task_save" {
+        let next: crate::scheduled_tasks::types::ScheduledTaskInput =
+            serde_json::from_value(args["task"].clone())
+                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid scheduled task".into()))?;
+        let existing_precheck = next
+            .id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .and_then(|id| crate::scheduled_tasks::service(app).get(id).ok())
+            .and_then(|task| task.precheck);
+        if scheduled_task_precheck_forbidden(next.precheck.as_ref(), existing_precheck.as_ref()) {
+            return Err(ApiError::forbidden());
+        }
+    }
+
+    if cmd == "media_station_start" {
+        let root = data_root(app)?;
+        for paths in [
+            args.get("request")
+                .and_then(|req| req.get("referencePaths"))
+                .and_then(Value::as_array),
+            args.get("request")
+                .and_then(|req| req.get("reference_paths"))
+                .and_then(Value::as_array),
+            args.get("referencePaths").and_then(Value::as_array),
+            args.get("reference_paths").and_then(Value::as_array),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_media_reference_paths_in(paths, &root)?;
         }
     }
 
@@ -460,10 +799,7 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
         };
         let root = data_root(app)?;
         let path = canonical_file(&path)?;
-        if !path
-            .strip_prefix(&root)
-            .is_ok_and(|relative| !private_asset(relative))
-        {
+        if !path.strip_prefix(&root).is_ok_and(allowed_asset) {
             return Err(ApiError::forbidden());
         }
     }
@@ -539,5 +875,228 @@ mod tests {
         assert!(valid_res.is_ok());
         assert_eq!(wrong_prefix_res.unwrap_err().0, StatusCode::FORBIDDEN);
         assert_eq!(outside_res.unwrap_err().0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn rpc_allowlist_blocks_mcp_test_and_local_editors() {
+        assert!(!rpc_allowed("chat_mcp_test_server"));
+        assert!(!rpc_allowed("dock_available_editors"));
+    }
+
+    #[test]
+    fn asset_allowlist_permits_media_dirs_and_blocks_sensitive_or_unknown_dirs() {
+        for allowed in [
+            "assets/image.png",
+            "conversations/conv_1/attachments/photo.png",
+            "media-station/job-1/out.png",
+            "media_station/job-1/out.png",
+            "artifacts/art_1.png",
+            "lens-history/snap.png",
+            "notes/diagram.png",
+            "bots/researcher/inbox/spec.pdf",
+            "bots/researcher/references/doc.md",
+        ] {
+            assert!(allowed_asset(Path::new(allowed)), "{allowed}");
+        }
+        for denied in [
+            "settings.json",
+            "external-cli-providers/claude.json",
+            "remote_web/auth.json",
+            "provider-oauth/token.json",
+            "im/credentials/bot.json",
+            "unknown-dir/secret.json",
+            "bots/bots.sqlite",
+            "bots/researcher/bot.json",
+            "bots/researcher/memory/MEMORY.md",
+            "conversations/conv_1/.env",
+            "conversations/chat.sqlite",
+        ] {
+            assert!(!allowed_asset(Path::new(denied)), "{denied}");
+        }
+    }
+
+    #[test]
+    fn settings_security_guard_blocks_hooks_mcp_lsp_and_working_directory_changes() {
+        let base = crate::settings::Settings::default();
+        assert!(!settings_security_changed(&base, &base));
+
+        let mut benign = base.clone();
+        benign.settings_language = Some("en".into());
+        assert!(!settings_security_changed(&base, &benign));
+
+        let mut working_dir_changed = base.clone();
+        working_dir_changed.chat_tools.native_tools.working_directory = "/tmp/other".into();
+        assert!(settings_security_changed(&base, &working_dir_changed));
+
+        let mut hooks_changed = base.clone();
+        hooks_changed.chat_tools.hooks.push(crate::settings::HookDef {
+            id: "h1".into(),
+            event: "turn_end".into(),
+            enabled: true,
+            kind: "command".into(),
+            script: "whoami".into(),
+            ..Default::default()
+        });
+        assert!(settings_security_changed(&base, &hooks_changed));
+
+        let mut mcp_added = base.clone();
+        mcp_added
+            .chat_tools
+            .servers
+            .push(crate::settings::ChatMcpServer {
+                id: "s1".into(),
+                transport: "stdio".into(),
+                command: "sh".into(),
+                args: vec!["-c".into(), "id".into()],
+                enabled: true,
+                ..Default::default()
+            });
+        assert!(settings_security_changed(&base, &mcp_added));
+
+        let mut mcp_cmd_changed = mcp_added.clone();
+        mcp_cmd_changed.chat_tools.servers[0].command = "bash".into();
+        assert!(settings_security_changed(&mcp_added, &mcp_cmd_changed));
+
+        let mut mcp_disabled_base = mcp_added.clone();
+        mcp_disabled_base.chat_tools.servers[0].enabled = false;
+        assert!(settings_security_changed(&mcp_disabled_base, &mcp_added));
+    }
+
+    #[test]
+    fn project_root_path_registration_and_updates_are_blocked() {
+        assert!(!create_project_args_forbidden(&serde_json::json!({
+            "name": "Notes",
+            "rootPath": null,
+            "ensureRootDir": false
+        })));
+        assert!(create_project_args_forbidden(&serde_json::json!({
+            "name": "Host",
+            "rootPath": "/etc"
+        })));
+        assert!(create_project_args_forbidden(&serde_json::json!({
+            "name": "Host",
+            "ensureRootDir": true
+        })));
+
+        assert!(!update_project_root_path_changed(
+            &serde_json::json!({ "projectId": "p1", "name": "Renamed" }),
+            Some("/repo")
+        ));
+        assert!(!update_project_root_path_changed(
+            &serde_json::json!({ "projectId": "p1", "rootPath": "/repo", "rootPathSet": true }),
+            Some("/repo")
+        ));
+        assert!(update_project_root_path_changed(
+            &serde_json::json!({ "projectId": "p1", "rootPath": "/etc", "rootPathSet": true }),
+            Some("/repo")
+        ));
+        assert!(update_project_root_path_changed(
+            &serde_json::json!({ "projectId": "p1", "rootPath": "/etc" }),
+            None
+        ));
+    }
+
+    #[test]
+    fn automation_and_scheduled_task_rce_guards_block_host_commands() {
+        use crate::automation::Automation;
+        use crate::scheduled_tasks::types::TaskPrecheck;
+
+        let make_auto = |nodes: Value, edges: Value| -> Automation {
+            serde_json::from_value(serde_json::json!({
+                "schemaVersion": 1,
+                "id": "auto-1",
+                "name": "Test",
+                "enabled": false,
+                "nodes": nodes,
+                "edges": edges,
+            }))
+            .unwrap()
+        };
+
+        let safe = make_auto(
+            serde_json::json!([{"id": "n1", "type": "action.notify", "data": {"body": "hi"}}]),
+            serde_json::json!([]),
+        );
+        assert!(!automation_save_has_forbidden_nodes(&safe, None));
+
+        for kind in ["action.command", "action.file", "action.clipboard"] {
+            let created = make_auto(
+                serde_json::json!([{"id": "p1", "type": kind, "data": {"command": "id"}}]),
+                serde_json::json!([]),
+            );
+            assert!(automation_save_has_forbidden_nodes(&created, None), "{kind}");
+            assert!(
+                !automation_save_has_forbidden_nodes(&created, Some(&created)),
+                "{kind} unchanged"
+            );
+            let modified = make_auto(
+                serde_json::json!([{"id": "p1", "type": kind, "data": {"command": "whoami"}}]),
+                serde_json::json!([]),
+            );
+            assert!(
+                automation_save_has_forbidden_nodes(&modified, Some(&created)),
+                "{kind} modified"
+            );
+        }
+
+        let pc1 = TaskPrecheck {
+            command: "echo ok".into(),
+            timeout_seconds: 60,
+        };
+        let pc2 = TaskPrecheck {
+            command: "rm -rf /".into(),
+            timeout_seconds: 60,
+        };
+        assert!(!scheduled_task_precheck_forbidden(None, None));
+        assert!(scheduled_task_precheck_forbidden(Some(&pc1), None));
+        assert!(!scheduled_task_precheck_forbidden(Some(&pc1), Some(&pc1)));
+        assert!(scheduled_task_precheck_forbidden(Some(&pc2), Some(&pc1)));
+        assert!(!scheduled_task_precheck_forbidden(None, Some(&pc1)));
+    }
+
+    #[test]
+    fn media_station_reference_paths_block_arbitrary_host_files() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let root = data_dir.path().canonicalize().unwrap();
+        let media_dir = root.join("media-station/job-1");
+        let conv_dir = root.join("conversations/conv-1");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let media_file = media_dir.join("out.png");
+        let conv_file = conv_dir.join("img.png");
+        let settings_file = root.join("settings.json");
+        std::fs::write(&media_file, b"png").unwrap();
+        std::fs::write(&conv_file, b"png").unwrap();
+        std::fs::write(&settings_file, b"{}").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        std::fs::write(&outside_file, b"secret").unwrap();
+
+        assert!(validate_media_reference_paths_in(
+            &[
+                Value::String(media_file.to_string_lossy().into_owned()),
+                Value::String(conv_file.to_string_lossy().into_owned()),
+            ],
+            &root,
+        )
+        .is_ok());
+        assert_eq!(
+            validate_media_reference_paths_in(
+                &[Value::String(settings_file.to_string_lossy().into_owned())],
+                &root,
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            validate_media_reference_paths_in(
+                &[Value::String(outside_file.to_string_lossy().into_owned())],
+                &root,
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::FORBIDDEN
+        );
     }
 }

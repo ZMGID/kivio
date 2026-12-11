@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::chat::protocol::ChatProtocolEvent;
 
 use super::auth::{AuthError, SESSION_TTL, WS_TICKET_TTL};
-use super::backend::{data_root, private_asset, rpc_allowed, ApiError, RemoteBackend, Unlisten};
+use super::backend::{allowed_asset, data_root, rpc_allowed, ApiError, RemoteBackend, Unlisten};
 use super::RemoteWebGateway;
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -50,6 +50,8 @@ struct ServerState<B> {
     backend: B,
     static_root: Option<PathBuf>,
     app: Option<AppHandle>,
+    local_addr: Option<SocketAddr>,
+    host_name: String,
     shutdown: CancellationToken,
     sockets: TaskTracker,
     #[cfg(debug_assertions)]
@@ -90,6 +92,10 @@ fn router<B: RemoteBackend>(state: Arc<ServerState<B>>) -> Router {
         .nest("/api/v1", api)
         .route("/ws/v1", get(upgrade::<B>))
         .fallback(get(static_asset::<B>))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            validate_host::<B>,
+        ))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
@@ -113,11 +119,15 @@ pub(super) async fn serve<B: RemoteBackend>(
             .build()
             .ok()
     });
+    let local_addr = listener.local_addr().ok();
+    let host_name = super::auth::hostname().trim().to_ascii_lowercase();
     let router = router(Arc::new(ServerState {
         gateway,
         backend,
         static_root,
         app,
+        local_addr,
+        host_name,
         shutdown: shutdown.clone(),
         sockets: sockets.clone(),
         #[cfg(debug_assertions)]
@@ -208,6 +218,90 @@ fn origin_matches_host(headers: &HeaderMap) -> bool {
         })
 }
 
+fn is_allowed_ipv4(ip: Ipv4Addr, local_addr: Option<SocketAddr>) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || matches!(ip.octets(), [100, 64..=127, _, _])
+        || local_addr.is_some_and(|addr| addr.ip() == IpAddr::V4(ip))
+}
+
+fn host_allowed(headers: &HeaderMap, local_addr: Option<SocketAddr>, host_name: &str) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host_header) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = host_header.to_str() else {
+        return false;
+    };
+    if raw.is_empty()
+        || raw.contains('@')
+        || raw.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Ok(authority) = raw.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let host = authority
+        .host()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(&host);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => is_allowed_ipv4(v4, local_addr),
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    is_allowed_ipv4(mapped, local_addr)
+                } else {
+                    let first = v6.segments()[0];
+                    v6.is_loopback()
+                        || (first & 0xfe00) == 0xfc00
+                        || (first & 0xffc0) == 0xfe80
+                        || local_addr.is_some_and(|addr| addr.ip() == IpAddr::V6(v6))
+                }
+            }
+        };
+    }
+    if bare == "localhost"
+        || bare.ends_with(".localhost")
+        || bare.ends_with(".local")
+        || bare.ends_with(".ts.net")
+        || bare.ends_with(".lan")
+        || bare.ends_with(".home.arpa")
+    {
+        return true;
+    }
+    if !host_name.is_empty() {
+        let short_name = host_name.strip_suffix(".local").unwrap_or(host_name);
+        if bare == host_name || bare == short_name {
+            return true;
+        }
+    }
+    false
+}
+
+async fn validate_host<B: RemoteBackend>(
+    State(state): State<Arc<ServerState<B>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !host_allowed(request.headers(), state.local_addr, &state.host_name) {
+        return forbidden().into_response();
+    }
+    next.run(request).await
+}
+
 async fn protect_mutations(request: Request, next: Next) -> Response {
     if !matches!(
         *request.method(),
@@ -272,14 +366,10 @@ impl<B: RemoteBackend> FromRequestParts<Arc<ServerState<B>>> for Session {
             .ok_or_else(unauthorized)?;
         let gateway = Arc::clone(&state.gateway);
         let token = token.to_owned();
-        let session = tokio::task::spawn_blocking(move || {
-            gateway
-                .auth
-                .lock()
-                .verify_session_cookie(&token, addr.ip(), Utc::now())
-        })
-        .await
-        .map_err(|_| ApiError::internal())?;
+        let session =
+            tokio::task::spawn_blocking(move || gateway.verify_session_cookie(&token, addr.ip()))
+                .await
+                .map_err(|_| ApiError::internal())?;
         session.map(Self).ok_or_else(unauthorized)
     }
 }
@@ -361,11 +451,10 @@ async fn issue_ticket<B: RemoteBackend>(
     _body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     let now = Utc::now();
-    let ticket = state
-        .gateway
-        .auth
-        .lock()
-        .issue_ws_ticket(session, now)
+    let gateway = Arc::clone(&state.gateway);
+    let ticket = tokio::task::spawn_blocking(move || gateway.auth.lock().issue_ws_ticket(session, now))
+        .await
+        .map_err(|_| ApiError::internal())?
         .ok_or_else(unauthorized)?;
     Ok(Json(
         json!({ "ticket": ticket, "expiresAt": (now + WS_TICKET_TTL).timestamp_millis() }),
@@ -433,15 +522,16 @@ async fn private_file<B: RemoteBackend>(
             .map_err(|_| ApiError::internal())?,
     };
     let requested = root.join(path);
-    if requested.strip_prefix(&root).is_ok_and(private_asset) {
+    if requested
+        .strip_prefix(&root)
+        .is_ok_and(|relative| !allowed_asset(relative))
+    {
         return Err(ApiError::forbidden());
     }
     let path = tokio::fs::canonicalize(requested)
         .await
         .map_err(|_| ApiError::forbidden())?;
-    if !path
-        .strip_prefix(&root)
-        .is_ok_and(|relative| !private_asset(relative))
+    if !path.strip_prefix(&root).is_ok_and(allowed_asset)
         || !tokio::fs::metadata(&path)
             .await
             .is_ok_and(|meta| meta.is_file())
@@ -501,12 +591,14 @@ async fn upgrade<B: RemoteBackend>(
     if !origin_matches_host(&headers) {
         return Err(forbidden());
     }
-    let session = state
-        .gateway
-        .auth
-        .lock()
-        .consume_ws_ticket(&query.ticket, Utc::now())
-        .ok_or_else(unauthorized)?;
+    let gateway = Arc::clone(&state.gateway);
+    let ticket = query.ticket;
+    let session = tokio::task::spawn_blocking(move || {
+        gateway.auth.lock().consume_ws_ticket(&ticket, Utc::now())
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .ok_or_else(unauthorized)?;
     let tracked = state.sockets.token();
     Ok(ws
         .max_message_size(MAX_WS_BYTES)
@@ -627,7 +719,7 @@ fn event_allowed(event: &str) -> bool {
                 | "model-database-changed"
                 | "subagent-irc"
                 | "extensions-changed"
-                | "mcp-server-state-changed"
+                | "mcp-server-state"
         ) || PREFIXES.iter().any(|prefix| event.starts_with(prefix)))
 }
 
@@ -1350,6 +1442,8 @@ mod tests {
             "hide_chat_window",
             "close_translator_window",
             "chat_open_conversation_popout",
+            "chat_mcp_test_server",
+            "dock_available_editors",
             "dock_terminal_create",
             "plugin:shell|execute",
             "future_desktop_command",
@@ -1430,14 +1524,28 @@ mod tests {
     async fn authenticated_assets_are_confined_to_noncredential_regular_files() {
         let fixture = Fixture::start(None).await;
         let root = fixture._dir.path();
-        for name in ["assets", "im/credentials", "provider-oauth"] {
+        for name in [
+            "assets",
+            "conversations/conv_1",
+            "im/credentials",
+            "provider-oauth",
+            "external-cli-providers",
+            "unknown-dir",
+            "bots/assistant",
+        ] {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
         let allowed = root.join("assets/image.png");
+        let allowed_conv = root.join("conversations/conv_1/pic.png");
         std::fs::write(&allowed, "image fixture").unwrap();
+        std::fs::write(&allowed_conv, "conv image").unwrap();
         for name in [
             "im/credentials/fixture.json",
             "provider-oauth/key.json",
+            "external-cli-providers/profile.json",
+            "unknown-dir/secret.json",
+            "bots/bots.sqlite",
+            "bots/assistant/bot.json",
             "settings.json",
             "settings-recovery-fixture.json",
         ] {
@@ -1474,6 +1582,13 @@ mod tests {
         );
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(response.text().await.unwrap(), "image fixture");
+        assert_eq!(
+            fetch(allowed_conv.to_str().unwrap(), &device)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
         for path in [
             "../assets/image.png",
             "assets/../assets/image.png",
@@ -1481,6 +1596,10 @@ mod tests {
             "remote_web/auth.json",
             "im/credentials/fixture.json",
             "provider-oauth/key.json",
+            "external-cli-providers/profile.json",
+            "unknown-dir/secret.json",
+            "bots/bots.sqlite",
+            "bots/assistant/bot.json",
             "settings.json",
             "settings-recovery-fixture.json",
             outside_file.to_str().unwrap(),
@@ -1783,5 +1902,57 @@ mod tests {
             .await
             .unwrap()
             .contains("The Kivio frontend is unavailable on the host"));
+    }
+
+    #[test]
+    fn event_allowlist_accepts_mcp_server_state_and_rejects_typo() {
+        assert!(event_allowed("mcp-server-state"));
+        assert!(!event_allowed("mcp-server-state-changed"));
+    }
+
+    #[tokio::test]
+    async fn host_header_rejects_dns_rebinding_domains_and_allows_local_lan_tailscale() {
+        let local: SocketAddr = "127.0.0.1:3773".parse().unwrap();
+        for ok in [
+            "localhost:3773",
+            "127.0.0.1:8080",
+            "[::1]:3773",
+            "192.168.1.42:3773",
+            "10.0.0.5:3773",
+            "100.64.0.2:3773",
+            "my-mac.local:3773",
+            "my-mac.tail1234.ts.net",
+            "my-mac:3773",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_str(ok).unwrap());
+            assert!(host_allowed(&headers, Some(local), "my-mac"), "{ok}");
+        }
+        for bad in [
+            "evil.com:3773",
+            "attacker.example",
+            "8.8.8.8:3773",
+            "1.1.1.1",
+            "user@localhost:3773",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_str(bad).unwrap());
+            assert!(!host_allowed(&headers, Some(local), "my-mac"), "{bad}");
+        }
+
+        let fixture = Fixture::start(None).await;
+        let mut stream = TcpStream::connect(fixture.addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /api/v1/health HTTP/1.1\r\nHost: evil.com:3773\r\nOrigin: http://evil.com:3773\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
     }
 }

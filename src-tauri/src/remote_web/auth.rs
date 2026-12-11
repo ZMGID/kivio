@@ -29,6 +29,7 @@ const MAX_SESSIONS: usize = 32;
 const MAX_PAIRING_CODES: usize = 8;
 const MAX_WS_TICKETS: usize = 64;
 const MAX_LOGIN_FAILURES: usize = 10;
+const MAX_LOGIN_FAILURE_ENTRIES: usize = 4096;
 const MASTER_TOKEN_PREFIX: &str = "kv_";
 const MASTER_TOKEN_BYTES: usize = 24;
 
@@ -56,9 +57,17 @@ impl fmt::Display for AuthError {
 impl std::error::Error for AuthError {}
 
 #[derive(Clone, Deserialize, Serialize)]
-struct StoredAuth {
+pub(super) struct StoredAuth {
     master_token: String,
     sessions: Vec<StoredSession>,
+}
+
+pub(super) struct PreparedLogin {
+    pub(super) candidate: StoredAuth,
+    session: StoredSession,
+    raw_token: String,
+    pairing_code: Option<String>,
+    now: DateTime<Utc>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -183,16 +192,25 @@ impl AuthStore {
         remote_addr: IpAddr,
         now: DateTime<Utc>,
     ) -> Result<(Uuid, String), AuthError> {
+        let prepared = self.prepare_login(credential, device_label, remote_addr, now)?;
+        persist_auth(&self.root, &prepared.candidate)?;
+        Ok(self.commit_login(prepared))
+    }
+
+    pub(super) fn prepare_login(
+        &mut self,
+        credential: &str,
+        device_label: &str,
+        remote_addr: IpAddr,
+        now: DateTime<Utc>,
+    ) -> Result<PreparedLogin, AuthError> {
         let remote_addr = remote_addr.to_canonical();
         let cutoff = now - FAILURE_WINDOW;
         if self
             .next_failure_cleanup
             .is_none_or(|cleanup| now >= cleanup)
         {
-            self.login_failures.retain(|_, attempts| {
-                attempts.retain(|attempt| *attempt > cutoff);
-                !attempts.is_empty()
-            });
+            self.prune_expired_failures(cutoff);
             self.next_failure_cleanup = Some(now + FAILURE_WINDOW);
         }
         if let Some(attempts) = self.login_failures.get_mut(&remote_addr) {
@@ -204,32 +222,22 @@ impl AuthStore {
 
         self.pairing_codes
             .retain(|pairing| pairing.expires_at > now);
-        let pairing = self
+        let pairing_code = self
             .pairing_codes
             .iter()
-            .position(|pairing| secret_eq(credential.as_bytes(), pairing.code.as_bytes()));
-        if pairing.is_none()
+            .find(|pairing| secret_eq(credential.as_bytes(), pairing.code.as_bytes()))
+            .map(|pairing| pairing.code.clone());
+        if pairing_code.is_none()
             && !secret_eq(credential.as_bytes(), self.stored.master_token.as_bytes())
         {
-            self.login_failures
-                .entry(remote_addr)
-                .or_default()
-                .push_back(now);
+            self.record_login_failure(remote_addr, now, cutoff);
             return Err(AuthError::InvalidCredential);
         }
 
         let raw_token = URL_SAFE_NO_PAD.encode(random_bytes::<32>());
         let token_salt = random_bytes();
         let session_id = Uuid::new_v4();
-        let mut next = self.stored.clone();
-        next.sessions
-            .retain(|session| session.expires_at > now.timestamp_millis());
-        if next.sessions.len() >= MAX_SESSIONS {
-            next.sessions.sort_by_key(|session| session.last_seen_at);
-            let evictions = next.sessions.len() + 1 - MAX_SESSIONS;
-            next.sessions.drain(..evictions);
-        }
-        next.sessions.push(StoredSession {
+        let session = StoredSession {
             session_id,
             token_salt,
             token_hash: hash_token(&token_salt, &raw_token),
@@ -238,13 +246,66 @@ impl AuthStore {
             created_at: now.timestamp_millis(),
             last_seen_at: now.timestamp_millis(),
             expires_at: (now + SESSION_TTL).timestamp_millis(),
-        });
-        self.commit(next)?;
-        self.next_activity_flush = Some(now + ACTIVITY_FLUSH_INTERVAL);
-        if let Some(index) = pairing {
-            self.pairing_codes.remove(index);
+        };
+        let mut candidate = self.stored.clone();
+        append_session(&mut candidate.sessions, session.clone(), now);
+        Ok(PreparedLogin {
+            candidate,
+            session,
+            raw_token,
+            pairing_code,
+            now,
+        })
+    }
+
+    pub(super) fn commit_login(&mut self, prepared: PreparedLogin) -> (Uuid, String) {
+        let session_id = prepared.session.session_id;
+        append_session(&mut self.stored.sessions, prepared.session, prepared.now);
+        self.next_activity_flush = Some(prepared.now + ACTIVITY_FLUSH_INTERVAL);
+        if let Some(code) = prepared.pairing_code {
+            if let Some(index) = self
+                .pairing_codes
+                .iter()
+                .position(|pairing| secret_eq(code.as_bytes(), pairing.code.as_bytes()))
+            {
+                self.pairing_codes.remove(index);
+            }
         }
-        Ok((session_id, raw_token))
+        (session_id, prepared.raw_token)
+    }
+
+    fn prune_expired_failures(&mut self, cutoff: DateTime<Utc>) {
+        self.login_failures.retain(|_, attempts| {
+            attempts.retain(|attempt| *attempt > cutoff);
+            !attempts.is_empty()
+        });
+    }
+
+    fn record_login_failure(
+        &mut self,
+        remote_addr: IpAddr,
+        now: DateTime<Utc>,
+        cutoff: DateTime<Utc>,
+    ) {
+        if !self.login_failures.contains_key(&remote_addr)
+            && self.login_failures.len() >= MAX_LOGIN_FAILURE_ENTRIES
+        {
+            self.prune_expired_failures(cutoff);
+            if self.login_failures.len() >= MAX_LOGIN_FAILURE_ENTRIES {
+                if let Some(oldest_ip) = self
+                    .login_failures
+                    .iter()
+                    .min_by_key(|(_, attempts)| attempts.back().copied())
+                    .map(|(ip, _)| *ip)
+                {
+                    self.login_failures.remove(&oldest_ip);
+                }
+            }
+        }
+        self.login_failures
+            .entry(remote_addr)
+            .or_default()
+            .push_back(now);
     }
 
     pub fn verify_session_cookie(
@@ -253,14 +314,31 @@ impl AuthStore {
         remote_addr: IpAddr,
         now: DateTime<Utc>,
     ) -> Option<Uuid> {
+        let (session_id, should_flush) =
+            self.verify_session_cookie_in_memory(raw_token, remote_addr, now);
+        if should_flush {
+            // Activity is best effort. Login, revocation and reset require a successful write.
+            let _ = persist_auth(&self.root, &self.stored);
+        }
+        session_id
+    }
+
+    pub(super) fn verify_session_cookie_in_memory(
+        &mut self,
+        raw_token: &str,
+        remote_addr: IpAddr,
+        now: DateTime<Utc>,
+    ) -> (Option<Uuid>, bool) {
         let now_ms = now.timestamp_millis();
-        let session = self.stored.sessions.iter_mut().find(|session| {
+        let Some(session) = self.stored.sessions.iter_mut().find(|session| {
             session.expires_at > now_ms
                 && secret_eq(
                     &hash_token(&session.token_salt, raw_token),
                     &session.token_hash,
                 )
-        })?;
+        }) else {
+            return (None, false);
+        };
 
         session.remote_addr = remote_addr.to_canonical();
         if now_ms >= session.last_seen_at {
@@ -268,12 +346,17 @@ impl AuthStore {
             session.expires_at = (now + SESSION_TTL).timestamp_millis();
         }
         let session_id = session.session_id;
-        if self.next_activity_flush.is_none_or(|flush| now >= flush) {
-            // Activity is best effort. Login, revocation and reset require a successful write.
+        let should_flush = if self.next_activity_flush.is_none_or(|flush| now >= flush) {
             self.next_activity_flush = Some(now + ACTIVITY_FLUSH_INTERVAL);
-            let _ = self.persist(&self.stored);
-        }
-        Some(session_id)
+            true
+        } else {
+            false
+        };
+        (Some(session_id), should_flush)
+    }
+
+    pub(super) fn stored_snapshot(&self) -> StoredAuth {
+        self.stored.clone()
     }
 
     pub fn issue_ws_ticket(&mut self, session_id: Uuid, now: DateTime<Utc>) -> Option<String> {
@@ -304,26 +387,47 @@ impl AuthStore {
     }
 
     pub fn revoke_session(&mut self, session_id: Uuid) -> Result<bool, AuthError> {
-        let mut next = self.stored.clone();
-        next.sessions
-            .retain(|session| session.session_id != session_id);
-        if next.sessions.len() == self.stored.sessions.len() {
+        let Some(next) = self.prepare_revoke_session(session_id) else {
             return Ok(false);
-        }
-        self.commit(next)?;
-        self.ws_tickets
-            .retain(|ticket| ticket.session_id != session_id);
+        };
+        persist_auth(&self.root, &next)?;
+        self.commit_revoke_session(session_id);
         Ok(true)
     }
 
+    pub(super) fn prepare_revoke_session(&self, session_id: Uuid) -> Option<StoredAuth> {
+        let mut next = self.stored.clone();
+        next.sessions
+            .retain(|session| session.session_id != session_id);
+        (next.sessions.len() != self.stored.sessions.len()).then_some(next)
+    }
+
+    pub(super) fn commit_revoke_session(&mut self, session_id: Uuid) {
+        self.stored
+            .sessions
+            .retain(|session| session.session_id != session_id);
+        self.ws_tickets
+            .retain(|ticket| ticket.session_id != session_id);
+    }
+
     pub fn reset_master_token(&mut self) -> Result<(), AuthError> {
-        self.commit(StoredAuth {
+        let next = self.prepare_reset_master_token();
+        persist_auth(&self.root, &next)?;
+        self.commit_reset_master_token(next);
+        Ok(())
+    }
+
+    pub(super) fn prepare_reset_master_token(&self) -> StoredAuth {
+        StoredAuth {
             master_token: new_master_token(),
             sessions: Vec::new(),
-        })?;
+        }
+    }
+
+    pub(super) fn commit_reset_master_token(&mut self, next: StoredAuth) {
+        self.stored = next;
         self.pairing_codes.clear();
         self.ws_tickets.clear();
-        Ok(())
     }
 
     pub(super) fn sessions(
@@ -356,16 +460,21 @@ impl AuthStore {
         })
     }
 
-    fn persist(&self, data: &StoredAuth) -> Result<(), AuthError> {
-        ensure_private_dir(&self.root)?;
-        write_json(&self.root.join("auth.json"), data, "Remote Web auth")
-    }
+}
 
-    fn commit(&mut self, data: StoredAuth) -> Result<(), AuthError> {
-        self.persist(&data)?;
-        self.stored = data;
-        Ok(())
+fn append_session(sessions: &mut Vec<StoredSession>, session: StoredSession, now: DateTime<Utc>) {
+    sessions.retain(|existing| existing.expires_at > now.timestamp_millis());
+    if sessions.len() >= MAX_SESSIONS {
+        sessions.sort_by_key(|existing| existing.last_seen_at);
+        let evictions = sessions.len() + 1 - MAX_SESSIONS;
+        sessions.drain(..evictions);
     }
+    sessions.push(session);
+}
+
+pub(super) fn persist_auth(root: &Path, data: &StoredAuth) -> Result<(), AuthError> {
+    ensure_private_dir(root)?;
+    write_json(&root.join("auth.json"), data, "Remote Web auth")
 }
 
 pub fn save_config(root: &Path, config: RemoteWebConfig) -> Result<RemoteWebConfig, AuthError> {
@@ -985,5 +1094,48 @@ mod tests {
         if !auto.username.is_empty() {
             assert!(auto.ssh_command.contains(&format!("{}@", auto.username)));
         }
+    }
+
+    #[test]
+    fn caps_login_failure_tracking_entries_by_evicting_expired_then_oldest() {
+        let (_dir, mut auth) = store();
+        let base = now();
+        let make_ip = |index: usize| {
+            let a = ((index >> 8) & 0xff) as u8;
+            let b = (index & 0xff) as u8;
+            IpAddr::V4(Ipv4Addr::new(10, 0, a, b))
+        };
+
+        // Insert MAX_LOGIN_FAILURE_ENTRIES distinct IPs within the active window.
+        for i in 0..MAX_LOGIN_FAILURE_ENTRIES {
+            assert_eq!(
+                auth.verify_login(
+                    "wrong",
+                    "Probe",
+                    make_ip(i),
+                    base + TimeDelta::milliseconds(i as i64),
+                ),
+                Err(AuthError::InvalidCredential)
+            );
+        }
+        assert_eq!(auth.login_failures.len(), MAX_LOGIN_FAILURE_ENTRIES);
+
+        // One more distinct IP inside the window evicts the oldest entry (index 0) and stays capped.
+        let extra = make_ip(MAX_LOGIN_FAILURE_ENTRIES);
+        assert_eq!(
+            auth.verify_login("wrong", "Probe", extra, base + TimeDelta::seconds(30)),
+            Err(AuthError::InvalidCredential)
+        );
+        assert_eq!(auth.login_failures.len(), MAX_LOGIN_FAILURE_ENTRIES);
+        assert!(!auth.login_failures.contains_key(&make_ip(0)));
+        assert!(auth.login_failures.contains_key(&extra));
+
+        // After the window expires, expired entries are evicted first before accepting new entries.
+        let after_window = base + TimeDelta::seconds(120);
+        assert_eq!(
+            auth.verify_login("wrong", "Probe", make_ip(0), after_window),
+            Err(AuthError::InvalidCredential)
+        );
+        assert_eq!(auth.login_failures.len(), 1);
     }
 }

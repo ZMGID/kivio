@@ -150,6 +150,21 @@ function previewUrl(path: string) {
 const MAX_BROWSER_UPLOAD_BYTES = 10 * 1024 * 1024
 const IMAGE_COMPRESS_THRESHOLD_BYTES = 1.5 * 1024 * 1024
 const IMAGE_COMPRESS_MAX_DIM = 2048
+const PASTED_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+  'image/tiff',
+  'image/heic',
+  'image/heif',
+])
+
+function isSupportedPastedImageMime(mimeType: string): boolean {
+  return PASTED_IMAGE_MIME_TYPES.has(mimeType.trim().toLowerCase())
+}
 
 function fileToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -236,11 +251,15 @@ function pickBrowserFiles(multiple: boolean, accept?: string): Promise<File[]> {
       input.remove()
       resolve(files)
     }
+    const supportsCancel = 'oncancel' in (input as HTMLInputElement & { oncancel?: unknown })
     const onWindowFocus = () => {
-      // 某些移动端浏览器取消文件框时不触发 cancel 事件；焦点回到页面后兜底结束。
+      // 现代浏览器（Safari/Chrome）原生派发 cancel，避免短 focus 定时打断 iCloud/HEIC 转码；
+      // 不支持 cancel 时放宽兜底延迟到 2000ms，change 到达时仍立即结束。
+      if (supportsCancel) return
+      window.clearTimeout(focusTimer)
       focusTimer = window.setTimeout(() => {
         finish(Array.from(input.files ?? []))
-      }, 400)
+      }, 2000)
     }
     input.addEventListener('change', () => finish(Array.from(input.files ?? [])))
     input.addEventListener('cancel', () => finish([]))
@@ -255,8 +274,9 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
   const callbacks = new Map<number, { callback: Callback; once: boolean }>()
   const listeners = new Map<string, Set<number>>()
   let callbackId = 0
-  let activeChannel: { id: number; index: number; conversationId: string | null } | undefined
+  const channels = new Map<number, { id: number; index: number; conversationId: string | null }>()
   let socket: WebSocket | undefined
+  let connectStartedAt = 0
   let reconnect: number | undefined
   let heartbeat: number | undefined
   let probeTimer: number | undefined
@@ -267,6 +287,7 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
 
   function unregisterCallback(id: number) {
     callbacks.delete(id)
+    channels.delete(id)
   }
 
   function runCallback(id: number, payload: unknown) {
@@ -297,7 +318,8 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
     window.clearTimeout(probeTimer)
     socket?.close()
     socket = undefined
-    activeChannel = undefined
+    connectStartedAt = 0
+    channels.clear()
     listeners.clear()
     callbacks.clear()
     window.removeEventListener('resize', onResize)
@@ -345,8 +367,10 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
       url.searchParams.set('ticket', ticket)
       const connection = new WebSocket(url)
       socket = connection
+      connectStartedAt = Date.now()
       let acknowledged = true
       connection.onopen = () => {
+        connectStartedAt = 0
         for (const event of listeners.keys()) {
           if (!event.startsWith('tauri://')) send({ type: 'listen', event })
         }
@@ -369,6 +393,7 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
             retry = 1000
             onStatusChange('connected')
             if (hasConnected) {
+              for (const id of Array.from(channels.keys())) unregisterCallback(id)
               dispatch(RESET_EVENT, null)
               dispatch('chat-conversations-changed', null)
             }
@@ -381,12 +406,19 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
           case 'tauri_event':
             if (typeof frame.event === 'string') dispatch(frame.event, frame.payload)
             break
-          case 'chat_protocol':
-            if (activeChannel && (!activeChannel.conversationId
-              || asRecord(frame.event).conversationId === activeChannel.conversationId)) {
-              runCallback(activeChannel.id, { index: activeChannel.index++, message: frame.event })
+          case 'chat_protocol': {
+            const eventConversationId = asRecord(frame.event).conversationId
+            for (const channel of Array.from(channels.values())) {
+              if (!callbacks.has(channel.id)) {
+                channels.delete(channel.id)
+                continue
+              }
+              if (!channel.conversationId || eventConversationId === channel.conversationId) {
+                runCallback(channel.id, { index: channel.index++, message: frame.event })
+              }
             }
             break
+          }
           case 'session_revoked':
             revoke()
             break
@@ -395,6 +427,7 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
       connection.onclose = (event) => {
         if (socket !== connection) return
         socket = undefined
+        connectStartedAt = 0
         window.clearInterval(heartbeat)
         window.clearTimeout(probeTimer)
         if (event.code === 1008) revoke()
@@ -408,6 +441,23 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
     }
   }
 
+  function resetStaleSocket(target: WebSocket) {
+    if (socket !== target) return
+    socket = undefined
+    connectStartedAt = 0
+    window.clearInterval(heartbeat)
+    window.clearTimeout(probeTimer)
+    window.clearTimeout(reconnect)
+    try {
+      target.close()
+    } catch {
+      // ignore close errors on half-open sockets
+    }
+    retry = 1000
+    onStatusChange('reconnecting')
+    void connect()
+  }
+
   function onForegroundOrOnline() {
     if (lifetime.signal.aborted) return
     if (socket?.readyState === WebSocket.OPEN) {
@@ -416,9 +466,17 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
       send({ type: 'ping', ts: Date.now() })
       probeTimer = window.setTimeout(() => {
         if (socket === current && current.readyState === WebSocket.OPEN) {
-          current.close()
+          resetStaleSocket(current)
         }
       }, 2500)
+      return
+    }
+    if (
+      socket?.readyState === WebSocket.CONNECTING
+      && connectStartedAt > 0
+      && Date.now() - connectStartedAt >= 2500
+    ) {
+      resetStaleSocket(socket)
       return
     }
     if (!socket) {
@@ -456,17 +514,18 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
       if (files.length === 0) return null
       const uploaded: string[] = []
       for (const file of files) {
-        if (file.size > MAX_BROWSER_UPLOAD_BYTES && !file.type.startsWith('image/')) {
+        const isPastedImage = isSupportedPastedImageMime(file.type)
+        if (file.size > MAX_BROWSER_UPLOAD_BYTES && !isPastedImage) {
           throw new Error(`文件过大（上限 10 MB）：${file.name}`)
         }
-        const prepared = file.type.startsWith('image/')
+        const prepared = isPastedImage
           ? await maybeCompressImage(file)
           : { blob: file, name: file.name, mimeType: file.type || 'application/octet-stream' }
         if (prepared.blob.size > MAX_BROWSER_UPLOAD_BYTES) {
           throw new Error(`文件过大（上限 10 MB）：${file.name}`)
         }
         const dataBase64 = await fileToBase64(prepared.blob)
-        const saved = file.type.startsWith('image/')
+        const saved = isPastedImage
           ? asRecord(await invoke('chat_save_pasted_image', {
               name: prepared.name,
               mimeType: prepared.mimeType,
@@ -519,6 +578,7 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
       case 'chat_window_set_material_appearance':
         return false
       case 'chat_list_conversation_popouts':
+      case 'dock_available_editors':
         return []
       case 'chat_take_external_sends':
         return { success: true, requests: [], pendingLeased: false }
@@ -552,9 +612,14 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
       case 'chat_protocol_subscribe': {
         const id = channelId(args.channel)
         if (id === undefined || !callbacks.has(id)) throw new Error('Invalid chat protocol channel')
-        if (activeChannel?.id !== id) {
-          if (activeChannel) unregisterCallback(activeChannel.id)
-          activeChannel = { id, index: 0, conversationId: typeof args.conversationId === 'string' ? args.conversationId : null }
+        const conversationId = typeof args.conversationId === 'string' ? args.conversationId : null
+        for (const [existingId, existing] of channels) {
+          if (existingId !== id && existing.conversationId === conversationId) {
+            unregisterCallback(existingId)
+          }
+        }
+        if (!channels.has(id)) {
+          channels.set(id, { id, index: 0, conversationId })
         }
         return null
       }

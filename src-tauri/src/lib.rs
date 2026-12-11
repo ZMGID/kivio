@@ -565,6 +565,21 @@ pub fn run() {
                         eprintln!("Failed to open chat on launch: {err}");
                     }
                 });
+            } else if app
+                .try_state::<std::sync::Arc<remote_web::RemoteWebGateway>>()
+                .is_some_and(|gateway| gateway.should_auto_start())
+            {
+                // 远程网页网关自启时预建隐藏的 chat 窗口（#remote-standby 不触发前端自动 show），
+                // 确保无前台窗口时远端 RPC 正常派发且不破坏「启动后最小化到托盘」。
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if let Err(err) =
+                        windows::ensure_chat_window_with_hash(&app_handle, "remote-standby")
+                    {
+                        eprintln!("Failed to prepare hidden chat window for Remote Web: {err}");
+                    }
+                });
             }
             #[cfg(target_os = "macos")]
             macos_hang_watchdog::start(app.handle());

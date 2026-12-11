@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from 'react'
-import { Check, Copy, Globe, KeyRound, Laptop, MonitorSmartphone, QrCode, RefreshCw, Terminal, Wifi } from 'lucide-react'
+import { AlertTriangle, Check, Copy, Globe, KeyRound, Laptop, MonitorSmartphone, QrCode, RefreshCw, Terminal, Wifi } from 'lucide-react'
 import {
   remoteWebCreatePairing,
   remoteWebResetMasterToken,
@@ -384,6 +384,19 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
             }}
           />
         </SettingRow>
+        {config.bindMode === 'lan' && (
+          <div
+            role="note"
+            className="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning"
+          >
+            <AlertTriangle size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>
+              {zh
+                ? '安全提示：0.0.0.0 会以明文 HTTP 在局域网暴露服务，且已登录的远程网页会话可查看与修改应用设置（含模型密钥）。请仅在可信网络中使用，并优先通过 Tailscale、HTTPS 反向代理或 SSH 隧道加密访问。'
+                : 'Security notice: 0.0.0.0 serves plaintext HTTP on your local network, and signed-in Remote Web sessions can view and edit app settings (including provider keys). Use only on trusted networks and prefer Tailscale, an HTTPS reverse proxy, or an SSH tunnel.'}
+            </span>
+          </div>
+        )}
         <SettingRow label={portLabel} description={zh ? '默认端口 3773（1024–65535）' : 'Default port 3773 (1024–65535)'}>
           <form
             noValidate

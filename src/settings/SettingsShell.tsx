@@ -1142,7 +1142,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
           <div
             className={`kv-scroll custom-scrollbar ${variant === 'embedded' ? 'settings-embedded-scroll' : ''}${activeTab === 'sessions' || isPluginsTab ? ' kv-scroll--fill' : ''}${isPluginsTab ? ' kv-scroll--plugins' : ''}`}
           >
-            {activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
+            {!isRemoteWeb && activeTab === 'backup' && <BackupSection controller={settingsBackup} lang={lang} />}
 
             {activeTab === 'themes' && (
               <ThemeTab settings={settings} lang={lang} draft={themeDraft}
@@ -1333,7 +1333,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
               <ImChannelsTab lang={lang} />
             )}
 
-            {activeTab === 'remote' && <RemoteAccessTab lang={lang} />}
+            {!isRemoteWeb && activeTab === 'remote' && <RemoteAccessTab lang={lang} />}
 
             {!isRemoteWeb && activeTab === 'computerControl' && (
               <ComputerControlTab lang={lang} tools={settings.chatTools} onChange={updateChatTools} />

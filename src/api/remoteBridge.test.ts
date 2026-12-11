@@ -15,6 +15,7 @@ function json(body: unknown, status = 200) {
 }
 
 class TestSocket {
+  static readonly CONNECTING = 0
   static readonly OPEN = 1
   static readonly instances: TestSocket[] = []
   readyState = 0
@@ -132,6 +133,7 @@ describe('Remote Web Tauri bridge', () => {
     await expect(win.startDragging()).resolves.toBeNull()
     await expect(invoke('chat_window_set_opaque', { opaque: true })).resolves.toBeNull()
     await expect(invoke('chat_window_apply_mica', { dark: false })).resolves.toBe(false)
+    await expect(invoke('dock_available_editors')).resolves.toEqual([])
     await expect(invoke('chat_take_external_sends', { ownerId: 'browser' })).resolves.toEqual({
       success: true,
       requests: [],
@@ -297,13 +299,140 @@ describe('Remote Web Tauri bridge', () => {
     document.dispatchEvent(new Event('visibilitychange'))
     expect(socket.sent).toContainEqual({ type: 'ping', ts: expect.any(Number) })
 
-    // No pong arrives within 2.5s -> force close and reconnect.
+    // No pong arrives within 2.5s -> force close and immediately reconnect without waiting for onclose.
     await vi.advanceTimersByTimeAsync(2500)
     expect(socket.readyState).toBe(3)
-    await vi.advanceTimersByTimeAsync(1000)
     expect(TestSocket.instances).toHaveLength(2)
     TestSocket.instances[1].open()
     expect(onConversationsChanged).toHaveBeenCalledTimes(1)
+  })
+
+  it('reconnects immediately when zombie socket close() never emits onclose and resets stuck CONNECTING sockets', async () => {
+    const { socket, onStatusChange } = await startBridge()
+    vi.useFakeTimers()
+    socket.open()
+    const silentClose = vi.fn(() => {
+      // Simulate iOS/Android half-open TCP where close() does not fire onclose promptly.
+      socket.readyState = 2
+    })
+    socket.close = silentClose
+
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(silentClose).toHaveBeenCalledTimes(1)
+    expect(onStatusChange).toHaveBeenLastCalledWith('reconnecting')
+    expect(TestSocket.instances).toHaveLength(2)
+
+    // Leave the new socket stuck in CONNECTING for >= 2.5s, then come online again.
+    const stuck = TestSocket.instances[1]
+    expect(stuck.readyState).toBe(TestSocket.CONNECTING)
+    await vi.advanceTimersByTimeAsync(2600)
+    window.dispatchEvent(new Event('online'))
+    await vi.waitFor(() => expect(TestSocket.instances).toHaveLength(3))
+    expect(stuck.readyState).toBe(3)
+  })
+
+  it('supports multiple concurrent chat_protocol_subscribe channels keyed by channel id', async () => {
+    const { socket } = await startBridge()
+    socket.open()
+    const onConvA = vi.fn()
+    const onConvB = vi.fn()
+    const onAll = vi.fn()
+    await invoke('chat_protocol_subscribe', { channel: new Channel(onConvA), conversationId: 'conv_a' })
+    await invoke('chat_protocol_subscribe', { channel: new Channel(onConvB), conversationId: 'conv_b' })
+    await invoke('chat_protocol_subscribe', { channel: new Channel(onAll) })
+
+    const evA = { conversationId: 'conv_a', seq: 1 }
+    const evB = { conversationId: 'conv_b', seq: 2 }
+    socket.deliver({ type: 'chat_protocol', event: evA })
+    socket.deliver({ type: 'chat_protocol', event: evB })
+
+    expect(onConvA.mock.calls).toEqual([[evA]])
+    expect(onConvB.mock.calls).toEqual([[evB]])
+    expect(onAll.mock.calls).toEqual([[evA], [evB]])
+  })
+
+  it('routes SVG and AVIF files to chat_save_pasted_attachment instead of chat_save_pasted_image', async () => {
+    await startBridge()
+    const rpcCalls: Array<{ cmd: string; name: unknown }> = []
+    fetchMock.mockImplementation(async (path, options) => {
+      if (path === '/api/v1/rpc') {
+        const body = JSON.parse(String(options?.body ?? '{}')) as { cmd: string; args?: Record<string, unknown> }
+        rpcCalls.push({ cmd: body.cmd, name: body.args?.name })
+        return json({ success: true, path: `/tmp/kivio-chat-paste/paste-${String(body.args?.name ?? 'file')}` })
+      }
+      if (path === '/api/v1/auth/ws-ticket') return json({ ticket: 'test-ticket' })
+      return json(null)
+    })
+
+    const clickSpy = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(function (this: HTMLInputElement) {
+      const files = [
+        new File([new Uint8Array([1, 2, 3])], 'raster.png', { type: 'image/png' }),
+        new File(['<svg></svg>'], 'vector.svg', { type: 'image/svg+xml' }),
+        new File([new Uint8Array([4, 5, 6])], 'modern.avif', { type: 'image/avif' }),
+      ]
+      Object.defineProperty(this, 'files', { configurable: true, value: files })
+      this.dispatchEvent(new Event('change'))
+    })
+    try {
+      const picked = await open({ multiple: true })
+      expect(picked).toEqual([
+        '/tmp/kivio-chat-paste/paste-raster.png',
+        '/tmp/kivio-chat-paste/paste-vector.svg',
+        '/tmp/kivio-chat-paste/paste-modern.avif',
+      ])
+      expect(rpcCalls).toEqual([
+        { cmd: 'chat_save_pasted_image', name: 'raster.png' },
+        { cmd: 'chat_save_pasted_attachment', name: 'vector.svg' },
+        { cmd: 'chat_save_pasted_attachment', name: 'modern.avif' },
+      ])
+    } finally {
+      clickSpy.mockRestore()
+    }
+  })
+
+  it('does not prematurely cancel file picks on focus while waiting for slow mobile media selections', async () => {
+    await startBridge()
+    vi.useFakeTimers()
+    fetchMock.mockImplementation(async (path, options) => {
+      if (path === '/api/v1/rpc') {
+        const body = JSON.parse(String(options?.body ?? '{}')) as { cmd: string; args?: Record<string, unknown> }
+        return json({ success: true, path: `/tmp/kivio-chat-paste/paste-${String(body.args?.name ?? 'file')}` })
+      }
+      if (path === '/api/v1/auth/ws-ticket') return json({ ticket: 'test-ticket' })
+      return json(null)
+    })
+
+    let activeInput: HTMLInputElement | undefined
+    const origCreateElement = document.createElement.bind(document)
+    const createSpy = vi.spyOn(document, 'createElement').mockImplementation(((tagName: string, options?: ElementCreationOptions) => {
+      const el = origCreateElement(tagName, options)
+      if (tagName.toLowerCase() === 'input') {
+        activeInput = el as HTMLInputElement
+      }
+      return el
+    }) as typeof document.createElement)
+    const clickSpy = vi.spyOn(HTMLInputElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      const pending = open({ multiple: false })
+      expect(activeInput).toBeDefined()
+      window.dispatchEvent(new Event('focus'))
+      // Previously a 400ms focus timeout dropped slow iCloud/HEIC files; at 1000ms it must still wait.
+      await vi.advanceTimersByTimeAsync(1000)
+      vi.useRealTimers()
+      const slowFile = new File([new Uint8Array([1, 2, 3])], 'icloud.heic', { type: 'image/heic' })
+      Object.defineProperty(activeInput, 'files', { configurable: true, value: [slowFile] })
+      activeInput!.dispatchEvent(new Event('change'))
+      await expect(pending).resolves.toBe('/tmp/kivio-chat-paste/paste-icloud.heic')
+
+      // Explicit cancel resolves null immediately.
+      const cancelled = open({ multiple: false })
+      activeInput!.dispatchEvent(new Event('cancel'))
+      await expect(cancelled).resolves.toBeNull()
+    } finally {
+      createSpy.mockRestore()
+      clickSpy.mockRestore()
+    }
   })
 
   it('bridges plugin:dialog|open to a browser file picker and uploads images and documents', async () => {
