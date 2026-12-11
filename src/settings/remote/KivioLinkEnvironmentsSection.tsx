@@ -39,10 +39,13 @@ import {
   connectionRoutes,
   getSharedEnvironmentRegistry,
   isRelayLearnedRoute,
+  joinBaseUrlPath,
   LOAD_BALANCING_PRESET_WEIGHTS,
   parsePairingInput,
   pendingRouteOrder,
   presentConnectionDiagnosis,
+  routeWsBaseUrl,
+  toWebSocketBaseUrl,
   useEnvironmentRuntimeSnapshot,
   weightPresetFromNumber,
   type ConnectionCatalogEntry,
@@ -1055,9 +1058,34 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
                 const port = Number(tunnelRemotePort)
                 if (!targetEnv || !Number.isInteger(port) || port < 1 || port > 65535) return
                 void runAction(async () => {
+                  const targetEntry = remoteEntries.find((en) => en.target.environmentId === targetEnv)
+                  const prepared = registry.getSupervisor(targetEnv)?.getPrepared() ?? null
+                  let previewWsUrl: string | undefined
+                  let bearerToken: string | undefined
+                  let dpopToken: string | undefined
+                  if (targetEntry?.target.kind !== 'Ssh') {
+                    const wsBase = prepared
+                      ? toWebSocketBaseUrl(prepared.httpBaseUrl)
+                      : targetEntry
+                        ? (connectionRoutes(targetEntry)
+                            .map((r) => routeWsBaseUrl(r))
+                            .find((u): u is string => Boolean(u)) ?? undefined)
+                        : undefined
+                    if (wsBase) {
+                      previewWsUrl = joinBaseUrlPath(wsBase, '/api/v1/preview/tunnel')
+                    }
+                    if (prepared?.httpAuthorization.kind === 'Bearer') {
+                      bearerToken = prepared.httpAuthorization.token
+                    } else if (prepared?.httpAuthorization.kind === 'Dpop') {
+                      dpopToken = prepared.httpAuthorization.accessToken
+                    }
+                  }
                   const created = await desktopPreviewTunnelApi.open({
                     environmentId: targetEnv,
                     remotePort: port,
+                    ...(previewWsUrl ? { previewWsUrl } : {}),
+                    ...(bearerToken ? { bearerToken } : {}),
+                    ...(dpopToken ? { dpopToken } : {}),
                   })
                   setTunnels((prev) => [...prev.filter((t) => t.tunnelId !== created.tunnelId), created])
                 })

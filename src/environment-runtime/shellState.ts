@@ -6,6 +6,10 @@ import type { EnvironmentRpcSession } from './session'
 import {
   applyShellStreamEventsWithStatus,
   mergeShellSnapshotProjects,
+  normalizeShellResolvedChangeRow,
+  normalizeShellSnapshot,
+  normalizeShellStoredEvent,
+  normalizeShellThreadRow,
   reuseUnchangedThreadShells,
   type ShellDirtyAggregateChange,
   type ShellSnapshot,
@@ -360,21 +364,23 @@ export class EnvironmentShellController {
 
     this.unsubSessionFrame = session.subscribeFrames((frame) => {
       if (this.activeSession !== session || this.attemptId !== currentAttempt) return
-      const item = this.extractShellStreamItem(frame)
-      if (!item) return
+      const items = this.extractShellStreamItems(frame)
+      if (items.length === 0) return
 
       // Buffer openingSession items until `session.ready` validates `environmentId`!
       if (this.verifiedSession !== session) {
-        this.bufferedOpeningItems.push(item)
+        this.bufferedOpeningItems.push(...items)
         return
       }
-      this.applyItems([item], identity, session, resumeSequence !== undefined)
+      this.applyItems(items, identity, session, resumeSequence !== undefined)
     })
 
     // Pipeline `subscribe_shell` immediately over the socket without waiting for `hello` RTT!
     session.sendFrame({
       type: 'subscribe_shell',
-      ...(resumeSequence !== undefined ? { afterSequence: resumeSequence } : {}),
+      ...(resumeSequence !== undefined
+        ? { resumeFrom: resumeSequence, afterSequence: resumeSequence }
+        : {}),
     })
 
     if (alreadyReady) {
@@ -416,11 +422,122 @@ export class EnvironmentShellController {
     }
   }
 
-  private extractShellStreamItem(frame: Record<string, unknown>): ShellStreamItem | null {
+  private extractShellStreamItems(frame: Record<string, unknown>): ShellStreamItem[] {
     if (frame.type === 'shell_stream' && isRecord(frame.item) && typeof frame.item.kind === 'string') {
-      return frame.item as unknown as ShellStreamItem
+      const item = frame.item
+      if (item.kind === 'snapshot' && isRecord(item.snapshot)) {
+        return [
+          {
+            kind: 'snapshot',
+            snapshot: normalizeShellSnapshot(item.snapshot),
+            ...(Array.isArray(item.resolvedRepositoryIdentityRoots)
+              ? {
+                  resolvedRepositoryIdentityRoots:
+                    item.resolvedRepositoryIdentityRoots as string[],
+                }
+              : {}),
+          },
+        ]
+      }
+      return [item as unknown as ShellStreamItem]
     }
-    return null
+
+    if (frame.type === 'shell_snapshot') {
+      const snapSource = isRecord(frame.snapshot) ? frame.snapshot : frame
+      const snapshot = normalizeShellSnapshot(snapSource)
+      const items: ShellStreamItem[] = [{ kind: 'snapshot', snapshot }]
+      if (frame.synchronized !== false) {
+        const throughSequence =
+          typeof frame.throughSequence === 'number'
+            ? frame.throughSequence
+            : typeof frame.sequence === 'number'
+              ? frame.sequence
+              : snapshot.snapshotSequence
+        items.push({ kind: 'synchronized', throughSequence })
+      }
+      return items
+    }
+
+    if (frame.type === 'shell_events') {
+      const rawEvents = Array.isArray(frame.events)
+        ? frame.events
+        : Array.isArray(frame.items)
+          ? frame.items
+          : []
+      const deltas = rawEvents
+        .map(normalizeShellStoredEvent)
+        .filter((ev): ev is ShellStreamDeltaEvent => ev !== null)
+      const maxEventSeq = deltas.reduce((acc, d) => Math.max(acc, d.sequence), 0)
+      const throughSequence =
+        typeof frame.throughSequence === 'number'
+          ? frame.throughSequence
+          : typeof frame.sequence === 'number'
+            ? frame.sequence
+            : maxEventSeq > 0
+              ? maxEventSeq
+              : undefined
+      const items: ShellStreamItem[] = [...deltas]
+      if (frame.synchronized !== false) {
+        items.push({ kind: 'synchronized', throughSequence })
+      }
+      return items
+    }
+
+    if (frame.type === 'shell_changes') {
+      const rawRows = Array.isArray(frame.rows)
+        ? frame.rows
+        : Array.isArray(frame.changes)
+          ? frame.changes
+          : []
+      const changes = rawRows
+        .map(normalizeShellResolvedChangeRow)
+        .filter((row): row is ShellDirtyAggregateChange => row !== null)
+      const maxRowSeq = rawRows.reduce<number>((acc, r) => {
+        if (isRecord(r) && typeof r.sequence === 'number') return Math.max(acc, r.sequence)
+        return acc
+      }, 0)
+      const sequence =
+        typeof frame.throughSequence === 'number'
+          ? frame.throughSequence
+          : typeof frame.sequence === 'number'
+            ? frame.sequence
+            : maxRowSeq
+      const items: ShellStreamItem[] = []
+      if (sequence > 0 || changes.length > 0) {
+        items.push({ kind: 'changes', sequence: Math.max(1, sequence), changes })
+      }
+      if (frame.synchronized !== false) {
+        items.push({
+          kind: 'synchronized',
+          throughSequence: sequence > 0 ? sequence : undefined,
+        })
+      }
+      return items
+    }
+
+    if (frame.type === 'shell_event') {
+      const normalized = normalizeShellStoredEvent(isRecord(frame.event) ? frame.event : frame)
+      return normalized ? [normalized] : []
+    }
+
+    if (frame.type === 'shell_ancestor_backfill') {
+      const ancestors = Array.isArray(frame.ancestors) ? frame.ancestors : []
+      const baseSeq =
+        typeof frame.sequence === 'number'
+          ? frame.sequence
+          : (this.state.snapshot?.snapshotSequence ?? 0) + 1
+      return ancestors.filter(isRecord).map((anc, idx) => {
+        const thread = normalizeShellThreadRow(anc)
+        return {
+          kind: 'thread.updated',
+          sequence: baseSeq + idx,
+          location: thread.archived ? 'archived' : 'active',
+          thread,
+        }
+      })
+    }
+
+    return []
   }
 
   /**
@@ -443,11 +560,13 @@ export class EnvironmentShellController {
     }
     const body = (await res.json()) as {
       mode: 'events' | 'changes' | 'snapshot'
-      sequence: number
+      sequence?: number
       throughSequence?: number
-      items?: ShellStreamItem[]
-      changes?: ShellDirtyAggregateChange[]
-      snapshot?: ShellSnapshot
+      items?: unknown[]
+      events?: unknown[]
+      changes?: unknown[]
+      rows?: unknown[]
+      snapshot?: unknown
       environmentId?: string
       serverVersion?: string
       dbMigration?: string | number | null
@@ -468,26 +587,59 @@ export class EnvironmentShellController {
 
     const streamItems: ShellStreamItem[] = []
     if (body.mode === 'snapshot' && body.snapshot) {
-      streamItems.push({ kind: 'snapshot', snapshot: body.snapshot })
+      const snapshot = normalizeShellSnapshot(body.snapshot)
+      const throughSeq = body.throughSequence ?? body.sequence ?? snapshot.snapshotSequence
+      streamItems.push({ kind: 'snapshot', snapshot })
       streamItems.push({
         kind: 'synchronized',
-        throughSequence: body.throughSequence ?? body.sequence,
+        throughSequence: throughSeq,
       })
-    } else if (body.mode === 'changes' && Array.isArray(body.changes)) {
+    } else if (body.mode === 'changes') {
+      const rawRows = Array.isArray(body.changes)
+        ? body.changes
+        : Array.isArray(body.rows)
+          ? body.rows
+          : []
+      const changes = rawRows
+        .map(normalizeShellResolvedChangeRow)
+        .filter((r): r is ShellDirtyAggregateChange => r !== null)
+      const maxRowSeq = rawRows.reduce<number>((acc, r) => {
+        if (isRecord(r) && typeof r.sequence === 'number') return Math.max(acc, r.sequence)
+        return acc
+      }, 0)
+      const throughSeq = body.throughSequence ?? body.sequence ?? maxRowSeq
       streamItems.push({
         kind: 'changes',
-        sequence: body.throughSequence ?? body.sequence,
-        changes: body.changes,
+        sequence: Math.max(1, throughSeq),
+        changes,
       })
       streamItems.push({
         kind: 'synchronized',
-        throughSequence: body.throughSequence ?? body.sequence,
+        throughSequence: throughSeq,
       })
-    } else if (body.mode === 'events' && Array.isArray(body.items)) {
-      streamItems.push(...body.items)
+    } else if (body.mode === 'events') {
+      const rawEvents = Array.isArray(body.items)
+        ? body.items
+        : Array.isArray(body.events)
+          ? body.events
+          : []
+      const deltas = rawEvents
+        .map((ev) =>
+          isRecord(ev) && typeof ev.kind === 'string'
+            ? (ev as unknown as ShellStreamItem)
+            : normalizeShellStoredEvent(ev),
+        )
+        .filter((ev): ev is ShellStreamItem => ev !== null)
+      const maxEventSeq = deltas.reduce<number>((acc, d) => {
+        return 'sequence' in d && typeof d.sequence === 'number'
+          ? Math.max(acc, d.sequence)
+          : acc
+      }, 0)
+      const throughSeq = body.throughSequence ?? body.sequence ?? maxEventSeq
+      streamItems.push(...deltas)
       streamItems.push({
         kind: 'synchronized',
-        throughSequence: body.throughSequence ?? body.sequence,
+        throughSequence: throughSeq,
       })
     }
 
@@ -655,6 +807,16 @@ export class EnvironmentShellController {
         session.sendFrame({ type: 'subscribe_shell' })
       }
       return
+    }
+
+    const prevAckedSeq = initial.snapshot?.snapshotSequence ?? 0
+    const nextSeq = next.snapshot?.snapshotSequence ?? 0
+    if (session && this.verifiedSession === session && nextSeq > prevAckedSeq) {
+      session.sendFrame({
+        type: 'shell_ack',
+        _tag: 'ShellAck',
+        sequence: nextSeq,
+      })
     }
 
     this.publish(next)

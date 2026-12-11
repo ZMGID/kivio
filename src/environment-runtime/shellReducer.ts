@@ -293,11 +293,11 @@ export function applyShellStreamEventsWithStatus(
   readonly snapshot: ShellSnapshot
   readonly missingPatchTarget: boolean
 } {
-  const projects = batchCollection(snapshot.projects)
-  const sets = batchCollection(snapshot.sets)
-  const bots = batchCollection(snapshot.bots)
-  const threads = batchCollection(snapshot.threads)
-  const archivedThreads = batchCollection(snapshot.archivedThreads)
+  const projects = batchCollection(snapshot.projects ?? [])
+  const sets = batchCollection(snapshot.sets ?? [])
+  const bots = batchCollection(snapshot.bots ?? [])
+  const threads = batchCollection(snapshot.threads ?? [])
+  const archivedThreads = batchCollection(snapshot.archivedThreads ?? [])
 
   let sequence = snapshot.snapshotSequence
   let missingPatchTarget = false
@@ -432,8 +432,8 @@ export function isThreadConfirmedDeletedInShell(input: {
   if (!input.snapshot) return false
 
   const present =
-    input.snapshot.threads.some((t) => t.id === input.threadId) ||
-    input.snapshot.archivedThreads.some((t) => t.id === input.threadId)
+    (input.snapshot.threads ?? []).some((t) => t.id === input.threadId) ||
+    (input.snapshot.archivedThreads ?? []).some((t) => t.id === input.threadId)
   if (present) return false
 
   const hasOlderSettledTrimming =
@@ -446,4 +446,331 @@ export function isThreadConfirmedDeletedInShell(input: {
     return false
   }
   return true
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export function normalizeShellOlderSettled(raw: unknown): ShellOlderSettledSummary | undefined {
+  if (!isPlainRecord(raw)) return undefined
+  const counts: Record<string, number> = {}
+  if (Array.isArray(raw.counts)) {
+    for (const entry of raw.counts) {
+      if (!isPlainRecord(entry)) continue
+      const key =
+        typeof entry.groupKey === 'string'
+          ? entry.groupKey
+          : typeof entry.group_key === 'string'
+            ? entry.group_key
+            : typeof entry.projectId === 'string'
+              ? entry.projectId
+              : 'unassigned'
+      const count = typeof entry.count === 'number' ? entry.count : 0
+      counts[key] = (counts[key] ?? 0) + count
+    }
+  } else if (isPlainRecord(raw.counts)) {
+    for (const [key, val] of Object.entries(raw.counts)) {
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        counts[key] = val
+      }
+    }
+  }
+  return {
+    ...(typeof raw.before === 'string' || typeof raw.before === 'number' || raw.before === null
+      ? { before: raw.before }
+      : {}),
+    ...(typeof raw.asOfSequence === 'number' ? { asOfSequence: raw.asOfSequence } : {}),
+    counts,
+  }
+}
+
+export function normalizeShellProjectRow(raw: unknown): ShellProjectRow {
+  const rec = isPlainRecord(raw) ? raw : {}
+  const id = typeof rec.id === 'string' ? rec.id : ''
+  const name =
+    typeof rec.name === 'string'
+      ? rec.name
+      : typeof rec.title === 'string'
+        ? rec.title
+        : id
+  const workspaceRoot =
+    typeof rec.workspaceRoot === 'string'
+      ? rec.workspaceRoot
+      : typeof rec.rootPath === 'string'
+        ? rec.rootPath
+        : typeof rec.root_path === 'string'
+          ? rec.root_path
+          : ''
+  return {
+    ...(rec as unknown as ShellProjectRow),
+    id,
+    name,
+    workspaceRoot,
+  }
+}
+
+export function normalizeShellThreadRow(raw: unknown): ShellThreadRow {
+  const rec = isPlainRecord(raw) ? raw : {}
+  const id =
+    typeof rec.id === 'string'
+      ? rec.id
+      : typeof rec.conversationId === 'string'
+        ? rec.conversationId
+        : ''
+  const pinned =
+    typeof rec.pinned === 'boolean'
+      ? rec.pinned
+      : typeof rec.isPinned === 'boolean'
+        ? rec.isPinned
+        : undefined
+  const status =
+    typeof rec.status === 'string'
+      ? rec.status
+      : typeof rec.isRunning === 'boolean'
+        ? rec.isRunning
+          ? 'running'
+          : 'idle'
+        : undefined
+  const parentId =
+    typeof rec.parentConversationId === 'string'
+      ? rec.parentConversationId
+      : typeof rec.parentThreadId === 'string'
+        ? rec.parentThreadId
+        : null
+  const isSubagent = rec.isSubagent === true
+  const lineage: ShellThreadLineage | null | undefined = isPlainRecord(rec.lineage)
+    ? (rec.lineage as unknown as ShellThreadLineage)
+    : parentId || isSubagent
+      ? {
+          rootThreadId:
+            typeof rec.rootConversationId === 'string'
+              ? rec.rootConversationId
+              : parentId ?? id,
+          parentThreadId: parentId,
+          relationshipToParent: isSubagent ? 'subagent' : 'delegation',
+        }
+      : undefined
+  const createdAt =
+    typeof rec.createdAt === 'number' || typeof rec.createdAt === 'string'
+      ? rec.createdAt
+      : typeof rec.updatedAt === 'number' || typeof rec.updatedAt === 'string'
+        ? rec.updatedAt
+        : 0
+  const updatedAt =
+    typeof rec.updatedAt === 'number' || typeof rec.updatedAt === 'string'
+      ? rec.updatedAt
+      : createdAt
+  return {
+    ...(rec as unknown as ShellThreadRow),
+    id,
+    title: typeof rec.title === 'string' ? rec.title : '',
+    createdAt,
+    updatedAt,
+    ...(pinned !== undefined ? { pinned } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(lineage !== undefined ? { lineage } : {}),
+  }
+}
+
+export function normalizeShellSnapshot(raw: unknown): ShellSnapshot {
+  const rec = isPlainRecord(raw) ? raw : {}
+  const snapshotSequence =
+    typeof rec.snapshotSequence === 'number'
+      ? rec.snapshotSequence
+      : typeof rec.sequence === 'number'
+        ? rec.sequence
+        : 0
+  const rawProjects = Array.isArray(rec.projects) ? rec.projects : []
+  const rawSets = Array.isArray(rec.sets) ? rec.sets : []
+  const rawBots = Array.isArray(rec.bots) ? rec.bots : []
+  const rawThreads = Array.isArray(rec.threads)
+    ? rec.threads
+    : Array.isArray(rec.conversations)
+      ? rec.conversations
+      : []
+  const rawArchived = Array.isArray(rec.archivedThreads)
+    ? rec.archivedThreads
+    : Array.isArray(rec.archivedConversations)
+      ? rec.archivedConversations
+      : []
+  const olderSettled = normalizeShellOlderSettled(rec.olderSettled)
+  return {
+    snapshotSequence,
+    ...(typeof rec.schemaVersion === 'number' ? { schemaVersion: rec.schemaVersion } : {}),
+    projects: rawProjects.map(normalizeShellProjectRow),
+    sets: rawSets as ShellSetRow[],
+    bots: rawBots as ShellBotRow[],
+    threads: rawThreads.map(normalizeShellThreadRow),
+    archivedThreads: rawArchived.map(normalizeShellThreadRow),
+    ...(olderSettled !== undefined ? { olderSettled } : {}),
+  }
+}
+
+export function normalizeShellResolvedChangeRow(raw: unknown): ShellDirtyAggregateChange | null {
+  if (!isPlainRecord(raw)) return null
+  if (
+    (raw.entity === 'project' ||
+      raw.entity === 'set' ||
+      raw.entity === 'bot' ||
+      raw.entity === 'thread') &&
+    typeof raw.id === 'string'
+  ) {
+    if (raw.entity === 'thread' && isPlainRecord(raw.row)) {
+      return {
+        entity: 'thread',
+        id: raw.id,
+        location: raw.location === 'archived' ? 'archived' : 'active',
+        row: normalizeShellThreadRow(raw.row),
+      }
+    }
+    if (raw.entity === 'project' && isPlainRecord(raw.row)) {
+      return { entity: 'project', id: raw.id, row: normalizeShellProjectRow(raw.row) }
+    }
+    return raw as unknown as ShellDirtyAggregateChange
+  }
+
+  const kind = typeof raw.aggregateKind === 'string' ? raw.aggregateKind : ''
+  const id = typeof raw.aggregateId === 'string' ? raw.aggregateId : ''
+  if (!id) return null
+  const deleted = raw.deleted === true || raw.row === null || raw.row === undefined
+  const rowRec = !deleted && isPlainRecord(raw.row) ? raw.row : null
+
+  switch (kind) {
+    case 'conversation':
+    case 'thread': {
+      const normalizedRow = rowRec ? normalizeShellThreadRow({ id, ...rowRec }) : null
+      return {
+        entity: 'thread',
+        id,
+        location: normalizedRow?.archived ? 'archived' : 'active',
+        row: normalizedRow,
+      }
+    }
+    case 'project':
+      return {
+        entity: 'project',
+        id,
+        row: rowRec ? normalizeShellProjectRow({ id, ...rowRec }) : null,
+      }
+    case 'set':
+      return {
+        entity: 'set',
+        id,
+        row: rowRec ? ({ id, ...rowRec } as unknown as ShellSetRow) : null,
+      }
+    case 'bot':
+      return {
+        entity: 'bot',
+        id,
+        row: rowRec ? ({ id, ...rowRec } as unknown as ShellBotRow) : null,
+      }
+    default:
+      return null
+  }
+}
+
+export function normalizeShellStoredEvent(raw: unknown): ShellStreamDeltaEvent | null {
+  if (!isPlainRecord(raw)) return null
+  if (typeof raw.kind === 'string' && typeof raw.sequence === 'number') {
+    return raw as unknown as ShellStreamDeltaEvent
+  }
+  const sequence = typeof raw.sequence === 'number' ? raw.sequence : 0
+  if (sequence <= 0) return null
+  const aggregateKind = typeof raw.aggregateKind === 'string' ? raw.aggregateKind : ''
+  const aggregateId = typeof raw.aggregateId === 'string' ? raw.aggregateId : ''
+  const eventType = typeof raw.eventType === 'string' ? raw.eventType.toLowerCase() : ''
+  const payload = raw.payload
+  const payloadRec = isPlainRecord(payload) ? payload : null
+  const rowRec =
+    payloadRec && isPlainRecord(payloadRec.row)
+      ? payloadRec.row
+      : payloadRec
+  const isDeleted =
+    eventType.endsWith('deleted') ||
+    eventType.endsWith('removed') ||
+    payload === null ||
+    payloadRec?.deleted === true
+
+  switch (aggregateKind) {
+    case 'conversation':
+    case 'thread': {
+      if (!aggregateId) return { kind: 'cursor', sequence }
+      if (isDeleted) {
+        return { kind: 'thread.removed', sequence, threadId: aggregateId }
+      }
+      if (eventType.includes('patch') && rowRec) {
+        const patchSource = normalizeShellThreadRow({ id: aggregateId, ...rowRec })
+        const patch: ShellThreadPatch = {
+          ...(rowRec.title !== undefined ? { title: patchSource.title } : {}),
+          ...(rowRec.status !== undefined || rowRec.isRunning !== undefined
+            ? { status: patchSource.status }
+            : {}),
+          ...(rowRec.pinned !== undefined || rowRec.isPinned !== undefined
+            ? { pinned: patchSource.pinned }
+            : {}),
+          ...(rowRec.unread !== undefined ? { unread: Boolean(rowRec.unread) } : {}),
+          ...(rowRec.updatedAt !== undefined ? { updatedAt: patchSource.updatedAt } : {}),
+          ...(rowRec.preview !== undefined && typeof rowRec.preview === 'string'
+            ? { preview: rowRec.preview }
+            : {}),
+        }
+        return {
+          kind: 'thread.patched',
+          sequence,
+          location: rowRec.archived === true ? 'archived' : 'active',
+          threadId: aggregateId,
+          patch,
+        }
+      }
+      if (rowRec) {
+        const thread = normalizeShellThreadRow({ id: aggregateId, ...rowRec })
+        return {
+          kind: 'thread.updated',
+          sequence,
+          location: thread.archived ? 'archived' : 'active',
+          thread,
+        }
+      }
+      return { kind: 'cursor', sequence }
+    }
+    case 'project': {
+      if (!aggregateId) return { kind: 'cursor', sequence }
+      if (isDeleted) return { kind: 'project.removed', sequence, projectId: aggregateId }
+      if (rowRec) {
+        return {
+          kind: 'project.updated',
+          sequence,
+          project: normalizeShellProjectRow({ id: aggregateId, ...rowRec }),
+        }
+      }
+      return { kind: 'cursor', sequence }
+    }
+    case 'set': {
+      if (!aggregateId) return { kind: 'cursor', sequence }
+      if (isDeleted) return { kind: 'set.removed', sequence, setId: aggregateId }
+      if (rowRec) {
+        return {
+          kind: 'set.updated',
+          sequence,
+          set: { id: aggregateId, ...rowRec } as unknown as ShellSetRow,
+        }
+      }
+      return { kind: 'cursor', sequence }
+    }
+    case 'bot': {
+      if (!aggregateId) return { kind: 'cursor', sequence }
+      if (isDeleted) return { kind: 'bot.removed', sequence, botId: aggregateId }
+      if (rowRec) {
+        return {
+          kind: 'bot.updated',
+          sequence,
+          bot: { id: aggregateId, ...rowRec } as unknown as ShellBotRow,
+        }
+      }
+      return { kind: 'cursor', sequence }
+    }
+    default:
+      return { kind: 'cursor', sequence }
+  }
 }

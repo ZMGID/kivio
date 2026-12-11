@@ -295,23 +295,47 @@ describe('Multi-Device Diagnostics, Environment Load-Balance Picker, Peer SSE Dr
       expect(screen.getByText('Initial peer summary from remote workstation')).toBeTruthy()
     })
 
-    // Emit a live SSE delta event
+    // Emit live SSE delta, tool_update, and status_changed variants (including Rust peer_handoff/relay.rs shapes)
     for (const cb of listeners) {
       cb({
         subscriptionId: 'sub-1',
         environmentId: 'env-remote-1',
         threadId: 'thread-abc',
         item: {
-          kind: 'event',
-          eventType: 'assistant.delta',
-          sequence: 7,
-          delta: { messageId: 'm-2', chunk: 'Cargo workspace check passed!' },
+          kind: 'delta',
+          channel: 'answer',
+          seq: 7,
+          messageId: 'm-2',
+          delta: 'Cargo workspace check passed!',
+        },
+      })
+      cb({
+        subscriptionId: 'sub-1',
+        environmentId: 'env-remote-1',
+        threadId: 'thread-abc',
+        item: {
+          kind: 'tool_update',
+          seq: 8,
+          tool: { id: 'tc-1', name: 'run_command', status: 'completed' },
+        },
+      })
+      cb({
+        subscriptionId: 'sub-1',
+        environmentId: 'env-remote-1',
+        threadId: 'thread-abc',
+        item: {
+          kind: 'status_changed',
+          seq: 9,
+          status: 'completed',
+          response: 'All checks green',
         },
       })
     }
 
     await waitFor(() => {
       expect(screen.getByText('Cargo workspace check passed!')).toBeTruthy()
+      expect(screen.getByText('run_command (completed)')).toBeTruthy()
+      expect(screen.getByText('completed: All checks green')).toBeTruthy()
     })
 
     // Click 1-click "Connect to interact"

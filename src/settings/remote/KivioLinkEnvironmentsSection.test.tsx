@@ -1,10 +1,16 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { kivioLinkCloudApi } from '../../api/environmentContracts'
+import {
+  desktopPreviewTunnelApi,
+  hostKivioLinkApi,
+  kivioLinkCloudApi,
+  normalizeKivioLinkHostSnapshot,
+} from '../../api/environmentContracts'
 import {
   getSharedEnvironmentRegistry,
   resetSharedEnvironmentRegistryForTest,
   type ConnectionCatalogEntry,
+  type EnvironmentSupervisor,
 } from '../../environment-runtime/public/index'
 import { KivioLinkEnvironmentsSection } from './KivioLinkEnvironmentsSection'
 
@@ -121,5 +127,109 @@ describe('KivioLinkEnvironmentsSection UI', () => {
         'learned:env-cloud-rig:http://192.168.1.90:8787',
       )
     })
+  })
+
+  it('renders flat Rust KivioLinkHostSnapshot on Desktop and passes previewWsUrl + dpopToken when opening a preview tunnel', async () => {
+    const winRecord = window as unknown as Record<string, unknown>
+    winRecord.__TAURI_INTERNALS__ = {}
+    try {
+      const flatSnap = normalizeKivioLinkHostSnapshot({
+        environmentId: 'env-local-mac',
+        hostKeyThumbprint: 'hk-1',
+        enabled: true,
+        linked: true,
+        tunnelConnected: true,
+        relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+        label: 'Local Mac',
+        requireConnectDeviceApproval: true,
+        pendingDeviceApprovals: [
+          { thumbprint: 'tp-dev-1', verificationCode: 'C9D8-E7F6', label: 'iPad Pro' },
+        ],
+        approvedDevices: [],
+      })
+      vi.spyOn(hostKivioLinkApi, 'snapshot').mockResolvedValue(flatSnap)
+      vi.spyOn(hostKivioLinkApi, 'subscribeChanged').mockResolvedValue(() => {})
+      const approveSpy = vi.spyOn(hostKivioLinkApi, 'approveDevice').mockResolvedValue({
+        ...flatSnap,
+        pendingDevices: [],
+        approvedDevices: [
+          {
+            proofKeyThumbprint: 'tp-dev-1',
+            verificationCode: 'C9D8-E7F6',
+            label: 'iPad Pro',
+            approvedAt: Date.now(),
+          },
+        ],
+      })
+      vi.spyOn(desktopPreviewTunnelApi, 'list').mockResolvedValue([])
+      const openTunnelSpy = vi.spyOn(desktopPreviewTunnelApi, 'open').mockResolvedValue({
+        tunnelId: 'tun-99',
+        environmentId: 'env-remote-ws',
+        remotePort: 3000,
+        localPort: 10888,
+        localSocksAddr: '127.0.0.1:10888',
+        activeConnections: 0,
+        createdAt: Date.now(),
+      })
+
+      const registry = getSharedEnvironmentRegistry()
+      const entriesMap = (registry as unknown as { entries: Map<string, ConnectionCatalogEntry> })
+        .entries
+      entriesMap.set('env-remote-ws', {
+        target: {
+          kind: 'KivioLink',
+          environmentId: 'env-remote-ws',
+          label: 'Remote Workstation',
+        },
+        profile: null,
+        enabled: true,
+      })
+      vi.spyOn(registry, 'getSupervisor').mockReturnValue({
+        getPrepared: () => ({
+          environmentId: 'env-remote-ws',
+          label: 'Remote Workstation',
+          target: {
+            kind: 'KivioLink',
+            environmentId: 'env-remote-ws',
+            label: 'Remote Workstation',
+          },
+          httpBaseUrl: 'https://api.eastforceglobal.com/kivio-link/t/env-remote-ws/',
+          socketUrl: 'wss://api.eastforceglobal.com/kivio-link/t/env-remote-ws/ws/v1',
+          httpAuthorization: {
+            kind: 'Dpop',
+            accessToken: 'dpop-session-tok-77',
+            expiresAtEpochMs: Date.now() + 3600_000,
+          },
+        }),
+      } as unknown as EnvironmentSupervisor)
+      ;(registry as unknown as { notify: () => void }).notify()
+
+      render(<KivioLinkEnvironmentsSection lang="en" />)
+
+      await waitFor(() => {
+        expect(screen.getByText('C9D8-E7F6')).toBeTruthy()
+      })
+
+      const approveBtns = screen.getAllByRole('button', { name: /^approve$/i })
+      fireEvent.click(approveBtns[0]!)
+      await waitFor(() => {
+        expect(approveSpy).toHaveBeenCalledWith('tp-dev-1')
+      })
+
+      const openTunnelBtn = screen.getByRole('button', { name: /open preview tunnel/i })
+      fireEvent.click(openTunnelBtn)
+
+      await waitFor(() => {
+        expect(openTunnelSpy).toHaveBeenCalledWith({
+          environmentId: 'env-remote-ws',
+          remotePort: 3000,
+          previewWsUrl:
+            'wss://api.eastforceglobal.com/kivio-link/t/env-remote-ws/api/v1/preview/tunnel',
+          dpopToken: 'dpop-session-tok-77',
+        })
+      })
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+    }
   })
 })

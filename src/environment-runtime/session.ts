@@ -357,7 +357,12 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
           : typeof frame.serverTime === 'number'
             ? frame.serverTime
             : undefined
-      const probeId = typeof frame.id === 'string' ? frame.id : undefined
+      const probeId =
+        typeof frame.probeId === 'string'
+          ? frame.probeId
+          : typeof frame.id === 'string'
+            ? frame.id
+            : undefined
       if (probeId && pendingProbes.has(probeId)) {
         const matched = pendingProbes.get(probeId)!
         pendingProbes.delete(probeId)
@@ -454,8 +459,16 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
       }
     }
 
-    // 5. Sliding-window stream ACK
-    if (frame.type === 'shell_stream' || frame._tag === 'Chunk') {
+    // 5. Sliding-window stream ACK (`shell_ack` + `ack`)
+    if (
+      frame.type === 'shell_stream' ||
+      frame.type === 'shell_snapshot' ||
+      frame.type === 'shell_events' ||
+      frame.type === 'shell_changes' ||
+      frame.type === 'shell_event' ||
+      frame.type === 'shell_ancestor_backfill' ||
+      frame._tag === 'Chunk'
+    ) {
       const streamKey =
         typeof frame.streamId === 'string'
           ? frame.streamId
@@ -464,7 +477,38 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
             : 'shell'
       const flushCount = ackTracker.recordInboundChunk(streamKey)
       if (flushCount > 0) {
-        sendRaw(JSON.stringify({ type: 'ack', _tag: 'Ack', streamId: streamKey, count: flushCount }))
+        const eventObj = isRecord(frame.event) ? frame.event : null
+        const snapObj = isRecord(frame.snapshot) ? frame.snapshot : null
+        const itemObj = isRecord(frame.item) ? frame.item : null
+        const seq =
+          typeof frame.sequence === 'number'
+            ? frame.sequence
+            : typeof frame.throughSequence === 'number'
+              ? frame.throughSequence
+              : typeof eventObj?.sequence === 'number'
+                ? eventObj.sequence
+                : typeof snapObj?.snapshotSequence === 'number'
+                  ? snapObj.snapshotSequence
+                  : typeof snapObj?.sequence === 'number'
+                    ? snapObj.sequence
+                    : typeof itemObj?.sequence === 'number'
+                      ? itemObj.sequence
+                      : undefined
+        if (streamKey === 'shell' && seq !== undefined) {
+          sendRaw(
+            JSON.stringify({
+              type: 'shell_ack',
+              _tag: 'ShellAck',
+              sequence: seq,
+              streamId: streamKey,
+              count: flushCount,
+            }),
+          )
+        } else {
+          sendRaw(
+            JSON.stringify({ type: 'ack', _tag: 'Ack', streamId: streamKey, count: flushCount }),
+          )
+        }
       }
     }
 
@@ -598,7 +642,9 @@ export function openEnvironmentRpcSession(options: OpenRpcSessionOptions): Envir
           },
         })
         awaitingReply = true
-        sendRaw(JSON.stringify({ _tag: 'ServerProbe', type: 'probe', id, ts: requestedAtMs }))
+        sendRaw(
+          JSON.stringify({ _tag: 'ServerProbe', type: 'probe', id, probeId: id, ts: requestedAtMs }),
+        )
       })
     },
     sendFrame(frame) {

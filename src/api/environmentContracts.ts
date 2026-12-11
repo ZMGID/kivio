@@ -176,33 +176,41 @@ export interface KivioLinkHostConfig {
 
 export interface KivioLinkHostPendingDevice {
   proofKeyThumbprint: string
+  thumbprint?: string
   verificationCode: string
   label?: string
   deviceType?: string
   os?: string
   requestedAt?: number | string
+  expiresAt?: number | string
 }
 
 export interface KivioLinkHostApprovedDevice {
   proofKeyThumbprint: string
+  thumbprint?: string
   verificationCode: string
   label?: string
   deviceType?: string
   os?: string
   approvedAt: number | string
+  lastSeenAt?: number | string | null
 }
 
 export interface KivioLinkHostSnapshot {
   environmentId: string
+  hostKeyThumbprint?: string
   label: string
   config: KivioLinkHostConfig
   linked: boolean
   linkedEmail?: string | null
+  cloudUserId?: string | null
   tunnelConnected: boolean
+  tunnelGeneration?: number
   tunnelEndpoint?: KivioLinkManagedEndpoint | null
   pendingHostRequest?: {
     requestId: string
-    email: string
+    email?: string
+    forEmail?: string
     verificationCode: string
     expiresAt: string | number
   } | null
@@ -234,7 +242,10 @@ export interface DesktopPreviewTunnelInfo {
   tunnelId: string
   environmentId: string
   environmentLabel?: string
+  mode?: string
+  localPort?: number
   remotePort: number
+  localUrl?: string
   localSocksAddr: string
   localHttpProxyUrl?: string
   activeConnections: number
@@ -756,23 +767,272 @@ export async function getPrimaryLocalBootstrap(): Promise<PrimaryLocalBootstrapI
   }
 }
 
+function isHostSnapshotPayload(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false
+  return (
+    typeof value.environmentId === 'string' &&
+    (isRecord(value.config) ||
+      typeof value.enabled === 'boolean' ||
+      typeof value.tunnelConnected === 'boolean')
+  )
+}
+
+export function normalizeKivioLinkHostSnapshot(raw: unknown): KivioLinkHostSnapshot {
+  const rec = isRecord(raw) ? raw : {}
+  const cfg = isRecord(rec.config) ? rec.config : {}
+  const enabled =
+    typeof cfg.enabled === 'boolean'
+      ? cfg.enabled
+      : typeof rec.enabled === 'boolean'
+        ? rec.enabled
+        : false
+  const relayUrl =
+    typeof cfg.relayUrl === 'string' && cfg.relayUrl
+      ? cfg.relayUrl
+      : typeof rec.relayUrl === 'string' && rec.relayUrl
+        ? rec.relayUrl
+        : DEFAULT_KIVIO_LINK_PUBLIC_URL
+  const requireConnectDeviceApproval =
+    typeof cfg.requireConnectDeviceApproval === 'boolean'
+      ? cfg.requireConnectDeviceApproval
+      : typeof rec.requireConnectDeviceApproval === 'boolean'
+        ? rec.requireConnectDeviceApproval
+        : false
+  const holdWebhooksWhileOffline =
+    typeof cfg.holdWebhooksWhileOffline === 'boolean'
+      ? cfg.holdWebhooksWhileOffline
+      : typeof rec.holdWebhooksWhileOffline === 'boolean'
+        ? rec.holdWebhooksWhileOffline
+        : undefined
+  const notificationsEnabled =
+    typeof cfg.notificationsEnabled === 'boolean'
+      ? cfg.notificationsEnabled
+      : typeof rec.notificationsEnabled === 'boolean'
+        ? rec.notificationsEnabled
+        : undefined
+  const customLabel =
+    typeof cfg.customLabel === 'string'
+      ? cfg.customLabel
+      : typeof rec.label === 'string'
+        ? rec.label
+        : undefined
+
+  const rawPending = Array.isArray(rec.pendingDevices)
+    ? rec.pendingDevices
+    : Array.isArray(rec.pendingDeviceApprovals)
+      ? rec.pendingDeviceApprovals
+      : []
+  const pendingDevices: KivioLinkHostPendingDevice[] = rawPending
+    .filter(isRecord)
+    .map((item) => {
+      const thumbprint =
+        typeof item.proofKeyThumbprint === 'string'
+          ? item.proofKeyThumbprint
+          : typeof item.thumbprint === 'string'
+            ? item.thumbprint
+            : ''
+      return {
+        proofKeyThumbprint: thumbprint,
+        thumbprint,
+        verificationCode:
+          typeof item.verificationCode === 'string' ? item.verificationCode : '',
+        ...(typeof item.label === 'string' ? { label: item.label } : {}),
+        ...(typeof item.deviceType === 'string' ? { deviceType: item.deviceType } : {}),
+        ...(typeof item.os === 'string' ? { os: item.os } : {}),
+        ...(typeof item.requestedAt === 'number' || typeof item.requestedAt === 'string'
+          ? { requestedAt: item.requestedAt }
+          : {}),
+        ...(typeof item.expiresAt === 'number' || typeof item.expiresAt === 'string'
+          ? { expiresAt: item.expiresAt }
+          : {}),
+      }
+    })
+
+  const rawApproved = Array.isArray(rec.approvedDevices) ? rec.approvedDevices : []
+  const approvedDevices: KivioLinkHostApprovedDevice[] = rawApproved
+    .filter(isRecord)
+    .map((item) => {
+      const thumbprint =
+        typeof item.proofKeyThumbprint === 'string'
+          ? item.proofKeyThumbprint
+          : typeof item.thumbprint === 'string'
+            ? item.thumbprint
+            : ''
+      return {
+        proofKeyThumbprint: thumbprint,
+        thumbprint,
+        verificationCode:
+          typeof item.verificationCode === 'string' ? item.verificationCode : '',
+        ...(typeof item.label === 'string' ? { label: item.label } : {}),
+        ...(typeof item.deviceType === 'string' ? { deviceType: item.deviceType } : {}),
+        ...(typeof item.os === 'string' ? { os: item.os } : {}),
+        approvedAt:
+          typeof item.approvedAt === 'number' || typeof item.approvedAt === 'string'
+            ? item.approvedAt
+            : 0,
+        ...(typeof item.lastSeenAt === 'number' ||
+        typeof item.lastSeenAt === 'string' ||
+        item.lastSeenAt === null
+          ? { lastSeenAt: item.lastSeenAt }
+          : {}),
+      }
+    })
+
+  const endpointRaw = isRecord(rec.tunnelEndpoint)
+    ? rec.tunnelEndpoint
+    : isRecord(rec.endpoint)
+      ? rec.endpoint
+      : null
+  const tunnelEndpoint: KivioLinkManagedEndpoint | null =
+    endpointRaw && typeof endpointRaw.httpBaseUrl === 'string'
+      ? {
+          httpBaseUrl: endpointRaw.httpBaseUrl,
+          wsBaseUrl:
+            typeof endpointRaw.wsBaseUrl === 'string'
+              ? endpointRaw.wsBaseUrl
+              : endpointRaw.httpBaseUrl.replace(/^http/i, 'ws'),
+        }
+      : null
+
+  const pendingReqRaw = isRecord(rec.pendingHostRequest) ? rec.pendingHostRequest : null
+  const pendingHostRequest =
+    pendingReqRaw && typeof pendingReqRaw.requestId === 'string'
+      ? {
+          requestId: pendingReqRaw.requestId,
+          email:
+            typeof pendingReqRaw.email === 'string'
+              ? pendingReqRaw.email
+              : typeof pendingReqRaw.forEmail === 'string'
+                ? pendingReqRaw.forEmail
+                : '',
+          verificationCode:
+            typeof pendingReqRaw.verificationCode === 'string'
+              ? pendingReqRaw.verificationCode
+              : '',
+          expiresAt:
+            typeof pendingReqRaw.expiresAt === 'string' ||
+            typeof pendingReqRaw.expiresAt === 'number'
+              ? pendingReqRaw.expiresAt
+              : 0,
+        }
+      : null
+
+  const environmentId = typeof rec.environmentId === 'string' ? rec.environmentId : ''
+  return {
+    environmentId,
+    ...(typeof rec.hostKeyThumbprint === 'string'
+      ? { hostKeyThumbprint: rec.hostKeyThumbprint }
+      : {}),
+    label: typeof rec.label === 'string' && rec.label ? rec.label : environmentId,
+    config: {
+      enabled,
+      relayUrl,
+      requireConnectDeviceApproval,
+      ...(holdWebhooksWhileOffline !== undefined ? { holdWebhooksWhileOffline } : {}),
+      ...(notificationsEnabled !== undefined ? { notificationsEnabled } : {}),
+      ...(customLabel !== undefined ? { customLabel } : {}),
+    },
+    linked: Boolean(rec.linked),
+    linkedEmail:
+      typeof rec.linkedEmail === 'string'
+        ? rec.linkedEmail
+        : typeof rec.cloudUserEmail === 'string'
+          ? rec.cloudUserEmail
+          : null,
+    cloudUserId: typeof rec.cloudUserId === 'string' ? rec.cloudUserId : null,
+    tunnelConnected: Boolean(rec.tunnelConnected),
+    ...(typeof rec.tunnelGeneration === 'number'
+      ? { tunnelGeneration: rec.tunnelGeneration }
+      : {}),
+    tunnelEndpoint,
+    pendingHostRequest,
+    lastError: typeof rec.lastError === 'string' ? rec.lastError : null,
+    pendingDevices,
+    approvedDevices,
+  }
+}
+
+export function normalizeDesktopPreviewTunnelInfo(raw: unknown): DesktopPreviewTunnelInfo {
+  const rec = isRecord(raw) ? raw : {}
+  const localPort = typeof rec.localPort === 'number' ? rec.localPort : undefined
+  const localUrl = typeof rec.localUrl === 'string' ? rec.localUrl : undefined
+  const localSocksAddr =
+    typeof rec.localSocksAddr === 'string' && rec.localSocksAddr
+      ? rec.localSocksAddr
+      : localUrl && localUrl.length > 0
+        ? localUrl
+        : localPort !== undefined
+          ? `127.0.0.1:${localPort}`
+          : ''
+  return {
+    tunnelId: typeof rec.tunnelId === 'string' ? rec.tunnelId : '',
+    environmentId: typeof rec.environmentId === 'string' ? rec.environmentId : '',
+    ...(typeof rec.environmentLabel === 'string'
+      ? { environmentLabel: rec.environmentLabel }
+      : {}),
+    ...(typeof rec.mode === 'string' ? { mode: rec.mode } : {}),
+    ...(localPort !== undefined ? { localPort } : {}),
+    remotePort: typeof rec.remotePort === 'number' ? rec.remotePort : 0,
+    ...(localUrl !== undefined ? { localUrl } : {}),
+    localSocksAddr,
+    ...(typeof rec.localHttpProxyUrl === 'string'
+      ? { localHttpProxyUrl: rec.localHttpProxyUrl }
+      : {}),
+    activeConnections: typeof rec.activeConnections === 'number' ? rec.activeConnections : 0,
+    createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : Date.now(),
+  }
+}
+
 export const hostKivioLinkApi = {
-  snapshot: () => invoke<KivioLinkHostSnapshot>('kivio_link_host_snapshot'),
-  update: (
+  snapshot: async (): Promise<KivioLinkHostSnapshot> =>
+    normalizeKivioLinkHostSnapshot(await invoke<unknown>('kivio_link_host_snapshot')),
+  update: async (
     patch: Partial<KivioLinkHostConfig> & {
       cloudToken?: string | null
       forEmail?: string | null
       unlink?: boolean
     },
-  ) => invoke<KivioLinkHostSnapshot>('kivio_link_host_update', { config: patch }),
-  approveDevice: (thumbprintOrCode: string) =>
-    invoke<KivioLinkHostSnapshot>('kivio_link_approve_device', { thumbprintOrCode }),
-  revokeDevice: (thumbprint: string) =>
-    invoke<KivioLinkHostSnapshot>('kivio_link_revoke_device', { thumbprint }),
-  subscribeChanged: (handler: (snapshot: KivioLinkHostSnapshot) => void) =>
-    safeIsTauriRuntime()
-      ? listen<KivioLinkHostSnapshot>('kivio-link-host-changed', ({ payload }) => handler(payload))
-      : Promise.resolve(() => {}),
+  ): Promise<KivioLinkHostSnapshot> => {
+    const raw = await invoke<unknown>('kivio_link_host_update', { config: patch, ...patch })
+    return isHostSnapshotPayload(raw)
+      ? normalizeKivioLinkHostSnapshot(raw)
+      : hostKivioLinkApi.snapshot()
+  },
+  approveDevice: async (thumbprintOrCode: string): Promise<KivioLinkHostSnapshot> => {
+    const raw = await invoke<unknown>('kivio_link_approve_device', { thumbprintOrCode })
+    return isHostSnapshotPayload(raw)
+      ? normalizeKivioLinkHostSnapshot(raw)
+      : hostKivioLinkApi.snapshot()
+  },
+  revokeDevice: async (thumbprint: string): Promise<KivioLinkHostSnapshot> => {
+    const raw = await invoke<unknown>('kivio_link_revoke_device', { thumbprint })
+    return isHostSnapshotPayload(raw)
+      ? normalizeKivioLinkHostSnapshot(raw)
+      : hostKivioLinkApi.snapshot()
+  },
+  subscribeChanged: async (
+    handler: (snapshot: KivioLinkHostSnapshot) => void,
+  ): Promise<() => void> => {
+    if (!safeIsTauriRuntime()) return () => {}
+    const onPayload = (payload: unknown) => {
+      if (isHostSnapshotPayload(payload)) {
+        handler(normalizeKivioLinkHostSnapshot(payload))
+      } else {
+        void hostKivioLinkApi
+          .snapshot()
+          .then(handler)
+          .catch(() => {})
+      }
+    }
+    const [unlistenHost, unlistenGeneral] = await Promise.all([
+      listen<unknown>('kivio-link-host-changed', ({ payload }) => onPayload(payload)),
+      listen<unknown>('kivio-link-changed', ({ payload }) => onPayload(payload)),
+    ])
+    return () => {
+      unlistenHost()
+      unlistenGeneral()
+    }
+  },
 }
 
 export const desktopSshEnvironmentApi = {
@@ -790,17 +1050,33 @@ export const desktopSshEnvironmentApi = {
     invoke<void>('kivio_ssh_environment_disconnect', { connectionId }),
 }
 
+export interface OpenPreviewTunnelInput {
+  environmentId: string
+  remotePort: number
+  localPort?: number
+  mode?: 'socks5' | 'tcp' | string
+  previewWsUrl?: string
+  bearerToken?: string
+  dpopToken?: string
+}
+
 export const desktopPreviewTunnelApi = {
   list: async (): Promise<DesktopPreviewTunnelInfo[]> => {
     if (!safeIsTauriRuntime()) return []
     try {
-      return await invoke<DesktopPreviewTunnelInfo[]>('kivio_preview_tunnels_list')
+      const raw = await invoke<unknown[]>('kivio_preview_tunnels_list')
+      return Array.isArray(raw) ? raw.map(normalizeDesktopPreviewTunnelInfo) : []
     } catch {
       return []
     }
   },
-  open: (input: { environmentId: string; remotePort: number; localPort?: number }) =>
-    invoke<DesktopPreviewTunnelInfo>('kivio_preview_tunnel_open', input),
+  open: async (input: OpenPreviewTunnelInput): Promise<DesktopPreviewTunnelInfo> => {
+    const raw = await invoke<unknown>('kivio_preview_tunnel_open', {
+      ...input,
+      input,
+    })
+    return normalizeDesktopPreviewTunnelInfo(raw)
+  },
   close: (tunnelId: string) => invoke<void>('kivio_preview_tunnel_close', { tunnelId }),
 }
 

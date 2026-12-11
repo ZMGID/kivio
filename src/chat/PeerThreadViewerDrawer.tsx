@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ExternalLink, History, Loader2, Radio, RefreshCw, Server, X } from 'lucide-react'
 import {
+  normalizePeerRelayMessage,
+  normalizePeerRelaySnapshot,
   peerLinksApi,
   peerThreadRelayApi,
   type PeerRelayThreadMessage,
@@ -31,7 +33,7 @@ function summarizeStreamPayload(
   fallbackSeq: number,
 ): LiveStreamEntry | null {
   const item = payload.item
-  if (item.kind === 'heartbeat') return null
+  if (item.kind === 'heartbeat' || item.kind === 'snapshot') return null
   if (item.kind === 'closed') {
     return {
       seq: fallbackSeq,
@@ -40,8 +42,60 @@ function summarizeStreamPayload(
       itemId: null,
     }
   }
-  if (item.kind === 'snapshot') {
-    return null
+  if (item.kind === 'delta') {
+    return {
+      seq: item.seq ?? fallbackSeq,
+      eventType: item.channel ? `delta.${item.channel}` : 'delta',
+      summary: item.delta,
+      itemId: item.messageId ?? null,
+    }
+  }
+  if (item.kind === 'tool_update') {
+    const toolObj =
+      typeof item.tool === 'object' && item.tool !== null
+        ? (item.tool as Record<string, unknown>)
+        : null
+    const toolId =
+      typeof toolObj?.id === 'string'
+        ? toolObj.id
+        : typeof toolObj?.toolCallId === 'string'
+          ? toolObj.toolCallId
+          : item.messageId ?? null
+    const toolName =
+      typeof toolObj?.name === 'string'
+        ? toolObj.name
+        : typeof toolObj?.toolName === 'string'
+          ? toolObj.toolName
+          : 'tool'
+    const toolStatus =
+      typeof toolObj?.status === 'string' ? ` (${toolObj.status})` : ''
+    return {
+      seq: item.seq ?? fallbackSeq,
+      eventType: 'tool_update',
+      summary: `${toolName}${toolStatus}`,
+      itemId: toolId,
+    }
+  }
+  if (item.kind === 'status_changed') {
+    return {
+      seq: item.seq ?? fallbackSeq,
+      eventType: 'status_changed',
+      summary: item.response
+        ? `${item.status}: ${item.response}`
+        : item.error
+          ? `${item.status}: ${item.error}`
+          : item.status,
+      itemId: null,
+    }
+  }
+  if (item.kind === 'protocol_event') {
+    return {
+      seq: item.seq ?? fallbackSeq,
+      eventType: 'protocol_event',
+      summary:
+        typeof item.event === 'string' ? item.event : JSON.stringify(item.event ?? {}),
+      itemId: null,
+    }
   }
   const seq = item.sequence ?? fallbackSeq
   const eventType = item.eventType ?? 'event'
@@ -151,20 +205,33 @@ export function PeerThreadViewerDrawer({
           setStreamPhase('live')
           armWatchdog()
           if (event.item.kind === 'snapshot') {
-            setRemoteTitle(event.item.snapshot.title || null)
-            if (event.item.snapshot.messages.length > 0) {
-              setMessages(event.item.snapshot.messages)
+            const snap = normalizePeerRelaySnapshot(event.item.snapshot)
+            setRemoteTitle(snap.title || null)
+            if (snap.messages.length > 0) {
+              setMessages(snap.messages)
             }
-            if (event.item.snapshot.hasMoreHistory !== undefined) {
-              setHasMoreHistory(event.item.snapshot.hasMoreHistory)
-              setNextCursor(event.item.snapshot.nextHistoryCursor ?? null)
+            if (snap.hasMoreHistory !== undefined || snap.nextHistoryCursor !== null) {
+              setHasMoreHistory(Boolean(snap.hasMoreHistory))
+              setNextCursor(snap.nextHistoryCursor ?? null)
             }
             return
+          }
+          if (event.item.kind === 'event' && event.item.message) {
+            const msg = normalizePeerRelayMessage(event.item.message)
+            setMessages((prev) =>
+              prev.some((m) => m.id === msg.id)
+                ? prev.map((m) => (m.id === msg.id ? msg : m))
+                : [...prev, msg],
+            )
           }
           if (event.item.kind === 'event' && event.item.error) {
             setStreamPhase('error')
             setErrorMessage(event.item.error)
             return
+          }
+          if (event.item.kind === 'status_changed' && event.item.error) {
+            setStreamPhase('error')
+            setErrorMessage(event.item.error)
           }
           const entry = summarizeStreamPayload(event, localSeq)
           if (entry) {

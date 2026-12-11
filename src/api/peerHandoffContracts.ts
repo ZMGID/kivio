@@ -102,6 +102,7 @@ export interface PeerRelayThreadMessage {
   role: 'user' | 'assistant' | 'system' | 'tool' | string
   content: string
   createdAt?: number | string
+  timestamp?: number | string
   status?: string
   toolName?: string
   toolCallId?: string
@@ -118,25 +119,76 @@ export interface PeerRelayThreadSnapshot {
   messages: PeerRelayThreadMessage[]
   hasMoreHistory?: boolean
   nextHistoryCursor?: string | null
+  historyCursor?: string | null
 }
+
+export type PeerThreadStreamItem =
+  | { kind: 'snapshot'; snapshot: PeerRelayThreadSnapshot }
+  | {
+      kind: 'event'
+      eventType?: string
+      sequence?: number
+      message?: PeerRelayThreadMessage
+      delta?: { messageId: string; offset?: number; chunk: string; done?: boolean }
+      status?: string
+      error?: string
+    }
+  | {
+      kind: 'delta'
+      threadId?: string
+      messageId?: string
+      channel?: string
+      delta: string
+      seq: number
+    }
+  | {
+      kind: 'tool_update'
+      threadId?: string
+      messageId?: string
+      tool: unknown
+      seq: number
+    }
+  | {
+      kind: 'status_changed'
+      threadId?: string
+      status: string
+      response?: string | null
+      error?: string | null
+      seq: number
+    }
+  | {
+      kind: 'protocol_event'
+      threadId?: string
+      event: unknown
+      seq: number
+    }
+  | { kind: 'heartbeat'; serverTimeMs?: number }
+  | { kind: 'closed'; reason?: string }
 
 export interface PeerThreadStreamEventPayload {
   subscriptionId: string
   environmentId: string
   threadId: string
-  item:
-    | { kind: 'snapshot'; snapshot: PeerRelayThreadSnapshot }
-    | {
-        kind: 'event'
-        eventType?: string
-        sequence?: number
-        message?: PeerRelayThreadMessage
-        delta?: { messageId: string; offset?: number; chunk: string; done?: boolean }
-        status?: string
-        error?: string
-      }
-    | { kind: 'heartbeat'; serverTimeMs?: number }
-    | { kind: 'closed'; reason?: string }
+  item: PeerThreadStreamItem
+}
+
+export function normalizePeerRelayMessage(msg: PeerRelayThreadMessage): PeerRelayThreadMessage {
+  return {
+    ...msg,
+    createdAt: msg.createdAt ?? msg.timestamp,
+  }
+}
+
+export function normalizePeerRelaySnapshot(
+  snapshot: PeerRelayThreadSnapshot,
+): PeerRelayThreadSnapshot {
+  return {
+    ...snapshot,
+    messages: Array.isArray(snapshot.messages)
+      ? snapshot.messages.map(normalizePeerRelayMessage)
+      : [],
+    nextHistoryCursor: snapshot.nextHistoryCursor ?? snapshot.historyCursor ?? null,
+  }
 }
 
 export interface PeerHandoffProjectChoice {
@@ -255,32 +307,39 @@ export const peerLinksApi = {
 }
 
 export const peerThreadRelayApi = {
-  subscribe: (input: { subscriptionId?: string; environmentId: string; threadId: string }) =>
-    invoke<{ subscriptionId: string; label: string; snapshot: PeerRelayThreadSnapshot }>(
-      'kivio_peer_thread_relay',
-      {
-        action: {
-          action: 'subscribe',
-          ...(input.subscriptionId ? { subscriptionId: input.subscriptionId } : {}),
-          environmentId: input.environmentId,
-          threadId: input.threadId,
-        },
+  subscribe: async (input: { subscriptionId?: string; environmentId: string; threadId: string }) => {
+    const raw = await invoke<{
+      subscriptionId: string
+      label: string
+      snapshot: PeerRelayThreadSnapshot
+    }>('kivio_peer_thread_relay', {
+      action: {
+        action: 'subscribe',
+        ...(input.subscriptionId ? { subscriptionId: input.subscriptionId } : {}),
+        environmentId: input.environmentId,
+        threadId: input.threadId,
       },
-    ),
+    })
+    return {
+      ...raw,
+      snapshot: raw.snapshot ? normalizePeerRelaySnapshot(raw.snapshot) : raw.snapshot,
+    }
+  },
   unsubscribe: (subscriptionId: string) =>
     invoke<{ stopped: boolean }>('kivio_peer_thread_relay', {
       action: { action: 'unsubscribe', subscriptionId },
     }),
-  history: (input: {
+  history: async (input: {
     environmentId: string
     threadId: string
     cursor?: string | null
     limit?: number
-  }) =>
-    invoke<{
+  }) => {
+    const page = await invoke<{
       threadId: string
       messages: PeerRelayThreadMessage[]
-      nextCursor: string | null
+      nextCursor?: string | null
+      historyCursor?: string | null
       hasMore: boolean
     }>('kivio_peer_thread_relay', {
       action: {
@@ -290,7 +349,14 @@ export const peerThreadRelayApi = {
         ...(input.cursor ? { cursor: input.cursor } : {}),
         ...(input.limit !== undefined ? { limit: input.limit } : {}),
       },
-    }),
+    })
+    return {
+      threadId: page.threadId,
+      messages: Array.isArray(page.messages) ? page.messages.map(normalizePeerRelayMessage) : [],
+      nextCursor: page.nextCursor ?? page.historyCursor ?? null,
+      hasMore: Boolean(page.hasMore),
+    }
+  },
   item: (input: { environmentId: string; threadId: string; itemId: string }) =>
     invoke<{
       threadId: string
