@@ -864,11 +864,17 @@ function acpDiffBlocksToPatch(blocks: unknown[]): { diff: string; files: FileMut
       const oldText = stringValue(block.oldText ?? block.old_text)
       const newText = stringValue(block.newText ?? block.new_text)
       if (oldText || newText) {
-        const header = path ? `--- a/${path}\n+++ b/${path}\n@@ @@\n` : '@@ @@\n'
+        const cleanPath = path.replace(/\\/g, '/')
+        const header = cleanPath
+          ? `diff --git a/${cleanPath} b/${cleanPath}\n--- a/${cleanPath}\n+++ b/${cleanPath}\n@@ @@\n`
+          : '@@ @@\n'
         const removed = oldText ? oldText.split('\n').map((line) => `-${line}`).join('\n') : ''
         const added = newText ? newText.split('\n').map((line) => `+${line}`).join('\n') : ''
         blockDiff = `${header}${[removed, added].filter(Boolean).join('\n')}`
       }
+    } else if (path && !blockDiff.includes('diff --git ')) {
+      const cleanPath = path.replace(/\\/g, '/')
+      blockDiff = `diff --git a/${cleanPath} b/${cleanPath}\n${blockDiff}`
     }
     if (blockDiff) {
       chunks.push(blockDiff)
@@ -1002,8 +1008,6 @@ function structuredFileMutation(toolCall: ToolCallRecord): FileMutationStructure
   const resolvedPath = firstString(
     structured?.resolvedPath,
     structured?.resolved_path,
-    structured?.filePath,
-    structured?.file_path,
   ) || null
 
   const hasMutationShape = Boolean(
@@ -1021,6 +1025,10 @@ function structuredFileMutation(toolCall: ToolCallRecord): FileMutationStructure
   )
   if (!hasMutationShape) return null
 
+  const effectiveResolvedPath = resolvedPath
+    || firstString(structured?.filePath, structured?.file_path)
+    || null
+
   const operation = typeof structured?.operation === 'string' ? structured.operation : rawName
   const hasExplicitCounts = typeof structured?.additions === 'number' || typeof structured?.removals === 'number'
   let additions = numberValue(structured?.additions)
@@ -1037,12 +1045,14 @@ function structuredFileMutation(toolCall: ToolCallRecord): FileMutationStructure
   }
 
   return {
-    ok: typeof structured?.ok === 'boolean' ? structured.ok : true,
+    ok: typeof structured?.ok === 'boolean'
+      ? structured.ok
+      : normalizeToolCallStatus(toolCall.status) !== 'error',
     operation,
     targetTouched: typeof structured?.targetTouched === 'boolean' ? structured.targetTouched : undefined,
     target_touched: typeof structured?.target_touched === 'boolean' ? structured.target_touched : undefined,
-    resolvedPath,
-    resolved_path: resolvedPath,
+    resolvedPath: effectiveResolvedPath,
+    resolved_path: effectiveResolvedPath,
     files,
     bytesWritten: numberValue(structured?.bytesWritten),
     bytes_written: numberValue(structured?.bytes_written),
@@ -1544,17 +1554,20 @@ interface ReadFileView {
   content: string
   /** 后端 ReadFileResult.warnings：续读通知（`[Showing lines … Use offset=N to continue.]`）。 */
   notices: string[]
+  omitLineNumbers?: boolean
 }
 
-function unwrapOpenCodeReadXml(raw: string): ReadFileView | null {
-  const match = /^\s*<path>[\s\S]*?<\/path>\s*<type>\s*(file|directory)\s*<\/type>\s*<(content|entries)>([\s\S]*?)<\/\2>([\s\S]*)$/i.exec(raw)
+function unwrapOpenCodeReadXml(raw: string, startLine = 1): ReadFileView | null {
+  const match = /^\s*<path>[\s\S]*?<\/path>\s*<type>\s*(file|directory)\s*<\/type>\s*<(content|entries)>([\s\S]*?)(?:<\/\2>([\s\S]*))?$/i.exec(raw)
   if (!match) return null
+  const isDir = match[1].toLowerCase() === 'directory' || match[2].toLowerCase() === 'entries'
   const body = match[3].replace(/^\n/, '').replace(/\n$/, '')
-  const trailing = match[4].trim()
+  const trailing = (match[4] ?? '').trim()
   return {
-    startLine: 1,
+    startLine: Math.max(1, startLine),
     content: body,
     notices: trailing ? [trailing] : [],
+    omitLineNumbers: isDir,
   }
 }
 
@@ -1572,7 +1585,9 @@ function structuredReadFile(toolCall: ToolCallRecord): ReadFileView | null {
   }
   const rawText = toolCall.result_preview ?? toolCall.resultPreview ?? (typeof toolCall.result === 'string' ? toolCall.result : '')
   if (typeof rawText === 'string' && rawText.includes('<path>') && rawText.includes('<type>')) {
-    return unwrapOpenCodeReadXml(rawText)
+    const args = parsedArguments(toolCall)
+    const offset = typeof args?.offset === 'number' && args.offset >= 1 ? Math.floor(args.offset) : 1
+    return unwrapOpenCodeReadXml(rawText, offset)
   }
   return null
 }
@@ -1589,7 +1604,7 @@ function formatReadFilePreview(t: I18n, view: ReadFileView): string {
   const parts = shown.map((line, index) => {
     const body =
       line.length > READ_PREVIEW_MAX_LINE_CHARS ? `${line.slice(0, READ_PREVIEW_MAX_LINE_CHARS)}…` : line
-    return `${start + index}  ${body}`
+    return view.omitLineNumbers ? body : `${start + index}  ${body}`
   })
   const hidden = lines.length - shown.length
   if (hidden > 0) parts.push(fill(t.toolCardMoreLines, 'n', hidden))

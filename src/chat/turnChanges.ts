@@ -608,6 +608,13 @@ function collectPathsFromMap(map: Record<string, unknown>, out: Set<string>): vo
       collectPathsFromMap(obj, out)
     }
   }
+  if (Array.isArray(map.diffBlocks)) {
+    for (const block of map.diffBlocks) {
+      const obj = asObject(block)
+      if (!obj) continue
+      collectPathsFromMap(obj, out)
+    }
+  }
   for (const key of ['patch', 'input', 'diff']) {
     const patch = asString(map[key])
     if (!patch || (!patch.includes('*** ') && !patch.includes('+++ b/'))) continue
@@ -659,8 +666,9 @@ function classifyTurnToolScope(toolCalls: readonly ToolCallRecord[]): TurnToolSc
       && !asObject(structured.toolDraft)
       && (
         Array.isArray(structured.files)
-        || ((typeof structured.additions === 'number' || typeof structured.removals === 'number')
-          && firstNonEmptyString(structured.resolvedPath, structured.resolved_path, structured.path))
+        || Array.isArray(structured.diffBlocks)
+        || ((typeof structured.additions === 'number' || typeof structured.removals === 'number' || typeof structured.diff === 'string')
+          && firstNonEmptyString(structured.resolvedPath, structured.resolved_path, structured.path, structured.filePath, structured.file_path))
       ),
     )
 
@@ -696,6 +704,17 @@ function classifyTurnToolScope(toolCalls: readonly ToolCallRecord[]): TurnToolSc
 // ---------------------------------------------------------------------------
 // Tool-Call Patch Synthesis Fallback (non-Git directories & historical turns)
 // ---------------------------------------------------------------------------
+
+function countUnifiedDiffLines(diff: string): { additions: number; deletions: number } {
+  let additions = 0
+  let deletions = 0
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue
+    if (line.startsWith('+')) additions += 1
+    else if (line.startsWith('-')) deletions += 1
+  }
+  return { additions, deletions }
+}
 
 function ensureUnifiedDiffHeader(path: string, status: TurnFileStatus, diff: string): string {
   const clean = diff.replace(/\\\\\?\\/g, '').trim()
@@ -779,17 +798,52 @@ function extractToolFileDeltas(toolCall: ToolCallRecord): RawFileDelta[] {
       }
       if (out.length > 0) return out
     }
-    const singlePath = cleanDisplayPath(firstNonEmptyString(structured.resolvedPath, structured.resolved_path, structured.path))
-    if (singlePath && (typeof structured.additions === 'number' || typeof structured.removals === 'number' || typeof structured.diff === 'string')) {
+    if (Array.isArray(structured.diffBlocks) && structured.diffBlocks.length > 0) {
+      const out: RawFileDelta[] = []
+      for (const item of structured.diffBlocks) {
+        const block = asObject(item)
+        if (!block || (block.type && block.type !== 'diff')) continue
+        const blockPath = cleanDisplayPath(firstNonEmptyString(block.path, block.filePath))
+        if (!blockPath) continue
+        const explicitPatch = firstNonEmptyString(block.patch, block.diff)
+        if (explicitPatch) {
+          const counts = countUnifiedDiffLines(explicitPatch)
+          out.push({
+            path: blockPath,
+            status: 'M',
+            additions: counts.additions,
+            deletions: counts.deletions,
+            patch: ensureUnifiedDiffHeader(blockPath, 'M', explicitPatch),
+          })
+        } else {
+          const oldText = asString(block.oldText ?? block.old_text)
+          const newText = asString(block.newText ?? block.new_text)
+          const built = synthesizePairPatch(blockPath, 'M', [{ oldText, newText }])
+          out.push({ path: blockPath, status: 'M', ...built })
+        }
+      }
+      if (out.length > 0) return out
+    }
+    const singlePath = cleanDisplayPath(firstNonEmptyString(
+      structured.resolvedPath,
+      structured.resolved_path,
+      structured.filePath,
+      structured.file_path,
+      structured.path,
+    ))
+    const singleDiff = firstNonEmptyString(structured.diff, structured.patch)
+    if (singlePath && (typeof structured.additions === 'number' || typeof structured.removals === 'number' || Boolean(singleDiff))) {
       const op = asString(structured.operation)
       if (op === 'noop') return []
       const status = normalizeStatus(op)
+      const hasCounts = typeof structured.additions === 'number' || typeof structured.removals === 'number'
+      const diffCounts = !hasCounts && singleDiff ? countUnifiedDiffLines(singleDiff) : null
       return [{
         path: singlePath,
         status,
-        additions: asNumber(structured.additions),
-        deletions: asNumber(structured.removals),
-        patch: ensureUnifiedDiffHeader(singlePath, status, asString(structured.diff)),
+        additions: hasCounts ? asNumber(structured.additions) : (diffCounts?.additions ?? 0),
+        deletions: hasCounts ? asNumber(structured.removals) : (diffCounts?.deletions ?? 0),
+        patch: ensureUnifiedDiffHeader(singlePath, status, singleDiff),
       }]
     }
   }
@@ -839,16 +893,16 @@ function extractToolFileDeltas(toolCall: ToolCallRecord): RawFileDelta[] {
       .map(asObject)
       .filter((item): item is Record<string, unknown> => Boolean(item))
       .map((item) => ({
-        oldText: asString(item.old_string ?? item.oldText ?? item.TargetContent ?? item.Target),
-        newText: asString(item.new_string ?? item.newText ?? item.ReplacementContent ?? item.Replacement),
+        oldText: asString(item.old_string ?? item.oldString ?? item.oldText ?? item.old_text ?? item.TargetContent ?? item.Target),
+        newText: asString(item.new_string ?? item.newString ?? item.newText ?? item.new_text ?? item.ReplacementContent ?? item.Replacement),
       }))
       .filter((pair) => pair.oldText || pair.newText)
     const built = synthesizePairPatch(path, 'M', pairs)
     return [{ path, status: 'M', ...built }]
   }
 
-  const oldText = asString(args?.old_string ?? args?.old_str ?? args?.TargetContent ?? args?.Target)
-  const newText = asString(args?.new_string ?? args?.new_str ?? args?.ReplacementContent ?? args?.Replacement)
+  const oldText = asString(args?.old_string ?? args?.oldString ?? args?.oldText ?? args?.old_str ?? args?.TargetContent ?? args?.Target)
+  const newText = asString(args?.new_string ?? args?.newString ?? args?.newText ?? args?.new_str ?? args?.ReplacementContent ?? args?.Replacement ?? args?.new_source)
   if (oldText || newText) {
     const built = synthesizePairPatch(path, 'M', [{ oldText, newText }])
     return [{ path, status: 'M', ...built }]

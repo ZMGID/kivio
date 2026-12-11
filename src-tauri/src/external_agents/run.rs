@@ -3279,6 +3279,11 @@ fn accepts_prompt_attachments(
         return true;
     }
     match protocol {
+        StreamFormat::ClaudeStreamJson => {
+            !prompt.split_whitespace().next().is_some_and(|command| {
+                command.eq_ignore_ascii_case("/compact") || command.eq_ignore_ascii_case("/clear")
+            })
+        }
         StreamFormat::AntigravityAcp => {
             super::antigravity_slash::command_name(prompt) != Some("compact")
                 && super::antigravity_slash::local_command(prompt, commands).is_none()
@@ -5853,15 +5858,6 @@ fn apply_unified_event(
                         &result_content,
                         is_error,
                     );
-                    if record
-                        .structured_content
-                        .as_ref()
-                        .is_some_and(|value| value["type"] == "html_render")
-                    {
-                        if let Some(structured) = structured_content.as_ref() {
-                            merge_external_structured_result(record, structured);
-                        }
-                    }
                     if !is_error {
                         preserve_kivio_mcp_result(record, &result_content, structured_content);
                         restore_bot_send_receipt(app, conversation_id, record);
@@ -6446,6 +6442,13 @@ fn merge_external_result_fields(
 }
 
 fn merge_external_structured_result(record: &mut ToolCallRecord, result: &serde_json::Value) {
+    if record
+        .structured_content
+        .as_ref()
+        .is_some_and(|value| value["type"] == "html_render")
+    {
+        return;
+    }
     const RENDERED_FIELDS: &[&str] = &[
         "exitCode",
         "exit_code",
@@ -6785,7 +6788,13 @@ fn apply_external_tool_result(
     is_error: bool,
     now: i64,
 ) {
-    if !is_error {
+    let cancelled = record.structured_content.as_ref().is_some_and(|value| {
+        matches!(
+            value["status"].as_str(),
+            Some("declined" | "interrupted" | "cancelled" | "canceled")
+        ) || value["interrupted"].as_bool() == Some(true)
+    });
+    if !is_error && !cancelled {
         let dsh_task_id = crate::external_agents::session::dsh_jsonrpc::subagent_launch_task_id(
             &record.name,
             result_content,
@@ -6810,6 +6819,8 @@ fn apply_external_tool_result(
     }
     record.status = if is_error {
         ToolCallStatus::Error
+    } else if cancelled {
+        ToolCallStatus::Cancelled
     } else {
         ToolCallStatus::Success
     };
@@ -7679,6 +7690,69 @@ mod tests {
                 .get("kivioMcpResult");
             assert_eq!(saved, expected.then_some(&result));
         }
+    }
+
+    #[test]
+    fn declined_or_interrupted_external_tools_are_cancelled() {
+        let mut parser = crate::external_agents::stream::claude::ClaudeStreamState::default();
+        let mut events = Vec::new();
+        parser.handle_value(&serde_json::json!({
+            "type":"user",
+            "message":{"content":[
+                {"type":"tool_result","tool_use_id":"rejected","content":"Edit did not run","is_error":true},
+                {"type":"tool_result","tool_use_id":"stopped","content":"Edit stopped","is_error":true}
+            ]},
+            "tool_result_meta":[
+                {"tool_use_id":"stopped","non_execution_kind":"interrupted"},
+                {"id":"rejected","non_execution_kind":"user-rejected"}
+            ],
+        }), &mut |event| events.push(event));
+        assert_eq!(events.len(), 2);
+        for event in events {
+            let UnifiedAgentEvent::ToolResult {
+                content,
+                structured_content,
+                is_error,
+                ..
+            } = event
+            else {
+                panic!("expected a tool result");
+            };
+            let mut record = render_test_record("Edit", serde_json::json!({}));
+            merge_external_structured_result(
+                &mut record,
+                &structured_content.expect("non-execution status"),
+            );
+            apply_external_tool_result(&mut record, &content, is_error, 3);
+            assert_eq!(record.status, ToolCallStatus::Cancelled);
+        }
+        for structured in [
+            serde_json::json!({"status":"declined"}),
+            serde_json::json!({"status":"interrupted"}),
+            serde_json::json!({"status":"cancelled"}),
+            serde_json::json!({"status":"canceled"}),
+            serde_json::json!({"interrupted":true}),
+        ] {
+            let mut record = render_test_record("Edit", serde_json::json!({}));
+            merge_external_structured_result(&mut record, &structured);
+            apply_external_tool_result(&mut record, "Tool did not run", false, 3);
+            assert_eq!(record.status, ToolCallStatus::Cancelled);
+            assert_eq!(record.completed_at, Some(3));
+        }
+    }
+
+    #[test]
+    fn external_result_metadata_preserves_an_existing_html_render() {
+        let mut record = render_test_record("html_render", serde_json::json!({}));
+        let render = serde_json::json!({"type":"html_render","attachmentId":"render"});
+        record.structured_content = Some(render.clone());
+        merge_external_structured_result(
+            &mut record,
+            &serde_json::json!({
+                "type":"tool_result","status":"completed","attachmentId":"different"
+            }),
+        );
+        assert_eq!(record.structured_content, Some(render));
     }
 
     #[test]
@@ -10548,6 +10622,11 @@ mod tests {
 
     #[test]
     fn skill_slash_preserves_attachments_on_fresh_and_reused_turns() {
+        assert!(accepts_prompt_attachments(
+            StreamFormat::ClaudeStreamJson,
+            "/review",
+            &[]
+        ));
         assert!(accepts_prompt_attachments(
             StreamFormat::AntigravityAcp,
             "/swarm inspect",

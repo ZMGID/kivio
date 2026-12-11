@@ -567,7 +567,11 @@ fn map_codex_notification(
             }
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-            if let Some(delta) = json_str(params, "delta").filter(|delta| !delta.is_empty()) {
+            if let Some(delta) = params
+                .get("delta")
+                .and_then(Value::as_str)
+                .filter(|delta| !delta.is_empty())
+            {
                 turn_state.retry_started = None;
                 let summary = method == "item/reasoning/summaryTextDelta";
                 let index = params[if summary {
@@ -596,10 +600,13 @@ fn map_codex_notification(
             }
         }
         "item/plan/delta" => {
-            if let (Some(id), Some(delta)) = (json_str(params, "itemId"), json_str(params, "delta"))
-            {
+            let delta = params
+                .get("delta")
+                .and_then(Value::as_str)
+                .filter(|delta| !delta.is_empty());
+            if let (Some(id), Some(delta)) = (json_str(params, "itemId"), delta) {
                 let id = format!("codex-plan-{id}");
-                if !delta.is_empty() && !emitted_tools.contains(&id) {
+                if !emitted_tools.contains(&id) {
                     turn_state.retry_started = None;
                     sink(UnifiedAgentEvent::TextItemDelta {
                         id,
@@ -610,6 +617,7 @@ fn map_codex_notification(
             }
         }
         "item/commandExecution/outputDelta" => {
+            turn_state.retry_started = None;
             if let (Some(id), Some(delta)) = (json_str(params, "itemId"), json_str(params, "delta"))
             {
                 let output = turn_state.command_output.entry(id.to_string()).or_default();
@@ -624,6 +632,7 @@ fn map_codex_notification(
             }
         }
         "item/started" => {
+            turn_state.retry_started = None;
             if let Some(item) = params.get("item").and_then(|v| v.as_object()) {
                 if let Some(id) = map_str(item, "id") {
                     if map_str(item, "type") == Some("fileChange") {
@@ -778,7 +787,10 @@ fn map_codex_notification(
                 });
             }
         }
-        "turn/plan/updated" => emit_plan_update(params, sink),
+        "turn/plan/updated" => {
+            turn_state.retry_started = None;
+            emit_plan_update(params, sink);
+        }
         "model/safetyBuffering/updated" => {
             if params.get("showBufferingUi").and_then(Value::as_bool) == Some(true) {
                 sink(UnifiedAgentEvent::StatusNote {
@@ -1532,7 +1544,11 @@ fn emit_thread_item(
             let Some(id) = item_id(item).map(|id| format!("codex-plan-{id}")) else {
                 return;
             };
-            if let Some(text) = map_str(item, "text").filter(|text| !text.trim().is_empty()) {
+            if let Some(text) = item
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
                 if emitted_tools.insert(id.clone()) {
                     sink(UnifiedAgentEvent::TextItemCompleted {
                         id,
@@ -2663,7 +2679,6 @@ impl CodexAppServerSession {
                     .last()
                     .and_then(|raw| normalize_codex_effort(Some(raw.trim_matches('"'))))
                 {
-                    params["reasoningEffort"] = json!(effort);
                     params["config"]["model_reasoning_effort"] = json!(effort);
                 }
             }
@@ -3039,7 +3054,6 @@ impl CodexAppServerSession {
             params["model"] = json!(model);
         }
         if let Some(effort) = effort {
-            params["reasoningEffort"] = json!(effort);
             params["config"]["model_reasoning_effort"] = json!(effort);
         }
         let resumed = self
@@ -3648,6 +3662,12 @@ impl CodexAppServerSession {
                         params["changes"] = changes.clone();
                     }
                 }
+                if is_codex_tool_approval(method)
+                    || is_codex_elicitation(method)
+                    || method == "item/tool/requestUserInput"
+                {
+                    turn_state.retry_started = None;
+                }
                 queue_codex_server_request(
                     &mut self.stdin,
                     method,
@@ -4026,9 +4046,17 @@ async fn queue_codex_server_request(
         return write_rpc_result(stdin, id, json!({"action": "cancel", "content": null})).await;
     }
     if approval_form && crate::app_mcp::is_granted_kivio_mcp_approval_params(params, kivio_tools) {
-        return write_rpc_result(stdin, id, json!({ "action": "accept", "content": {} })).await;
+        let mut result = json!({"action":"accept","content":{}});
+        super::fill_mcp_tool_approval_result(&mut result, params, false);
+        return write_rpc_result(stdin, id, result).await;
     }
-    if approval && !asks_for_approval {
+    let requires_manual_approval = params.get("networkApprovalContext").is_some()
+        || params
+            .get("proposedNetworkPolicyAmendments")
+            .and_then(Value::as_array)
+            .is_some_and(|amendments| !amendments.is_empty())
+        || params.get("kind").and_then(Value::as_str) == Some("humanCommand");
+    if approval && !asks_for_approval && !requires_manual_approval {
         return write_rpc_result(stdin, id, approval_response(method, params, true).unwrap()).await;
     }
     if !interaction && !approval {
@@ -4044,7 +4072,9 @@ async fn queue_codex_server_request(
         return Ok(());
     }
     let ask = if approval {
-        approval_ask_from_params(method, id, params)
+        let mut ask = approval_ask_from_params(method, id, params);
+        ask.requires_manual_approval = requires_manual_approval;
+        ask
     } else {
         ApprovalAsk {
             interaction_id: uuid::Uuid::new_v4().to_string(),
@@ -4126,26 +4156,7 @@ async fn answer_pending_codex_request(
             }
         });
         if elicitation && super::is_mcp_tool_approval_form(&request.id, &request.params) {
-            let field = if request
-                .params
-                .pointer("/requestedSchema/properties/remember")
-                .is_some()
-            {
-                "remember"
-            } else {
-                "persist"
-            };
-            if request
-                .params
-                .pointer("/requestedSchema/properties")
-                .and_then(Value::as_object)
-                .is_some_and(|fields| fields.contains_key(field))
-            {
-                payload["content"][field] = json!(always);
-            }
-            if always {
-                payload["_meta"]["persist"] = json!(true);
-            }
+            super::fill_mcp_tool_approval_result(&mut payload, &request.params, always);
         }
         return write_rpc_result(stdin, &request.id, payload).await;
     }
@@ -5595,7 +5606,10 @@ mod tests {
 
         let empty_kivio = HashSet::new();
         let granted_kivio = HashSet::from(["delegate_task".to_string()]);
-        params["requestedSchema"]["properties"] = json!({"remember":{"type":"boolean"}});
+        params["requestedSchema"]["properties"] =
+            json!({"remember":{"type":"boolean"},"persist":{"type":"boolean"}});
+        params["requestedSchema"]["required"] = json!(["remember", "persist"]);
+        params["_meta"]["persist"] = json!("always");
         queue_codex_server_request(
             &mut writer,
             method,
@@ -5627,9 +5641,8 @@ mod tests {
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(
             reply["result"],
-            json!({"action":"accept","content":{"remember":true},"_meta":{"persist":true}})
+            json!({"action":"accept","content":{"remember":true,"persist":true},"_meta":{"persist":"always"}})
         );
-        params["requestedSchema"]["properties"] = json!({});
         // Uninjected session (`empty_kivio`) must NOT auto-accept even if serverName says Kivio-server.
         let mut kivio_params = params.clone();
         kivio_params["serverName"] = json!("Kivio-server");
@@ -5667,7 +5680,10 @@ mod tests {
         .unwrap();
         let reply: Value =
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(reply["result"], json!({"action":"accept","content":{}}));
+        assert_eq!(
+            reply["result"],
+            json!({"action":"accept","content":{"remember":false,"persist":false}})
+        );
         assert!(asks.try_recv().is_err());
         assert!(pending.is_empty());
 
@@ -5687,6 +5703,39 @@ mod tests {
         let ask = asks.try_recv().unwrap();
         assert!(ask.requires_user_interaction);
         assert!(pending.contains_key(&ask.interaction_id));
+    }
+
+    #[tokio::test]
+    async fn full_access_still_waits_for_network_and_human_command_approvals() {
+        let (mut writer, _reader) = tokio::io::duplex(4096);
+        let (requests, mut asks) = mpsc::channel(1);
+        let (_decisions, replies) = mpsc::channel(1);
+        let mut bridge = ApprovalBridge {
+            requests,
+            decisions: replies,
+        };
+        let mut pending = HashMap::new();
+        for params in [
+            json!({"networkApprovalContext":{"host":"example.test"}}),
+            json!({"proposedNetworkPolicyAmendments":[{"host":"example.test","action":"allow"}]}),
+            json!({"kind":"humanCommand"}),
+        ] {
+            queue_codex_server_request(
+                &mut writer,
+                "item/commandExecution/requestApproval",
+                &json!(1),
+                &params,
+                Some(&mut bridge),
+                &mut pending,
+                false,
+                &HashSet::new(),
+            )
+            .await
+            .unwrap();
+            let ask = asks.try_recv().expect("manual approval");
+            assert!(ask.requires_manual_approval);
+            assert!(pending.remove(&ask.interaction_id).is_some());
+        }
     }
 
     #[test]
@@ -7159,6 +7208,58 @@ mod tests {
             events.first(),
             Some(UnifiedAgentEvent::TextItemDelta { id, delta, .. }) if id == "i" && delta == "hi"
         ));
+    }
+
+    #[test]
+    fn reasoning_and_plan_deltas_preserve_whitespace_through_completion() {
+        for (method, kind, snapshot_key) in [
+            ("item/reasoning/summaryTextDelta", "reasoning", "summary"),
+            ("item/reasoning/textDelta", "reasoning", "content"),
+            ("item/plan/delta", "plan", "text"),
+        ] {
+            let mut tools = HashSet::new();
+            let mut state = CodexTurnState::default();
+            let mut events = Vec::new();
+            let mut sink = |event| events.push(event);
+            for delta in ["I", " will", " check\n", "\n"] {
+                map_codex_notification(
+                    method,
+                    &json!({"itemId":"i","delta":delta}),
+                    &mut tools,
+                    &mut state,
+                    &mut sink,
+                );
+            }
+            let text = "I will check\n\nDone\n";
+            let mut item = json!({"id":"i","type":kind});
+            item[snapshot_key] = if kind == "plan" {
+                json!(text)
+            } else {
+                json!([text])
+            };
+            map_codex_notification(
+                "item/completed",
+                &json!({"item":item}),
+                &mut tools,
+                &mut state,
+                &mut sink,
+            );
+            let deltas: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    UnifiedAgentEvent::ThinkingDelta { delta }
+                    | UnifiedAgentEvent::TextItemDelta { delta, .. } => Some(delta.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if kind == "plan" {
+                assert_eq!(deltas, ["I", " will", " check\n", "\n"]);
+                assert!(events.iter().any(|event| matches!(event,
+                    UnifiedAgentEvent::TextItemCompleted { text: completed, .. } if completed == text)));
+            } else {
+                assert_eq!(deltas, ["I", " will", " check\n", "\n", "Done\n"]);
+            }
+        }
     }
 
     #[test]

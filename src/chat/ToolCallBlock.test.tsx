@@ -2499,5 +2499,67 @@ describe('ToolCallBlock', () => {
       expect(screen.getByText('Send message')).toBeVisible()
       expect(screen.getByText(/reviewer · Check auth diff/)).toBeVisible()
     })
+
+    it('keeps Claude Write/failed Edit arg-diff fallback and unwraps truncated OpenCode read XML cleanly', () => {
+      // 1. Failed Claude Edit whose structured_content is only raw ToolUse input `{ file_path }`
+      //    must NOT be treated as an applied structuredFileMutation.
+      const { unmount: unmountFailed } = render(
+        <LangContext.Provider value="zh">
+          <ToolCallBlock
+            defaultOpen
+            toolCall={buildToolCall({
+              toolName: 'Edit',
+              source: 'external_cli',
+              status: 'error',
+              arguments: { file_path: '/repo/src/a.ts', old_string: 'old()', new_string: 'new()' },
+              structured_content: { file_path: '/repo/src/a.ts', old_string: 'old()', new_string: 'new()' },
+              error: 'old_string not found',
+            })}
+          />
+        </LangContext.Provider>,
+      )
+      expect(screen.queryByText(/已应用/)).not.toBeInTheDocument()
+      expect(screen.getByText(/old_string not found/)).toBeVisible()
+      unmountFailed()
+
+      // 2. Truncated OpenCode read XML (closing </content> cut off at 800 chars) still strips XML tags
+      const { unmount: unmountTrunc } = render(
+        <ToolCallBlock
+          defaultOpen
+          toolCall={buildToolCall({
+            toolName: 'read',
+            source: 'external_cli',
+            status: 'completed',
+            arguments: { filePath: '/repo/src/big.ts', offset: 10 },
+            result_preview: '<path>/repo/src/big.ts</path>\n<type>file</type>\n<content>const a = 1\nconst b = 2…',
+          })}
+        />,
+      )
+      expect(screen.queryByText(/<path>/)).not.toBeInTheDocument()
+      expect(screen.getByText(/10\s+const a = 1/)).toBeVisible()
+      unmountTrunc()
+
+      // 3. Multi-file ACP diffBlocks render separate files cleanly
+      render(
+        <ToolCallBlock
+          defaultOpen
+          toolCall={buildToolCall({
+            toolName: 'edit_file',
+            source: 'external_cli',
+            status: 'completed',
+            structured_content: {
+              sessionUpdate: 'tool_call_update',
+              kind: 'edit',
+              diffBlocks: [
+                { type: 'diff', path: 'src/a.ts', oldText: 'a1', newText: 'a2' },
+                { type: 'diff', path: 'src/b.ts', oldText: 'b1', newText: 'b2\nb3' },
+              ],
+            },
+          })}
+        />,
+      )
+      expect(screen.getAllByText('+3')[0]).toBeVisible()
+      expect(screen.getAllByText('-2')[0]).toBeVisible()
+    })
   })
 })

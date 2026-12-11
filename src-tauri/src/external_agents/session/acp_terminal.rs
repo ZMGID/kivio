@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::external_agents::spawn::AgentChild;
 
 const MAX_LIVE_TERMINALS: usize = 16;
+const MAX_UNRELEASED_TERMINALS: usize = 64;
 const MAX_RETAINED_TERMINALS: usize = 32;
 const MAX_RETAINED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT_BYTE_LIMIT: usize = 8 * 1024 * 1024;
@@ -191,7 +192,14 @@ impl AcpTerminalHost {
     }
 
     fn create(&mut self, params: &Value) -> TerminalReply {
-        if self.terminals.len() >= MAX_LIVE_TERMINALS {
+        if self.terminals.len() >= MAX_UNRELEASED_TERMINALS
+            || self
+                .terminals
+                .values()
+                .filter(|term| term.exit.is_none())
+                .count()
+                >= MAX_LIVE_TERMINALS
+        {
             return TerminalReply::Error {
                 code: -32603,
                 message: "Too many ACP terminals. Release an existing terminal and retry."
@@ -367,6 +375,7 @@ impl AcpTerminalHost {
             }
             self.retain_output(terminal_id, snapshot_output(&term.output).0);
             self.abort_waits(terminal_id, "terminal released");
+            return TerminalReply::Result(json!({}));
         }
         let Some(exit) = exit else {
             return TerminalReply::Error {
@@ -374,10 +383,8 @@ impl AcpTerminalHost {
                 message: "Timed out stopping terminal".to_owned(),
             };
         };
-        if !release {
-            let replies = self.on_exit(terminal_id.to_string(), exit);
-            self.completed_waits.extend(replies);
-        }
+        let replies = self.on_exit(terminal_id.to_string(), exit);
+        self.completed_waits.extend(replies);
         TerminalReply::Result(json!({}))
     }
 

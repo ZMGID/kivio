@@ -622,12 +622,23 @@ export function externalBackgroundWaitLabel(toolCall: ToolCallRecord): { kind: '
   if (canonical === 'bash' || canonical === 'run_command' || canonical === 'shell' || canonical === 'powershell' || canonical === 'monitor' || canonical === 'sleep' || canonical === 'schedule_wakeup') {
     const args = parsedToolArguments(toolCall)
     if (args?.IsDaemon === true || args?.is_daemon === true) return null
+    const sleepMs = typeof args?.durationMs === 'number'
+      ? args.durationMs
+      : typeof args?.duration_ms === 'number'
+        ? args.duration_ms
+        : typeof args?.seconds === 'number'
+          ? args.seconds * 1000
+          : undefined
+    const sleepLabel = canonical === 'sleep' && sleepMs && sleepMs > 0
+      ? `${Math.max(1, Math.round(sleepMs / 1000))}s`
+      : ''
     const summary = recordString(args?.toolSummary).trim()
       || recordString(args?.description).trim()
       || recordString(args?.command).trim()
       || recordString(args?.CommandLine).trim()
       || recordString(args?.cmd).trim()
       || recordString(args?.reason).trim()
+      || sleepLabel
     return summary ? { kind: 'command', summary } : null
   }
   return null

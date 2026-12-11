@@ -110,16 +110,9 @@ pub(super) async fn completed_turn(
         )) else {
             return Ok(None);
         };
-        let Some((path, _)) = wire_paths_for_work_dir(&home, &cwd, Some(&id))
-            .into_iter()
-            .max_by_key(|(_, modified)| *modified)
-        else {
+        let Some(path) = wait_for_wire_turn(&home, &cwd, &id, &offsets)? else {
             return Ok(None);
         };
-        if let Some(failure) = turn_failure_in_wire(&path, offsets.get(&path).copied().unwrap_or(0))
-        {
-            return Err(failure);
-        }
         let Some(reading) =
             usage_since_ms.and_then(|since| last_measurement_in_wire(&path, Some(since)))
         else {
@@ -147,7 +140,34 @@ pub(super) async fn completed_turn(
     .unwrap_or(Ok(None))
 }
 
-fn turn_failure_in_wire(path: &Path, offset: u64) -> Option<String> {
+fn wait_for_wire_turn(
+    home: &Path,
+    cwd: &Path,
+    session: &str,
+    offsets: &HashMap<PathBuf, u64>,
+) -> Result<Option<PathBuf>, String> {
+    let mut path = None;
+    for attempt in 0..=20 {
+        if path.is_none() {
+            path = wire_paths_for_work_dir(home, cwd, Some(session))
+                .into_iter()
+                .max_by_key(|(_, modified)| *modified)
+                .map(|(path, _)| path);
+        }
+        if let Some(wire) = path.as_ref() {
+            if let Some(outcome) = turn_end_in_wire(wire, offsets.get(wire).copied().unwrap_or(0)) {
+                outcome?;
+                break;
+            }
+        }
+        if attempt < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    Ok(path)
+}
+
+fn turn_end_in_wire(path: &Path, offset: u64) -> Option<Result<(), String>> {
     let tail = wire_tail(path, offset)?;
     let record = tail
         .split(|byte| *byte == b'\n')
@@ -155,7 +175,7 @@ fn turn_failure_in_wire(path: &Path, offset: u64) -> Option<String> {
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
         .find(|record| record["type"] == "turn.ended" && record["agentId"] == "main")?;
     if record["reason"] != "failed" {
-        return None;
+        return Some(Ok(()));
     }
     let error = &record["error"];
     let code = error["code"]
@@ -171,9 +191,9 @@ fn turn_failure_in_wire(path: &Path, offset: u64) -> Option<String> {
         .chain(message)
         .collect::<Vec<_>>()
         .join(": ");
-    Some(super::spawn::redact_stderr_secrets(&format!(
+    Some(Err(super::spawn::redact_stderr_secrets(&format!(
         "Kimi 请求失败: {detail}"
-    )))
+    ))))
 }
 
 /// 扫 `session_index.jsonl`，返回 workDir 匹配的会话的 `(wire.jsonl 路径, mtime)`。
@@ -393,7 +413,7 @@ mod tests {
             })
         )
         .unwrap();
-        assert!(turn_failure_in_wire(wire.path(), offset).is_none());
+        assert!(turn_end_in_wire(wire.path(), offset).is_none());
         writeln!(
             wire,
             "{}",
@@ -411,8 +431,9 @@ mod tests {
             })
         )
         .unwrap();
-        assert!(turn_failure_in_wire(wire.path(), offset)
+        assert!(turn_end_in_wire(wire.path(), offset)
             .unwrap()
+            .unwrap_err()
             .contains("provider.quota: Budget exhausted"));
         writeln!(
             wire,
@@ -422,7 +443,32 @@ mod tests {
             })
         )
         .unwrap();
-        assert!(turn_failure_in_wire(wire.path(), offset).is_none());
+        assert_eq!(turn_end_in_wire(wire.path(), offset), Some(Ok(())));
+    }
+
+    #[test]
+    fn completed_turn_waits_for_a_delayed_wire_failure() {
+        use std::io::Write;
+        let home = TempHome::new("delayed-turn");
+        let cwd = Path::new("/tmp/delayed-kimi-turn");
+        let wire = home.add_session("bound", cwd.to_str().unwrap(), "");
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wire)
+            .unwrap();
+        std::thread::scope(|scope| {
+            let append = scope.spawn(move || {
+                let mut writer = writer;
+                std::thread::sleep(std::time::Duration::from_millis(75));
+                writeln!(writer, r#"{{"type":"turn.ended","agentId":"main","reason":"failed","error":{{"code":"provider.rate_limit","message":"try again"}}}}"#).unwrap();
+            });
+            let result = wait_for_wire_turn(home.path(), cwd, "bound", &HashMap::new());
+            append.join().unwrap();
+            assert_eq!(
+                result.unwrap_err(),
+                "Kimi 请求失败: provider.rate_limit: try again"
+            );
+        });
     }
 
     #[test]

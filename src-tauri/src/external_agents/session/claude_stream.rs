@@ -460,11 +460,14 @@ fn approval_ask_from_request(request_id: &str, request: &Value) -> ApprovalAsk {
         .filter(|s| !s.is_empty())
         .unwrap_or(request_id)
         .to_string();
+    let tool_name = request
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
     let mut input = request.get("input").cloned().unwrap_or(Value::Null);
-    if let Some(reason) = request
-        .get("decision_reason")
-        .filter(|value| !value.is_null())
-    {
+    if let Some(reason) = request.get("decision_reason").filter(|value| {
+        tool_name != "AskUserQuestion" && !value.is_null() && input.get("reason").is_none()
+    }) {
         if !input.is_object() {
             input = if input.is_null() {
                 json!({})
@@ -472,16 +475,12 @@ fn approval_ask_from_request(request_id: &str, request: &Value) -> ApprovalAsk {
                 json!({ "input": input })
             };
         }
-        input["decision_reason"] = reason.clone();
+        input["reason"] = reason.clone();
     }
     ApprovalAsk {
         interaction_id: Uuid::new_v4().to_string(),
         tool_call_id,
-        tool_name: request
-            .get("tool_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string(),
+        tool_name: tool_name.to_string(),
         input,
         requires_user_interaction: request
             .get("requires_user_interaction")
@@ -1710,6 +1709,10 @@ impl ClaudeStreamJsonSession {
         // 唤醒轮收尾：把窗口里攒下的正文整段交出去，附上模型与真实用量（出处证明）。
         if claude_stream::is_task_notification_result(value) {
             if value["num_turns"] == 0 && value["result"].as_str().is_none_or(str::is_empty) {
+                // Task bookkeeping can arrive during another wake's reply.
+                if self.idle_wake_text.trim().is_empty() {
+                    self.reset_idle_collector();
+                }
                 return IdlePump::Quiet;
             }
             let model = self

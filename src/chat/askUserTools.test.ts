@@ -20,7 +20,7 @@ describe('askUserTools', () => {
     expect(isAskUserToolName('PiExtensionSelect')).toBe(true)
     expect(isAskUserToolName('PiExtensionInput')).toBe(true)
     expect(isAskUserToolName('PiExtensionEditor')).toBe(true)
-    expect(isAskUserToolName('question')).toBe(true)
+    expect(isAskUserToolName('question')).toBe(false)
     expect(isAskUserToolName('bash')).toBe(false)
   })
 

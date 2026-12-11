@@ -248,6 +248,13 @@ fn terminal_reason_text(reason: &str) -> Option<&'static str> {
     })
 }
 
+fn claude_permission_error(detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) => format!("HTTP 403 permission_error: {detail}"),
+        None => "HTTP 403 permission_error".to_owned(),
+    }
+}
+
 fn claude_result_error_message(obj: &serde_json::Map<String, Value>) -> Option<String> {
     let subtype = obj.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
     let is_error = obj
@@ -265,12 +272,15 @@ fn claude_result_error_message(obj: &serde_json::Map<String, Value>) -> Option<S
     if obj.get("api_error_status").and_then(|v| v.as_u64()) == Some(529) {
         return Some("Claude API overloaded (529)，请稍后重试。".to_string());
     }
-    if obj.get("api_error_status").and_then(Value::as_u64) == Some(403) {
-        return Some("HTTP 403 permission_error".into());
-    }
+    let permission_denied = obj.get("api_error_status").and_then(Value::as_u64) == Some(403);
     let rate_limited = obj.get("api_error_status").and_then(Value::as_u64) == Some(429);
     let rate_limit_message = "Claude API rate limited (429)，请检查额度或稍后重试。";
-    if !is_error && subtype_reason.is_none() && terminal_reason.is_none() && !rate_limited {
+    if !is_error
+        && subtype_reason.is_none()
+        && terminal_reason.is_none()
+        && !rate_limited
+        && !permission_denied
+    {
         return None;
     }
 
@@ -283,11 +293,26 @@ fn claude_result_error_message(obj: &serde_json::Map<String, Value>) -> Option<S
                 .iter()
                 .filter_map(|item| item.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with("[ede_diagnostic]"))
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.starts_with("[ede_diagnostic]")
+                        && !(permission_denied
+                            && matches!(*s, "authentication_failed" | "permission_error"))
+                })
                 .collect::<Vec<_>>()
                 .join("; ")
         })
         .filter(|joined| !joined.is_empty());
+    let result_text = obj
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if permission_denied {
+        return Some(claude_permission_error(
+            joined_errors.as_deref().or(result_text).or(terminal_reason),
+        ));
+    }
     if let Some(joined) = joined_errors {
         return Some(joined);
     }
@@ -299,11 +324,6 @@ fn claude_result_error_message(obj: &serde_json::Map<String, Value>) -> Option<S
             .or(rate_limited.then_some(rate_limit_message))
             .map(str::to_string);
     }
-    let result_text = obj
-        .get("result")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     if let Some(text) = result_text {
         return Some(text.to_string());
     }
@@ -1193,6 +1213,7 @@ pub struct ClaudeStreamState {
     reported_assistant_errors: HashSet<String>,
     retry_status_seen: bool,
     pending_auth_error: bool,
+    pending_permission_error: bool,
     compacting: bool,
     streamed_tool_use_ids: HashSet<String>,
     tools: HashMap<String, (String, Option<String>)>,
@@ -1742,19 +1763,37 @@ impl ClaudeStreamState {
                 if let Some(text) = rate_limit_note {
                     sink(UnifiedAgentEvent::StatusNote { text });
                 }
-                if let Some(kind) = error_kind {
+                if api_status == Some(403) {
+                    self.pending_auth_error = false;
+                    self.pending_permission_error = true;
+                    let detail = value
+                        .pointer("/message/content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|block| block["text"].as_str())
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let detail = Some(detail.as_str())
+                        .filter(|text| !text.is_empty())
+                        .or_else(|| {
+                            error_kind.as_deref().filter(|kind| {
+                                !matches!(*kind, "authentication_failed" | "permission_error")
+                            })
+                        });
+                    if let Some(detail) = detail.filter(|_| {
+                        self.reported_assistant_errors
+                            .insert("permission_error".to_owned())
+                    }) {
+                        sink(UnifiedAgentEvent::Error {
+                            message: claude_permission_error(Some(detail)),
+                        });
+                    }
+                } else if let Some(kind) = error_kind {
                     if kind == "authentication_failed" && api_status.is_none() {
                         self.pending_auth_error = true;
-                    } else if kind == "authentication_failed" && api_status == Some(403) {
-                        self.pending_auth_error = false;
-                        if self
-                            .reported_assistant_errors
-                            .insert("permission_error".to_owned())
-                        {
-                            sink(UnifiedAgentEvent::Error {
-                                message: "HTTP 403 permission_error".into(),
-                            });
-                        }
                     } else {
                         // 同一次失败常在多条 assistant 帧上重复出现，且 result 往往还会再报一次。
                         if self.reported_assistant_errors.insert(kind.clone()) {
@@ -1892,16 +1931,19 @@ impl ClaudeStreamState {
                 for (index, block) in results.into_iter().enumerate() {
                     let non_execution = metadata
                         .and_then(|items| {
+                            let id = block["tool_use_id"].as_str()?;
                             items
                                 .iter()
-                                .find(|item| {
-                                    !item["tool_use_id"].is_null()
-                                        && item["tool_use_id"] == block["tool_use_id"]
-                                })
+                                .find(|item| item["id"].as_str() == Some(id))
                                 .or_else(|| {
                                     items
-                                        .get(index)
-                                        .filter(|item| item["tool_use_id"].is_null())
+                                        .iter()
+                                        .find(|item| item["tool_use_id"].as_str() == Some(id))
+                                })
+                                .or_else(|| {
+                                    items.get(index).filter(|item| {
+                                        item["id"].is_null() && item["tool_use_id"].is_null()
+                                    })
                                 })
                         })
                         .and_then(|item| item["non_execution_kind"].as_str());
@@ -1977,13 +2019,18 @@ impl ClaudeStreamState {
                     self.reported_assistant_errors.contains("permission_error");
                 let error_message = if aborted {
                     None
-                } else if already_reported_permission {
-                    Some("HTTP 403 permission_error".into())
                 } else {
-                    claude_result_error_message(obj).or_else(|| {
-                        self.pending_auth_error
-                            .then(|| "claude 报告错误：authentication_failed".into())
-                    })
+                    let result_error = claude_result_error_message(obj);
+                    if self.pending_permission_error
+                        && obj.get("api_error_status").and_then(Value::as_u64) != Some(403)
+                    {
+                        Some(claude_permission_error(result_error.as_deref()))
+                    } else {
+                        result_error.or_else(|| {
+                            self.pending_auth_error
+                                .then(|| "claude 报告错误：authentication_failed".into())
+                        })
+                    }
                 };
                 // A4：本轮成功但**没有模型输出**（客户端执行的斜杠命令：`/cost` `/usage`
                 // `/context` `/status` `/doctor`）时，报告正文只在 `result` 字段里。
@@ -2018,6 +2065,7 @@ impl ClaudeStreamState {
                 self.context_tokens = None;
                 self.reported_assistant_errors.clear();
                 self.pending_auth_error = false;
+                self.pending_permission_error = false;
                 self.tools.clear();
                 self.emitted_tool_results.clear();
                 self.streamed_tool_use_ids.clear();
@@ -2336,9 +2384,20 @@ mod tests {
     fn resolves_auth_marker_against_the_final_http_status() {
         let events = run(&[
             r#"{"type":"assistant","error":"authentication_failed","message":{"content":[]}}"#,
-            r#"{"type":"result","subtype":"error_during_execution","api_error_status":403,"errors":["authentication_failed"]}"#,
+            r#"{"type":"result","subtype":"error_during_execution","api_error_status":403,"errors":["Organization does not allow this model"]}"#,
         ]);
-        assert_eq!(errors(&events), ["HTTP 403 permission_error"]);
+        assert_eq!(
+            errors(&events),
+            ["HTTP 403 permission_error: Organization does not allow this model"]
+        );
+        let events = run(&[
+            r#"{"type":"assistant","error":"authentication_failed","api_error_status":403,"message":{"content":[]}}"#,
+            r#"{"type":"result","subtype":"error_during_execution","errors":["authentication_failed"],"api_error_status":403,"result":"The current project lacks access"}"#,
+        ]);
+        assert_eq!(
+            errors(&events),
+            ["HTTP 403 permission_error: The current project lacks access"]
+        );
     }
 
     #[test]

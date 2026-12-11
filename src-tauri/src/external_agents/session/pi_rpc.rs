@@ -1026,6 +1026,19 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
             }
         }
         "message_end"
+            if value["message"]["role"] == "assistant"
+                && value["message"]["stopReason"] == "error" =>
+        {
+            let message = value["message"]["errorMessage"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Pi reported a model error.");
+            sink(UnifiedAgentEvent::Error {
+                message: message.to_owned(),
+            });
+        }
+        "message_end"
             if value.pointer("/message/role").and_then(Value::as_str) == Some("custom")
                 && value.pointer("/message/display").and_then(Value::as_bool) == Some(true) =>
         {
@@ -1211,6 +1224,10 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
                 // 压缩失败不终止轮次（overflow 场景 pi 自己决定重试与否），只报状态行。
                 sink(UnifiedAgentEvent::StatusNote {
                     text: format!("上下文压缩失败：{err}"),
+                });
+            } else {
+                sink(UnifiedAgentEvent::StatusNote {
+                    text: String::new(),
                 });
             }
         }
@@ -2111,15 +2128,16 @@ where
     // 可能不再因 stdin EOF 立即退出——宽限期一到就主动 break，不再无限等 EOF（否则 UI 转圈不止）。
     let mut ended_at: Option<std::time::Instant> = None;
     const AGENT_END_GRACE: Duration = Duration::from_secs(3);
+    const MANUAL_COMPACT_ABORT_GRACE: Duration = Duration::from_secs(5);
 
     loop {
         if cancel_check() {
-            if !persistent {
-                return Err("cancelled".to_owned());
-            }
             if manual_compact {
-                manual_compact_abort_deadline
-                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(1));
+                manual_compact_abort_deadline.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + MANUAL_COMPACT_ABORT_GRACE
+                });
+            } else if !persistent {
+                return Err("cancelled".to_owned());
             }
         }
         if manual_compact_abort_deadline
@@ -2128,6 +2146,9 @@ where
             sink(UnifiedAgentEvent::StatusNote {
                 text: String::new(),
             });
+            if compaction_emitted {
+                break;
+            }
             return Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.into());
         }
         if !persistent {
@@ -2141,6 +2162,12 @@ where
         let line = match timeout(Duration::from_millis(200), reader.next_line()).await {
             Ok(Ok(Some(line))) => line,
             Ok(Ok(None)) if persistent => {
+                if manual_compact && compaction_emitted {
+                    break;
+                }
+                if let Some(message) = pending_error.take() {
+                    return Err(message);
+                }
                 let error = if manual_compact
                     && (cancel_check() || manual_compact_abort_deadline.is_some())
                 {
@@ -2315,8 +2342,11 @@ where
             {
                 continue;
             }
-            if manual_compact
-                && value["command"] == "compact"
+            let compact_response = manual_compact && value["command"] == "compact";
+            let success = value["success"].as_bool();
+            if compact_response
+                && success != Some(true)
+                && !compaction_emitted
                 && (manual_compact_abort_deadline.is_some() || cancel_check())
             {
                 sink(UnifiedAgentEvent::StatusNote {
@@ -2324,7 +2354,7 @@ where
                 });
                 return Err("cancelled".into());
             }
-            if value.get("success").and_then(|v| v.as_bool()) == Some(false) {
+            if success == Some(false) && !(compact_response && compaction_emitted) {
                 let err = value["error"]
                     .as_str()
                     .unwrap_or("Pi rejected the request")
@@ -2332,7 +2362,7 @@ where
                 return Err(err);
             }
             // compact RPC 没有 agent_end；事件缺席时从 response 兜底，且只发一条。
-            if manual_compact && value.get("command").and_then(Value::as_str) == Some("compact") {
+            if compact_response {
                 if !compaction_emitted {
                     let data = value.get("data").and_then(|v| v.as_object());
                     let field = |key: &str| data.and_then(|d| d.get(key)).and_then(|v| v.as_u64());
@@ -2414,7 +2444,7 @@ where
         }
         if manual_compact && kind == "compaction_end" && value["aborted"] == true {
             manual_compact_abort_deadline
-                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(5));
+                .get_or_insert_with(|| tokio::time::Instant::now() + MANUAL_COMPACT_ABORT_GRACE);
         }
         if kind == "message_update" && message_blocks.handle(&value, &mut sink) {
             if let Some(tokens) = value
@@ -2520,7 +2550,7 @@ where
         sink(UnifiedAgentEvent::Error { message });
     }
 
-    if run_aborted || (persistent && cancel_check()) {
+    if !(manual_compact && compaction_emitted) && (run_aborted || (persistent && cancel_check())) {
         Err("cancelled".to_string())
     } else {
         Ok(())
@@ -2846,14 +2876,14 @@ where
             continue;
         };
         if value.get("type").and_then(Value::as_str) == Some("extension_ui_request") {
-            if value["method"]
-                .as_str()
-                .is_some_and(|method| FIRE_AND_FORGET.contains(&method))
-            {
-                continue;
+            if matches!(
+                value["method"].as_str(),
+                Some("select" | "confirm" | "input" | "editor")
+            ) {
+                reject_extension_ui(stdin, &value).await?;
+                return Err("Pi 扩展要求交互，Kivio 暂时无法代答".to_string());
             }
-            reject_extension_ui(stdin, &value).await?;
-            return Err("Pi 扩展要求交互，Kivio 暂时无法代答".to_string());
+            continue;
         }
         if value.get("type").and_then(Value::as_str) != Some("response")
             || value.get("id").and_then(Value::as_str) != Some(id)
@@ -4565,10 +4595,11 @@ mod tests {
 
     /// compaction_end 事件缺席（或晚于 response 被丢弃）时，从 response 的 data 兜底
     /// 合成分隔线，保证手动压缩至少有一条可见记录。
-    #[tokio::test]
-    async fn manual_compact_synthesizes_divider_from_response_when_event_missing() {
+    #[tokio::test(start_paused = true)]
+    async fn successful_manual_compact_survives_cancellation_before_its_response() {
         let (stdout_reader, mut stdout_writer) = duplex(8192);
         let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
             let line = r#"{"id":1,"type":"response","command":"compact","success":true,"data":{"summary":"s","tokensBefore":50000,"estimatedTokensAfter":12000}}"#;
             stdout_writer.write_all(line.as_bytes()).await?;
             stdout_writer.write_all(b"\n").await?;
@@ -4584,10 +4615,10 @@ mod tests {
             &mut |event| events.push(event),
             None,
             None,
-            || false,
+            || true,
             None,
             true,
-            false,
+            true,
         )
         .await;
 
@@ -4602,6 +4633,27 @@ mod tests {
                 ..
             }] if trigger == "manual"
         ));
+    }
+
+    #[tokio::test]
+    async fn pi_assistant_message_end_preserves_provider_errors_without_turn_end() {
+        let mut reader = BufReader::new(
+            b"{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"error\",\"errorMessage\":\"provider rejected this model\"}}\n".as_slice()
+        ).lines();
+        let stdin = Arc::new(Mutex::new(sink()));
+        let result = drain_pi_rpc_lines(
+            &mut reader,
+            &stdin,
+            &mut |_| {},
+            None,
+            None,
+            || false,
+            None,
+            false,
+            true,
+        )
+        .await;
+        assert_eq!(result, Err("provider rejected this model".into()));
     }
 
     #[test]

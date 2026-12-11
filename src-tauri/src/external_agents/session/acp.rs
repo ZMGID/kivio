@@ -316,21 +316,36 @@ fn acp_initialize_params(mode: AcpClientMode) -> Value {
 fn format_rpc_error_message(error: &Value) -> Option<String> {
     let message = error.get("message").and_then(Value::as_str)?;
     let data = &error["data"];
-    let body = &data["responseBody"];
+    let mut parts = vec![message.to_owned()];
     let status = &data["statusCode"];
-    let body_json = (!body.is_null() && !body.is_string()).then(|| body.to_string());
-    let status_json = (!status.is_null() && !status.is_string()).then(|| status.to_string());
-    let mut parts = vec![message];
-    for part in [
-        data.as_str(),
-        data["message"].as_str(),
-        status.as_str().or(status_json.as_deref()),
-        body.as_str().or(body_json.as_deref()),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::trim)
+    if !status.is_null() {
+        let status = status
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| status.to_string());
+        parts.push(format!("statusCode: {status}"));
+    }
+    for value in std::iter::once(data)
+        .filter(|data| data.is_string())
+        .chain(
+            [
+                "message",
+                "responseBody",
+                "details",
+                "detail",
+                "error",
+                "reason",
+                "code",
+            ]
+            .into_iter()
+            .filter_map(|key| data.get(key)),
+        )
+        .filter(|value| !value.is_null())
     {
+        let part = value
+            .as_str()
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_else(|| value.to_string());
         if !part.is_empty() && !parts.contains(&part) {
             parts.push(part);
         }
@@ -1898,22 +1913,27 @@ fn acp_is_terminal_failure(status: &str) -> bool {
 pub(crate) fn acp_raw_exit_code(update: &serde_json::Map<String, Value>) -> Option<i64> {
     let raw = update.get("rawOutput")?;
     let metadata = &raw["metadata"];
-    let codes = [
+    if !matches!(
+        acp_update_status(update).as_deref(),
+        Some("completed" | "failed")
+    ) || metadata["interrupted"] == true
+    {
+        return None;
+    }
+    let mut codes = [
         &raw["exit_code"],
         &raw["exitCode"],
         &raw["exit"],
-        &metadata["exit"],
+        &metadata["exit_code"],
         &metadata["exitCode"],
-    ];
-    let running = matches!(
-        acp_update_status(update).as_deref(),
-        Some("pending" | "in_progress" | "running")
-    );
+        &metadata["exit"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_i64);
     codes
-        .iter()
-        .filter_map(|code| code.as_i64())
+        .clone()
         .find(|code| *code != 0)
-        .or_else(|| (!running && codes.iter().any(|code| code.as_i64() == Some(0))).then_some(0))
+        .or_else(|| codes.next())
 }
 
 pub(crate) fn acp_update_is_terminal(update: &serde_json::Map<String, Value>) -> bool {
@@ -2123,7 +2143,8 @@ fn acp_tool_block_text(block: &Value, terminals: Option<&AcpTerminalHost>) -> Op
         }
         "content" => block
             .get("content")
-            .map(|inner| flatten_acp_tool_blocks(inner, terminals)),
+            .map(|inner| flatten_acp_tool_blocks(inner, terminals))
+            .filter(|text| !text.trim().is_empty()),
         "resource" | "resource_link" | "resourceLink" => {
             let resource = block.get("resource").unwrap_or(block);
             if let Some(text) = resource["text"].as_str().filter(|text| !text.is_empty()) {
@@ -3087,7 +3108,7 @@ fn config_accepts_value(state: &Value, config_id: &str, value: &str) -> bool {
                         .get("value")
                         .or_else(|| entry.get("id"))
                         .and_then(Value::as_str)
-                        == Some(value)
+                        .is_some_and(|option| option.trim().eq_ignore_ascii_case(value.trim()))
                 })
         })
 }
@@ -3871,11 +3892,15 @@ impl AcpSession {
             result
         }
         .await;
-        if result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error == "ACP session exited mid-turn")
-        {
+        if result.as_ref().err().is_some_and(|error| {
+            let error = error.to_ascii_lowercase();
+            error == "acp session exited mid-turn"
+                || error.contains("exited during handshake")
+                || error.contains("exited while waiting for commands")
+                || error.contains("broken pipe")
+                || error.contains("unexpected eof")
+                || error.contains("connection reset")
+        }) {
             // Stdout and stderr are drained by separate tasks. Give a closing pipe a
             // bounded opportunity to deliver the last diagnostic.
             if let Some(mut drain) = self.stderr_tail.take() {
@@ -3904,6 +3929,7 @@ impl AcpSession {
     }
 
     fn sync_live_config(&mut self, response: &Value, applied_mode: Option<&str>) -> bool {
+        let notified_options = self.model_catalog.live_config.contains_key("configOptions");
         let options_changed = apply_acp_live_config(
             &mut self.mode_state,
             &mut self.model_catalog,
@@ -3914,8 +3940,11 @@ impl AcpSession {
             (self.model_config_id, self.reasoning_config_id) = find_config_ids(&self.mode_state);
             (self.current_reasoning, self.reasoning_supports_default) =
                 acp_reasoning_state(&self.mode_state);
-            if let Some(model) = extract_acp_current(&self.mode_state).0 {
-                self.current_model = normalize_opt(Some(&model));
+            if let Some(model) = self.model_catalog.current_model.as_ref() {
+                if notified_options && self.current_model.as_ref() != Some(model) {
+                    self.default_reasoning = self.current_reasoning.clone();
+                }
+                self.current_model = Some(model.clone());
             }
         }
         self.current_mode = acp_current_mode(&self.mode_state).or_else(|| self.current_mode.take());
@@ -3966,6 +3995,7 @@ impl AcpPromptTail {
 
 const ANTIGRAVITY_WAKE_QUIET_LIMIT: Duration = Duration::from_secs(120);
 const ANTIGRAVITY_WAKE_SETTLE: Duration = Duration::from_secs(3);
+const HERMES_WAKE_SETTLE: Duration = Duration::from_secs(15);
 const ANTIGRAVITY_COMMAND_HOLD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_200);
 
@@ -4176,11 +4206,13 @@ impl AntigravityWake {
         {
             return false;
         }
+        !Self::is_daemon_command(update)
+    }
+
+    fn is_daemon_command(update: &serde_json::Map<String, Value>) -> bool {
         update
             .get("rawInput")
-            .and_then(|input| input.get("IsDaemon"))
-            .and_then(Value::as_bool)
-            != Some(true)
+            .is_some_and(|input| input["IsDaemon"] == true || input["is_daemon"] == true)
     }
 
     fn observe(&mut self, update: &serde_json::Map<String, Value>) {
@@ -4222,13 +4254,7 @@ impl AntigravityWake {
                         Some("pending" | "in_progress" | "running") | None
                     )
                 {
-                    // Update existing command if later frame marks IsDaemon=true.
-                    if update
-                        .get("rawInput")
-                        .and_then(|input| input.get("IsDaemon"))
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                    {
+                    if Self::is_daemon_command(update) {
                         self.commands.remove(&id);
                     } else {
                         self.commands.entry(id).or_insert(now);
@@ -4243,9 +4269,10 @@ impl AntigravityWake {
                     "tool_call"
                     | "tool_call_update"
                     | "agent_message_chunk"
-                    | "agent_thought_chunk",
+                    | "agent_thought_chunk"
+                    | "usage_update",
                 ) if self.hermes && self.timers.is_empty() && self.commands.is_empty() => {
-                    ANTIGRAVITY_WAKE_SETTLE
+                    HERMES_WAKE_SETTLE
                 }
                 Some("usage_update") if self.timers.is_empty() && self.commands.is_empty() => {
                     ANTIGRAVITY_WAKE_SETTLE
@@ -5774,6 +5801,14 @@ pub fn spawn_acp_session_actor(
         tx,
         async move {
             loop {
+                if let Some(terminals) = session.terminals.as_mut() {
+                    if flush_terminal_side_effects(&mut session.stdin, terminals)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 let cmd = tokio::select! {
                     command = rx.recv() => match command { Some(command) => command, None => break },
                     _ = session.child.wait() => break,
@@ -5788,7 +5823,12 @@ pub fn spawn_acp_session_actor(
                                 }
                             }
                             Ok(AcpNext::Frame(AcpFrame::Request { id, method, params })) => {
-                                if handle_agent_to_client_request(&mut session.stdin, None, &id, &method, &params).await.is_err() {
+                                let terminals = if method.starts_with("terminal/") {
+                                    session.terminals.as_mut()
+                                } else {
+                                    None
+                                };
+                                if handle_agent_to_client_request(&mut session.stdin, terminals, &id, &method, &params).await.is_err() {
                                     break;
                                 }
                             }
@@ -9761,6 +9801,25 @@ mod tests {
     }
 
     #[test]
+    fn acp_exit_codes_require_a_completed_or_failed_noninterrupted_tool() {
+        for status in ["cancelled", "aborted", "interrupted", "in_progress", ""] {
+            let mut update = json!({"rawOutput":{"exit_code":0}});
+            if !status.is_empty() {
+                update["status"] = json!(status);
+            }
+            assert_eq!(
+                acp_raw_exit_code(update.as_object().unwrap()),
+                None,
+                "{status}"
+            );
+        }
+        let mut update = json!({"status":"completed","rawOutput":{"metadata":{"exit_code":0}}});
+        assert_eq!(acp_raw_exit_code(update.as_object().unwrap()), Some(0));
+        update["rawOutput"]["metadata"]["interrupted"] = json!(true);
+        assert_eq!(acp_raw_exit_code(update.as_object().unwrap()), None);
+    }
+
+    #[test]
     fn decode_acp_frame_preserves_jsonrpc_error_data_string() {
         let line = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Invalid params","data":"unknown reasoning_effort value"}}"#;
         match decode_acp_frame(line).expect("valid error frame") {
@@ -10230,6 +10289,17 @@ rl.on('line', (line) => {
         update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: label } },
       },
     })
+    if (currentModel === 'gemini-pro-orchestrator-neon') {
+      currentModel = 'gemini-4-carbon'
+      currentThought = 'low'
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: 'agy-live-1',
+          update: { sessionUpdate: 'config_option_update', configOptions: configOptionsFor(currentModel) },
+        },
+      })
+    }
     send({ id: req.id, result: { stopReason: 'end_turn' } })
   } else if (req.id !== undefined) {
     send({ id: req.id, result: {} })
@@ -10323,6 +10393,18 @@ rl.on('line', (line) => {
             )
             .await,
             "gemini-pro-orchestrator-neon:none"
+        );
+        // The model and default effort changed via config_option_update after the previous reply.
+        assert_eq!(
+            run(
+                &mut session,
+                &mut control,
+                &mut approvals,
+                "gemini-4-carbon",
+                None
+            )
+            .await,
+            "gemini-4-carbon:low"
         );
         session.close().await;
 

@@ -1314,23 +1314,29 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     let nested_input = parsed
         .as_ref()
         .and_then(|value| value.get("rawInput").or_else(|| value.get("args")));
+    let sources = [
+        parsed.as_ref(),
+        nested_input,
+        parsed.as_ref().and_then(|value| value.get("_meta")),
+    ];
     let get = |name: &str| {
-        [
-            parsed.as_ref(),
-            nested_input,
-            parsed.as_ref().and_then(|value| value.get("_meta")),
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(|value| value.get(name))
-        .find(|value| !value.is_null() && value.as_str().is_none_or(|text| !text.trim().is_empty()))
+        sources
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.get(name))
+            .find(|value| {
+                !value.is_null() && value.as_str().is_none_or(|text| !text.trim().is_empty())
+            })
     };
     let field = |names: &[&str]| -> Option<String> {
         names.iter().find_map(|name| {
-            get(name)
-                .and_then(Value::as_str)
+            sources
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.get(name).and_then(Value::as_str))
+                .filter(|text| !text.trim().is_empty())
                 .map(strip_control_chars)
-                .filter(|value| !value.is_empty())
+                .find(|text| !text.is_empty())
         })
     };
     let approval_warning = parsed
@@ -1499,9 +1505,7 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             if matches!(normalized_name, "edit" | "edit_file") {
                 // Current shape: edits: [{old_string, new_string}, ...]. Preview the
                 // first edit's old_string; fall back to the legacy single-edit field.
-                let first_old = parsed
-                    .as_ref()
-                    .and_then(|value| value.get("edits"))
+                let first_old = get("edits")
                     .and_then(|value| value.as_array())
                     .and_then(|edits| edits.first())
                     .and_then(|edit| edit.get("old_string").or_else(|| edit.get("oldString")))
@@ -1545,9 +1549,8 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 }
                 lines.push(reason);
             }
-            if parsed
-                .as_ref()
-                .and_then(|value| value.pointer("/permissions/network/enabled"))
+            if get("permissions")
+                .and_then(|value| value.pointer("/network/enabled"))
                 .and_then(Value::as_bool)
                 == Some(true)
             {
@@ -1562,9 +1565,8 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                     }
                 }
             }
-            if let Some(entries) = parsed
-                .as_ref()
-                .and_then(|value| value.pointer("/permissions/fileSystem/entries"))
+            if let Some(entries) = get("permissions")
+                .and_then(|value| value.pointer("/fileSystem/entries"))
                 .and_then(Value::as_array)
             {
                 for entry in entries {
@@ -1658,6 +1660,12 @@ mod batch_a_tests {
                 serde_json::json!({"rawInput":{"shell":"npm test","reason":"Run checks"}}),
                 Some("npm test"),
                 "Run checks",
+            ),
+            (
+                "shell",
+                serde_json::json!({"command":["node","check.js"],"rawInput":{"command":"node check.js","reason":"Run script"}}),
+                Some("node check.js"),
+                "Run script",
             ),
             (
                 "write_stdin",

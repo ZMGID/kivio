@@ -77,6 +77,27 @@ fn is_mcp_tool_approval_form(id: &serde_json::Value, params: &serde_json::Value)
         })
 }
 
+fn fill_mcp_tool_approval_result(
+    payload: &mut serde_json::Value,
+    params: &serde_json::Value,
+    always: bool,
+) {
+    use serde_json::Value;
+
+    for field in ["persist", "remember"] {
+        if params["requestedSchema"]["properties"].get(field).is_some() {
+            payload["content"][field] = always.into();
+        }
+    }
+    if always {
+        let persistence = match params.pointer("/_meta/persist").and_then(Value::as_str) {
+            Some("always") => "always",
+            _ => "session",
+        };
+        payload["_meta"]["persist"] = persistence.into();
+    }
+}
+
 fn sessions_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let base = app
         .path()

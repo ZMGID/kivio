@@ -1342,7 +1342,9 @@ function LinkAnchor({
 function localLinkTarget(href: string) {
   const position = /(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?:[:-]\d+)?)$/i.exec(href)
   let path = position ? href.slice(0, position.index) : href.replace(/(\.(?:md|markdown))#[^/\\]*$/i, '$1')
-  if (/^sandbox:\//i.test(path)) {
+  if (/^sandbox:\/\//i.test(path)) {
+    path = `/${path.slice('sandbox://'.length).replace(/^\/+/, '')}`
+  } else if (/^sandbox:\//i.test(path)) {
     path = path.slice('sandbox:'.length)
   } else if (/^file:\/\//i.test(path)) {
     try {
@@ -2227,8 +2229,9 @@ function ChatMarkdownComponent({
   const effectiveContent = useMemo(
     () => (variant === 'reasoning'
       ? visibleContent
-      : normalizeCodexDirectivesForMarkdown(
-          normalizePluginMentionsForMarkdown(normalizeBotMentionsForMarkdown(visibleContent, bots), plugins),
+      : normalizePluginMentionsForMarkdown(
+          normalizeBotMentionsForMarkdown(normalizeCodexDirectivesForMarkdown(visibleContent), bots),
+          plugins,
         )),
     [bots, plugins, variant, visibleContent],
   )

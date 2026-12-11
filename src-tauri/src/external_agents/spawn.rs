@@ -607,11 +607,14 @@ pub(crate) fn redact_stderr_secrets(raw: &str) -> String {
     static SECRETS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r#"(?i)"#,
-            r#"https?://[^\s<>"']*(?:oauth|pairing|device[-_/]?(?:auth|login|verify)|[?&](?:token|access_token|user_code|code|state)=)[^\s<>"']*"#,
-            r#"|\bbearer[ \t]+[a-z0-9._~+/=-]+"#,
+            r#"https?://(?:accounts\.google\.com/[^\s<>"']*|[^\s<>"']*(?:/pair\#|device[-_/]?(?:auth|login|verify)|[?&](?:token|access_token|user_code|code|state)=)[^\s<>"']*)"#,
+            r#"|\bauthorization["']?[ \t]*:[ \t]*["']?bearer[ \t]+[^\s"',;}\]]+"#,
+            r#"|\bbearer[ \t]+[a-z0-9._~-]{16,}"#,
             r#"|\bauthorization["']?[ \t]*:[ \t]*["']?basic[ \t]+[a-z0-9+/=]+"#,
             r#"|\bx-api-key["']?[ \t]*:[ \t]*["']?[^\s"',;}\]]+"#,
             r#"|\b(?:sk-|ghp_|xox[baprs]-)[a-z0-9_-]+"#,
+            r#"|\bAIza[0-9a-z_-]{20,}\b|\bgithub_pat_[0-9a-z_]+|\bgh[os]_[0-9a-z]+"#,
+            r#"|\b[a-z0-9_]*_API_KEY=[^\s]+"#,
         )).expect("valid stderr credential patterns")
     });
     SECRETS.replace_all(raw, "[redacted]").into_owned()
@@ -1547,7 +1550,10 @@ mod tests {
             "sk-testsecret ghp_testsecret xoxb-testsecret\n",
             "https://example.invalid/oauth/authorize?code=abc\n",
             "https://example.invalid/device/verify\n",
-            "docs https://example.invalid/docs"
+            "https://example.invalid/pair#secret https://accounts.google.com/verify/secret\n",
+            "AIza12345678901234567890 github_pat_example gho_example ghs_example KIMI_API_KEY=example\n",
+            "bearer token expired\n",
+            "docs https://docs.anthropic.com/en/docs/oauth"
         );
         let message = fold_stderr("request failed".into(), stderr);
         for secret in [
@@ -1557,11 +1563,19 @@ mod tests {
             "testsecret",
             "code=abc",
             "/device/verify",
+            "/pair#secret",
+            "accounts.google.com",
+            "AIza12345678901234567890",
+            "github_pat_example",
+            "gho_example",
+            "ghs_example",
+            "KIMI_API_KEY=example",
         ] {
             assert!(!message.contains(secret), "{message}");
         }
         assert!(message.contains("HTTP 403"));
-        assert!(message.contains("https://example.invalid/docs"));
+        assert!(message.contains("https://docs.anthropic.com/en/docs/oauth"));
+        assert!(message.contains("bearer token expired"));
     }
 
     #[tokio::test]

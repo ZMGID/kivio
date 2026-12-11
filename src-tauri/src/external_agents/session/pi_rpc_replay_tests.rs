@@ -163,7 +163,7 @@ async fn pi_replay_survives_extension_output_and_auto_compaction_retry() {
     ]));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn manual_compaction_abort_settles_with_or_without_a_compact_response() {
     for responsive in [true, false] {
         let (stdout, mut peer_stdout) = tokio::io::duplex(1024);
@@ -181,7 +181,7 @@ async fn manual_compaction_abort_settles_with_or_without_a_compact_response() {
         }
         let mut events = Vec::new();
         let result = timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(6),
             drain_pi_rpc_lines(
                 &mut reader,
                 &stdin,

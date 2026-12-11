@@ -24,7 +24,6 @@ export function isAskUserToolName(name: string): boolean {
     || folded === 'requestuserinput'
     || folded === 'requestuserinputasync'
     || folded === 'elicitation/create'
-    || folded === 'question'
     || folded === 'piextensionconfirm'
     || folded === 'piextensionselect'
     || folded === 'piextensioninput'

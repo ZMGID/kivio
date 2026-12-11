@@ -1564,17 +1564,12 @@ fn parse_opencode_catalog(stdout: &str) -> Option<ProbeModelsOutput> {
         id: String,
     }
     #[derive(Deserialize)]
-    struct Limit {
-        input: Option<u32>,
-        context: Option<u32>,
-    }
-    #[derive(Deserialize)]
     struct Model {
         id: String,
         #[serde(rename = "providerID")]
         provider_id: String,
         name: Option<String>,
-        limit: Option<Limit>,
+        limit: Option<serde_json::Value>,
         variants: Vec<Variant>,
     }
     #[derive(Deserialize)]
@@ -1615,15 +1610,19 @@ fn parse_opencode_catalog(stdout: &str) -> Option<ProbeModelsOutput> {
         models.push(RuntimeModelOption {
             label: model
                 .name
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| id.clone()),
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&id)
+                .to_owned(),
             id,
             capabilities: None,
             context_window_tokens: model.limit.and_then(|limit| {
-                limit
-                    .input
-                    .filter(|size| *size > 0)
-                    .or(limit.context.filter(|size| *size > 0))
+                ["context", "input"].into_iter().find_map(|key| {
+                    u32::try_from(limit.get(key)?.as_u64()?)
+                        .ok()
+                        .filter(|size| *size > 0)
+                })
             }),
         });
     }
@@ -1955,7 +1954,7 @@ mod tests {
             .find(|model| model.id == "other/deep/model")
             .unwrap();
         assert_eq!(model.label, "Deep Model");
-        assert_eq!(model.context_window_tokens, Some(123456));
+        assert_eq!(model.context_window_tokens, Some(200000));
         let plain = probe
             .models
             .iter()
@@ -1975,6 +1974,17 @@ mod tests {
         assert_eq!(ids("other/deep/model"), ["default", "max"]);
         assert!(ids("custom/plain").is_empty());
         assert!(probe.reasoning_options.is_empty());
+    }
+
+    #[test]
+    fn opencode_catalog_keeps_models_with_non_integer_limits() {
+        let probe = parse_opencode_catalog(r#"{"data":[
+            {"providerID":"custom","id":"one","name":"  Example  ","limit":{"context":1.5,"input":64000},"variants":[]},
+            {"providerID":"custom","id":"two","limit":"unknown","variants":[]}
+        ]}"#).unwrap();
+        assert_eq!(probe.models[1].label, "Example");
+        assert_eq!(probe.models[1].context_window_tokens, Some(64000));
+        assert_eq!(probe.models[2].context_window_tokens, None);
     }
 
     #[test]

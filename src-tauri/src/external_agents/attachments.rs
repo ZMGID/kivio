@@ -24,12 +24,15 @@ pub struct ImageBlock {
 /// Identify images even when the original filename has the wrong extension.
 pub fn image_mime_for_path(path: &Path) -> Option<&'static str> {
     let mut header = Vec::with_capacity(14);
-    if path.is_file() {
-        if let Ok(file) = std::fs::File::open(path) {
-            let _ = file.take(14).read_to_end(&mut header);
-        }
+    if !path.is_file() {
+        return image_mime_for_extension(path);
     }
-    sniff_image_mime(&header).or_else(|| image_mime_for_extension(path))
+    std::fs::File::open(path)
+        .ok()?
+        .take(14)
+        .read_to_end(&mut header)
+        .ok()?;
+    sniff_image_mime(&header)
 }
 
 fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -93,27 +96,33 @@ pub fn load_image_blocks(paths: &[PathBuf], whitelist: &[&str]) -> (Vec<ImageBlo
     let mut native = Vec::new();
     let mut degraded = Vec::new();
     for path in paths {
-        if std::fs::metadata(path)
-            .map(|metadata| metadata.len() > MAX_NATIVE_IMAGE_BYTES)
-            .unwrap_or(false)
+        if !std::fs::metadata(path).is_ok_and(|metadata| {
+            metadata.is_file() && (1..=MAX_NATIVE_IMAGE_BYTES).contains(&metadata.len())
+        }) {
+            degraded.push(path.clone());
+            continue;
+        }
+        let Some(mime) = image_mime_for_path(path).filter(|mime| mime_allowed(mime, whitelist))
+        else {
+            degraded.push(path.clone());
+            continue;
+        };
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(path).and_then(|file| {
+            file.take(MAX_NATIVE_IMAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
+        });
+        if !read.is_ok_and(|len| len as u64 <= MAX_NATIVE_IMAGE_BYTES)
+            || sniff_image_mime(&bytes) != Some(mime)
         {
             degraded.push(path.clone());
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else {
-            degraded.push(path.clone());
-            continue;
-        };
-        let mime = sniff_image_mime(&bytes).or_else(|| image_mime_for_extension(path));
-        if let Some(mime) = mime.filter(|mime| mime_allowed(mime, whitelist)) {
-            native.push(ImageBlock {
-                data_base64: general_purpose::STANDARD.encode(bytes),
-                mime: mime.to_string(),
-                path: path.clone(),
-            });
-        } else {
-            degraded.push(path.clone());
-        }
+        native.push(ImageBlock {
+            data_base64: general_purpose::STANDARD.encode(bytes),
+            mime: mime.to_string(),
+            path: path.clone(),
+        });
     }
     (native, degraded)
 }
@@ -125,11 +134,13 @@ pub fn load_image_blocks(paths: &[PathBuf], whitelist: &[&str]) -> (Vec<ImageBlo
 pub fn materialize_images_to_tempdir(images: &[ImageBlock]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for img in images {
-        let ext = img
-            .path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("png");
+        let ext = match img.mime.as_str() {
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/bmp" => "bmp",
+            _ => "png",
+        };
         let dest =
             std::env::temp_dir().join(format!("kivio-ext-img-{}.{ext}", uuid::Uuid::new_v4()));
         if std::fs::copy(&img.path, &dest).is_ok() {
@@ -243,6 +254,30 @@ mod tests {
         assert_eq!(blocks[0].path, mislabeled);
         assert_eq!(blocks[0].mime, "image/png");
         assert_eq!(degraded, [no_extension]);
+    }
+
+    #[test]
+    fn native_images_require_magic_bytes_within_the_first_fourteen_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let bmp = temp.path().join("image.jpg");
+        let spoofed = temp.path().join("spoofed.png");
+        let empty = temp.path().join("empty.png");
+        std::fs::write(
+            &bmp,
+            b"BM\x12\x00\x00\x00\x00\x00\x00\x00\x0e\x00\x00\x00payload",
+        )
+        .unwrap();
+        std::fs::write(&spoofed, b"not an image\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(&empty, b"").unwrap();
+        let (native, degraded) = load_image_blocks(&[bmp, spoofed.clone(), empty.clone()], &[]);
+        assert_eq!(native.len(), 1);
+        assert_eq!(native[0].mime, "image/bmp");
+        assert_eq!(degraded, [spoofed, empty]);
+        let materialized = materialize_images_to_tempdir(&native);
+        assert_eq!(materialized.len(), 1);
+        let extension = materialized[0].extension().unwrap().to_owned();
+        std::fs::remove_file(&materialized[0]).unwrap();
+        assert_eq!(extension, "bmp");
     }
 
     #[test]
