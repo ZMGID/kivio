@@ -490,6 +490,18 @@ export function ScheduledTaskDetail({
                   {t.chatSchedulesPrecheckBadge}
                 </span>
               )}
+              {(task.modelOverride || task.thinkingLevelOverride) && (
+                <span className="kv-task-pill is-muted font-mono">
+                  {[task.modelOverride, task.thinkingLevelOverride ? `effort:${task.thinkingLevelOverride}` : null]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              )}
+              {task.silentOnNoChange && (
+                <span className="kv-task-pill is-muted">
+                  {lang === 'zh' ? 'NO_CHANGE 静默' : 'Quiet on NO_CHANGE'}
+                </span>
+              )}
             </div>
             <p className="kv-task-detail-subtitle">
               {ruleText}{tzText ? ` ${tzText}` : ''}

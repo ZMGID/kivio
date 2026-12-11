@@ -728,6 +728,9 @@ pub fn on_schedule_settled(
     task: &crate::scheduled_tasks::types::ScheduledTask,
     run: &crate::scheduled_tasks::types::TaskRun,
 ) {
+    if run.skip_kind == Some(crate::scheduled_tasks::types::TaskSkipKind::NoChange) {
+        return;
+    }
     let Some(bots) = super::try_service(app) else {
         return;
     };

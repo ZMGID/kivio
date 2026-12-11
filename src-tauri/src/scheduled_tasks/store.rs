@@ -185,6 +185,8 @@ fn can_fold_scheduled_skip(existing: &TaskRun, incoming: &TaskRun) -> bool {
             }
         }
         (RunTrigger::Webhook, Some(TaskSkipKind::Filter)) => true,
+        // A quiet model reply still incurred usage and has its own message IDs.
+        (_, Some(TaskSkipKind::NoChange)) => false,
         _ => false,
     }
 }

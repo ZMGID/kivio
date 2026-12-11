@@ -14,7 +14,10 @@ use crate::chat::{ask_user, model::PendingToolCall, tools::ArgumentPolicy};
 use crate::mcp::ChatToolDefinition;
 use crate::settings::Settings;
 use serde_json::Value;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Instant,
+};
 
 pub trait ToolDispatcher: Send + Sync {
     fn read_workspace<'a>(
@@ -32,6 +35,32 @@ pub trait ToolDispatcher: Send + Sync {
         arguments: Value,
     ) -> ToolExecutorFuture<'a>;
 }
+
+#[derive(Clone)]
+pub(crate) struct BotToolScope {
+    pub(crate) app: tauri::AppHandle,
+    pub(crate) bot_id: String,
+    pub(crate) policy: crate::bots::types::BotToolPolicy,
+}
+
+impl BotToolScope {
+    pub(crate) fn for_conversation(app: &tauri::AppHandle, bot_id: Option<&str>) -> Option<Self> {
+        let bot = crate::bots::try_service(app)?.store.get_bot(bot_id?).ok()?;
+        Some(Self {
+            app: app.clone(),
+            bot_id: bot.id,
+            policy: bot.tool_policy,
+        })
+    }
+
+    fn current_policy(&self) -> crate::bots::types::BotToolPolicy {
+        crate::bots::try_service(&self.app)
+            .and_then(|bots| bots.store.get_bot(&self.bot_id).ok())
+            .map_or_else(|| self.policy.clone(), |bot| bot.tool_policy)
+    }
+}
+
+pub(crate) const IRREVERSIBLE_WARNING: &str = "不可逆外部操作，请核对草稿内容后再放行";
 
 pub struct ToolExecutionContext<'a> {
     pub run_tools: &'a [ChatToolDefinition],
@@ -52,6 +81,9 @@ pub struct ToolExecutionContext<'a> {
     pub mcp_tool_ids: &'a [(String, String)],
     pub mcp_server_ids: &'a [String],
     pub approval_policy: &'a str,
+    pub(crate) bot_tools: Option<&'a BotToolScope>,
+    pub(crate) vault_environment: &'a [(String, String)],
+    pub(crate) vault_redactions: Option<&'a crate::bots::vault::VaultRedactions>,
     pub interactive_host: bool,
     /// The model-issued tool_call id of the call currently executing. Sub-agent
     /// progress is reported back onto the parent tool card addressed by this id.
@@ -116,6 +148,13 @@ pub trait ApplicationHost: AgentHost {
         ctx: &'a ToolExecutionContext<'a>,
         record: &'a AgentToolCall,
     ) -> AgentHostFuture<'a, bool>;
+    fn request_irreversible_tool_approval<'a>(
+        &'a self,
+        _ctx: &'a ToolExecutionContext<'a>,
+        _record: &'a AgentToolCall,
+    ) -> AgentHostFuture<'a, bool> {
+        Box::pin(async { false })
+    }
     fn request_session_consent<'a>(
         &'a self,
         _ctx: &'a ToolExecutionContext<'a>,
@@ -248,11 +287,16 @@ async fn before_tool_call(
     if let Err(error) = validate_read_only_action(tool, &call.arguments, ctx.plan_state) {
         return Ok(action_rejection(record, error));
     }
-    let requires_approval = tool_call_requires_approval(settings, tool, &call.arguments);
-    let interactive_approval = host.supports_interactive_approval();
+    let bot_policy = ctx.bot_tools.map(BotToolScope::current_policy);
+    let (irreversible, bot_allowed) = bot_tool_approval(bot_policy.as_ref(), tool, &call.arguments);
+    let requires_approval =
+        !bot_allowed && tool_call_requires_approval(settings, tool, &call.arguments);
+    let interactive_approval =
+        host.supports_interactive_approval() && (!irreversible || ctx.interactive_host);
     let asks_user = tool.source == "native" && ask_user::is_ask_user_tool_name(&tool.name);
     let policy = settings.chat_tools.approval_policy.as_str();
-    let mut needs_consent = crate::chat::agent_preparation::tool_requires_session_consent(tool)
+    let mut needs_consent = !bot_allowed
+        && crate::chat::agent_preparation::tool_requires_session_consent(tool)
         && !matches!(policy, "auto" | "always_confirm");
     if needs_consent
         && hook_approval_reason.is_none()
@@ -273,9 +317,17 @@ async fn before_tool_call(
         }
     }
     if !interactive_approval
-        && (hook_approval_reason.is_some() || requires_approval || needs_consent || asks_user)
+        && (irreversible
+            || hook_approval_reason.is_some()
+            || requires_approval
+            || needs_consent
+            || asks_user)
     {
-        let reason = "多答模式无法安全审批；请改用单模型执行，或在设置中显式选择自动授权。Interactive approval is unavailable in parallel answers; use single-model mode or explicitly select automatic authorization.";
+        let reason = if irreversible {
+            "不可逆外部操作需要逐次人工审批；当前运行没有审批通道。"
+        } else {
+            "多答模式无法安全审批；请改用单模型执行，或在设置中显式选择自动授权。Interactive approval is unavailable in parallel answers; use single-model mode or explicitly select automatic authorization."
+        };
         record.status = AgentToolStatus::Skipped;
         record.duration_ms = Some(0);
         record.completed_at = Some(chrono::Local::now().timestamp());
@@ -283,7 +335,15 @@ async fn before_tool_call(
         return Ok(ToolPreparation::Complete(record, reason.into(), Vec::new()));
     }
 
-    let hook_approved = if let Some(reason) = hook_approval_reason {
+    if irreversible && !host.request_irreversible_tool_approval(ctx, &record).await {
+        return Ok(action_rejection(
+            record,
+            "不可逆外部操作未获人工审批".into(),
+        ));
+    }
+    let hook_approved = if irreversible {
+        true
+    } else if let Some(reason) = hook_approval_reason {
         record.output = Some(reason);
         if !host.request_tool_approval(ctx, &record).await {
             record.status = AgentToolStatus::Skipped;
@@ -381,6 +441,194 @@ fn schedule_has_precheck_command(arguments: &Value) -> bool {
         .and_then(|value| value.get("command"))
         .and_then(Value::as_str)
         .is_some_and(|command| !command.trim().is_empty())
+}
+
+pub(crate) fn tool_signature(source: &str, server: Option<&str>, name: &str) -> Option<String> {
+    match source {
+        "native" => Some(format!("native:{name}")),
+        "mcp" => Some(format!("mcp:{}:{name}", server?)),
+        _ => None,
+    }
+}
+
+pub(crate) fn bot_tool_approval(
+    policy: Option<&crate::bots::types::BotToolPolicy>,
+    tool: &ChatToolDefinition,
+    arguments: &Value,
+) -> (bool, bool) {
+    let Some(policy) = policy else {
+        return (false, false);
+    };
+    let irreversible =
+        policy.gate_irreversible_actions && is_irreversible_external_action(tool, arguments);
+    let allowed = !irreversible
+        && tool_signature(&tool.source, tool.server_id.as_deref(), &tool.name)
+            .is_some_and(|signature| policy.allowed_tools.contains(&signature));
+    (irreversible, allowed)
+}
+
+pub(crate) fn is_irreversible_external_action(
+    tool: &ChatToolDefinition,
+    arguments: &Value,
+) -> bool {
+    if (!tool.read_only_actions().is_empty() && tool.is_read_only_call(arguments))
+        || tool.server_id.as_deref() == Some(crate::app_mcp::SERVER_NAME)
+    {
+        return false;
+    }
+    if tool.source == "native" {
+        return matches!(
+            tool.name.to_ascii_lowercase().as_str(),
+            "bash" | "run_command"
+        ) && [
+            "command",
+            "cmd",
+            "CommandLine",
+            "commandLine",
+            "command_line",
+        ]
+        .iter()
+        .find_map(|key| arguments.get(key).and_then(Value::as_str))
+        .is_some_and(|command| irreversible_shell(command, 0));
+    }
+    if tool.source != "mcp" {
+        return false;
+    }
+    let name = tool.name.to_ascii_lowercase().replace('-', "_");
+    static MUTATION: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|_)(?:send|post|publish|delete|remove|drop|transfer|pay|purchase|refund)(?:_|$)|merge_pull_request|create_pull_request|add_issue_comment|create_issue").unwrap()
+    });
+    let verbs = ["get_", "list_", "read_", "search_", "inspect_", "preview_"];
+    !verbs.iter().any(|prefix| name.starts_with(prefix)) && MUTATION.is_match(&name)
+}
+
+fn irreversible_shell(command: &str, depth: u8) -> bool {
+    static SQL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bdrop\s+table\b|\bdelete\s+from\b[^;]*").unwrap()
+    });
+    static WHERE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)\bwhere\b").unwrap());
+    let Some(segments) = super::turn_diff::split_shell_segments(command, true) else {
+        // A malformed / opaque shell payload cannot be reviewed as safe.
+        return true;
+    };
+    segments.iter().any(|segment| {
+        let first = segment
+            .iter()
+            .position(|word| {
+                !super::turn_diff::is_env_assignment(word)
+                    && !matches!(word.as_str(), "env" | "command" | "sudo" | "exec")
+            })
+            .unwrap_or(segment.len());
+        let Some((program, args)) = segment[first..].split_first() else {
+            return false;
+        };
+        let program = program.rsplit('/').next().unwrap_or(program);
+        if matches!(program, "echo" | "printf") {
+            return false;
+        }
+        if SQL
+            .find_iter(&segment.join(" "))
+            .any(|m| !WHERE.is_match(m.as_str()))
+        {
+            return true;
+        }
+        match program {
+            "rm" => {
+                let flags = args
+                    .iter()
+                    .take_while(|word| *word != "--")
+                    .filter_map(|word| word.strip_prefix('-').filter(|flag| !flag.is_empty()))
+                    .collect::<Vec<_>>();
+                flags.iter().any(|flag| {
+                    *flag == "-recursive" || (!flag.starts_with('-') && flag.contains(['r', 'R']))
+                }) && flags
+                    .iter()
+                    .any(|flag| *flag == "-force" || (!flag.starts_with('-') && flag.contains('f')))
+            }
+            "git" => {
+                let has = |name: &str| args.iter().any(|arg| arg == name);
+                (has("push")
+                    && args.iter().any(|arg| {
+                        matches!(arg.as_str(), "-f" | "--force" | "--force-with-lease")
+                            || arg.starts_with("--force-with-lease=")
+                            || arg.starts_with('+')
+                    }))
+                    || (has("reset") && has("--hard"))
+            }
+            "curl" | "wget" => {
+                let mut urls = Vec::new();
+                let mut write = false;
+                let mut words = args.iter();
+                while let Some(arg) = words.next() {
+                    let mut url_arg = arg.as_str();
+                    if matches!(url_arg, "-X" | "--request" | "--method") {
+                        write |= words.next().is_some_and(|verb| is_http_write_method(verb));
+                        continue;
+                    }
+                    if let Some(method) = ["-X", "--request=", "--method="]
+                        .iter()
+                        .find_map(|prefix| url_arg.strip_prefix(prefix))
+                    {
+                        write |= is_http_write_method(method);
+                        continue;
+                    }
+                    if matches!(
+                        url_arg,
+                        "-d" | "-F" | "-T" | "--form" | "--upload-file" | "--json"
+                    ) || ["--data", "--post-", "--body-"]
+                        .iter()
+                        .any(|prefix| url_arg.starts_with(prefix))
+                    {
+                        write = true;
+                        if !url_arg.contains('=') {
+                            words.next();
+                        }
+                        continue;
+                    }
+                    if (url_arg.starts_with("-d")
+                        || url_arg.starts_with("-F")
+                        || url_arg.starts_with("-T"))
+                        && url_arg.len() > 2
+                    {
+                        write = true;
+                        continue;
+                    }
+                    if url_arg == "--url" {
+                        url_arg = words.next().map_or("", String::as_str);
+                    }
+                    url_arg = url_arg.strip_prefix("--url=").unwrap_or(url_arg);
+                    if let Ok(url) = url::Url::parse(url_arg) {
+                        if matches!(url.scheme(), "http" | "https") {
+                            urls.push(url);
+                        }
+                    }
+                }
+                write
+                    && (urls.is_empty()
+                        || urls.iter().any(|url| match url.host() {
+                            Some(url::Host::Domain(domain)) => !domain
+                                .trim_end_matches('.')
+                                .eq_ignore_ascii_case("localhost"),
+                            Some(url::Host::Ipv4(address)) => !address.is_loopback(),
+                            Some(url::Host::Ipv6(address)) => !address.is_loopback(),
+                            None => true,
+                        }))
+            }
+            "sh" | "bash" | "zsh" if depth < 4 => args.windows(2).any(|pair| {
+                pair[0].starts_with('-')
+                    && pair[0].contains('c')
+                    && irreversible_shell(&pair[1], depth + 1)
+            }),
+            _ => false,
+        }
+    })
+}
+
+fn is_http_write_method(method: &str) -> bool {
+    ["POST", "PUT", "PATCH", "DELETE"]
+        .iter()
+        .any(|verb| method.eq_ignore_ascii_case(verb))
 }
 
 fn tool_call_requires_approval(
@@ -531,6 +779,13 @@ async fn execute_ask_user_call(
     )
 }
 
+pub(crate) fn redact_vault_secrets(
+    text: &str,
+    secrets: &crate::bots::vault::VaultRedactions,
+) -> String {
+    secrets.redact(text)
+}
+
 pub fn tool_requires_approval(settings: &Settings, tool: &ChatToolDefinition) -> bool {
     tool_requires_approval_for_policy(&settings.chat_tools.approval_policy, tool)
 }
@@ -636,6 +891,7 @@ pub struct RunToolSnapshot {
     pub mcp_server_ids: Vec<String>,
     pub approval_policy: String,
     pub interactive_host: bool,
+    pub(crate) bot_tools: Option<BotToolScope>,
     pub tools: Vec<ChatToolDefinition>,
 }
 impl RunToolSnapshot {
@@ -656,6 +912,7 @@ impl RunToolSnapshot {
             mcp_server_ids: ctx.mcp_server_ids.to_vec(),
             approval_policy: ctx.approval_policy.into(),
             interactive_host: ctx.interactive_host,
+            bot_tools: ctx.bot_tools.cloned(),
             tools: tools.to_vec(),
         }
     }
@@ -679,6 +936,9 @@ impl RunToolSnapshot {
             mcp_tool_ids: &self.mcp_tool_ids,
             mcp_server_ids: &self.mcp_server_ids,
             approval_policy: &self.approval_policy,
+            bot_tools: self.bot_tools.as_ref(),
+            vault_environment: &[],
+            vault_redactions: None,
             interactive_host: self.interactive_host,
         }
     }
@@ -764,14 +1024,26 @@ impl crate::chat::agent::execute::ToolExecutor for ApplicationToolExecutor {
         invocation: crate::chat::agent::execute::ToolInvocation,
     ) -> ToolExecutorFuture<'static> {
         Box::pin(async move {
+            let mut ctx = self.snapshot.context(&invocation.context);
+            let environment = ctx
+                .bot_tools
+                .map(|scope| crate::bots::vault::environment(&scope.app, &scope.bot_id))
+                .transpose()?
+                .unwrap_or_default();
+            let redactions = crate::bots::vault::VaultRedactions::new(
+                environment
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.as_str())),
+            );
+            let tool = self.definition(&invocation.tool);
+            if tool.source == "native" && matches!(tool.name.as_str(), "bash" | "run_command") {
+                ctx.vault_environment = &environment;
+            }
+            ctx.vault_redactions = Some(&redactions);
             self.dispatcher
-                .call(
-                    &invocation.progress,
-                    &self.snapshot.context(&invocation.context),
-                    self.definition(&invocation.tool),
-                    invocation.arguments,
-                )
+                .call(&invocation.progress, &ctx, tool, invocation.arguments)
                 .await
+                .map_err(|error| redact_vault_secrets(&error, &redactions))
         })
     }
 

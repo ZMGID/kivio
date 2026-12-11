@@ -364,4 +364,17 @@ describe('ScheduledTaskEditor', () => {
       },
     })))
   })
+
+  it('saves per-task thinking effort override and NO_CHANGE quiet mode', async () => {
+    render(<ScheduledTaskEditor task={task} onClose={() => undefined} onSaved={() => undefined} />)
+    fireEvent.click(screen.getByRole('button', { name: '思考等级覆盖' }))
+    fireEvent.click(await screen.findByRole('option', { name: '低' }))
+    fireEvent.click(screen.getByLabelText('无实质变化时静默（NO_CHANGE）'))
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(api.scheduledTaskSave).toHaveBeenCalledWith(expect.objectContaining({
+      thinkingLevelOverride: 'low',
+      silentOnNoChange: true,
+    })))
+  })
 })

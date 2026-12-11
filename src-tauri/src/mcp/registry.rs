@@ -46,6 +46,8 @@ pub struct NativeToolContext<'a> {
     pub mcp_server_ids: &'a [String],
     pub approval_policy: &'a str,
     pub interactive_host: bool,
+    pub(crate) vault_environment: &'a [(String, String)],
+    pub(crate) vault_redactions: Option<&'a crate::bots::vault::VaultRedactions>,
 }
 
 impl<'a> NativeToolContext<'a> {
@@ -71,6 +73,8 @@ impl<'a> NativeToolContext<'a> {
             mcp_server_ids: ctx.mcp_server_ids,
             approval_policy: ctx.approval_policy,
             interactive_host: ctx.interactive_host,
+            vault_environment: ctx.vault_environment,
+            vault_redactions: ctx.vault_redactions,
         }
     }
 }
@@ -1096,6 +1100,18 @@ pub async fn call_tool(
         .find(|server| server.id == server_id && mcp_server_is_runtime_eligible(server))
         .cloned()
         .ok_or_else(|| "MCP server is disabled or missing".to_string())?;
+    let progress = native_ctx.as_ref().and_then(|ctx| ctx.progress.as_ref());
+    let redactions = native_ctx.as_ref().and_then(|ctx| ctx.vault_redactions);
+    let report_progress = |output: String| {
+        if let Some(progress) = progress {
+            progress.report_output(match redactions {
+                Some(redactions) => {
+                    crate::chat::tool_runtime::redact_vault_secrets(&output, redactions)
+                }
+                None => output,
+            });
+        }
+    };
     // 走持久连接池：复用长连接、liveness 探活 + 透明重连、按 server_id 隔离。
     let mut result = state
         .mcp_manager()
@@ -1105,9 +1121,10 @@ pub async fn call_tool(
             &tool.name,
             arguments.clone(),
             native_ctx.as_ref().and_then(|ctx| ctx.control.as_ref()),
-            native_ctx.as_ref().and_then(|ctx| ctx.progress.as_ref()),
+            progress.map(|_| &report_progress as &(dyn Fn(String) + Sync)),
         )
         .await?;
+    crate::chat::tool_output::redact_mcp_output(&mut result, redactions);
     // R1：MCP 工具结果里的图片 artifact 直达模型——vision 主模型直喂原图，
     // 纯文本主模型走辅助视觉模型审查向分析（R2）。通用于所有 MCP server，非
     // officecli 专属；无 native_ctx（如独立调用场景）时无法解析会话 provider/
@@ -1909,6 +1926,8 @@ mod tests {
                 mcp_tool_ids: &tool_ids,
                 mcp_server_ids: &server_ids,
                 approval_policy: "auto",
+                vault_environment: &[],
+                vault_redactions: None,
                 interactive_host: false,
             };
             state.runtime_injections.queue(

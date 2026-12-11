@@ -1336,6 +1336,33 @@ pub(crate) fn delete_answer(conversation: &mut Conversation, ui_id: &str) -> Res
     Ok(())
 }
 
+/// Withdraw a completed private turn from the active transcript without adding a user-visible branch.
+pub(crate) fn retract_turn(
+    conversation: &mut Conversation,
+    user_id: &str,
+    assistant_id: &str,
+) -> Result<(), String> {
+    ensure_migrated(conversation)?;
+    for id in [assistant_id, user_id] {
+        let previous_leaf = conversation
+            .builtin_history
+            .as_ref()
+            .expect("Migrated")
+            .snapshot
+            .active_leaf();
+        replace_range(conversation, id, Vec::new(), None)?;
+        conversation.messages.retain(|message| message.id != id);
+        conversation
+            .builtin_history
+            .as_mut()
+            .expect("Migrated")
+            .bindings
+            .remove(id);
+        invalidate_summary_discarded_at(conversation, previous_leaf)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn truncate_before(conversation: &mut Conversation, ui_id: &str) -> Result<(), String> {
     let mut candidate = conversation.clone();
     ensure_migrated(&mut candidate)?;
@@ -1569,6 +1596,40 @@ mod tests {
             .filter(|message| message.role().is_some())
             .map(RuntimeMessage::text_content)
             .collect()
+    }
+
+    #[test]
+    fn retracting_a_silent_turn_clears_model_context_and_persisted_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.json");
+        let mut chat = conversation(json!([
+            message("prior", "user", "earlier question"),
+            message("answer", "assistant", "earlier answer"),
+            message("scheduled", "user", "inspect for changes"),
+            message("silent", "assistant", "NO_CHANGE"),
+            message("later", "user", "retained follow-up"),
+        ]));
+        ensure_migrated(&mut chat).unwrap();
+        retract_turn(&mut chat, "scheduled", "silent").unwrap();
+        crate::chat::storage::write_conversation_file_at_path(&path, chat).unwrap();
+        let reopened: Conversation = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            reopened
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["prior", "answer", "later"],
+        );
+        assert_eq!(
+            texts(&reopened),
+            ["earlier question", "earlier answer", "retained follow-up"]
+        );
+        assert!(reopened
+            .builtin_history
+            .unwrap()
+            .archived_branches
+            .is_empty());
     }
 
     #[test]

@@ -3501,6 +3501,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               subagent={dock.subagent.selection}
               onBackFromSubagent={dock.subagent.close}
               onOpenConversation={handleSidebarSelectConversation}
+              onSendPrompt={handleSendInteractivePrompt}
               onToggleTab={dock.setTab}
               onOpenTabRequestHandled={dock.onOpenTabRequestHandled}
               onWidthChange={dock.setWidth}

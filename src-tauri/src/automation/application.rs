@@ -261,17 +261,17 @@ impl AgentHost for WorkflowAgentHost {}
 impl crate::chat::tool_runtime::ApplicationHost for WorkflowAgentHost {
     fn request_tool_approval<'a>(
         &'a self,
-        _ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+        ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
         _record: &'a crate::chat::agent::content::AgentToolCall,
     ) -> AgentHostFuture<'a, bool> {
-        Box::pin(async { true })
+        Box::pin(async move { ctx.bot_tools.is_none() })
     }
 
     fn request_session_consent<'a>(
         &'a self,
-        _ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+        ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
     ) -> AgentHostFuture<'a, bool> {
-        Box::pin(async { true })
+        Box::pin(async move { ctx.bot_tools.is_none() })
     }
 
     fn request_user_response<'a>(
@@ -325,6 +325,7 @@ impl ToolExecutor for WorkflowToolExecutor {
                 tool,
                 &result_arguments,
                 output,
+                ctx.vault_redactions,
             )
             .await
         })
@@ -737,12 +738,12 @@ async fn run_builtin_agent_node(
             .then(|| crate::chat::memory::l1_prompt_block(app).ok().flatten())
             .flatten();
         let mounted_kbs = crate::bots::resolve_mounted_knowledge_bases(app, bot_kb_ids);
-        Some(crate::bots::runtime::build_bot_standing_instructions(
+        Some(crate::bots::runtime::build_bot_headless_instructions(
             &bots.store,
             ctx.bot,
-            &conversation_id,
             global_l1.as_deref(),
             &mounted_kbs,
+            &crate::bots::vault::prompt_handles(app, &ctx.bot.id),
         ))
     });
     let kb_prompt = crate::chat::knowledge_base::mount_system_prompt(app, bot_kb_ids, false);
@@ -828,6 +829,7 @@ async fn run_builtin_agent_node(
         model,
         history: crate::chat::agent::history::import_history(runtime_messages).into(),
         runtime_context: Some(system_prompt.context.clone()),
+        bot_turn_context: None,
         request_projection: None,
         tools,
         blocked_tool_calls: Vec::new(),
@@ -836,6 +838,10 @@ async fn run_builtin_agent_node(
         mcp_server_ids,
         settings,
         effective_chat_tools,
+        bot_tools: crate::chat::tool_runtime::BotToolScope::for_conversation(
+            app,
+            bot_ctx.as_ref().map(|ctx| ctx.bot.id.as_str()),
+        ),
         language,
         thinking_enabled: true,
         thinking_level: bot_ctx
@@ -1129,6 +1135,11 @@ async fn run_external_agent_node(
         .map_err(crate::chat::repository::repository_error)?;
 
     if let Some(ctx) = bot_ctx.as_ref() {
+        // Workflow runs start with a fresh CLI history even when reusing the conversation ID.
+        if let Some(bots) = crate::bots::try_service(app) {
+            bots.context_cache
+                .evict_conversations(&std::collections::HashSet::from([conversation.id.clone()]));
+        }
         crate::bots::runtime::on_bot_turn_started(app, &ctx.bot.id, &conversation.id);
     }
     let reply_outcome = crate::external_agents::run_external_cli_reply_in(
@@ -1142,15 +1153,22 @@ async fn run_external_agent_node(
         spec.skill_ids.first().map(|id| id.as_str()),
         AgentRunEntry::Send,
         workdir.as_deref(),
+        None,
+        None,
     )
     .await;
     if let Some(ctx) = bot_ctx.as_ref() {
-        if let Some(bots) = crate::bots::try_service(app) {
-            let _ = bots
-                .memory_turns
-                .finish_turn_guard(&bots.store, &ctx.bot.id, &conversation.id);
-            crate::bots::emit_changed(app);
-        }
+        let completed_ok = matches!(
+            reply_outcome,
+            Ok(crate::external_agents::ExternalCliTurnOutcome::Completed)
+        );
+        crate::bots::runtime::on_bot_turn_finished(
+            app,
+            &ctx.bot.id,
+            &conversation.id,
+            Some(&prompt),
+            completed_ok,
+        );
     }
     reply_outcome?.require_completed()?;
 

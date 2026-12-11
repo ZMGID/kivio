@@ -114,16 +114,19 @@ pub(crate) fn apply_plugin_bin_path(cmd: &mut Command) {
     cmd.env(key, next);
 }
 
-/// Playwright lists its extension connection URL, including the token, in CLI output.
-/// Redact before output reaches the model or is offloaded to a tool-output file.
-fn redact_shell_output(text: String, state: Option<&AppState>) -> String {
-    let Some(state) = state else { return text };
-    let settings = state.settings_read();
-    let token = &settings.chat_tools.playwright_extension_token;
-    if token.is_empty() {
-        text
-    } else {
-        text.replace(token, "[redacted]")
+fn shell_output_redactions(
+    state: Option<&AppState>,
+    environment: &[(String, String)],
+) -> crate::bots::vault::VaultRedactions {
+    let redactions = crate::bots::vault::VaultRedactions::new(
+        environment
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_str())),
+    );
+    match state {
+        Some(state) => redactions
+            .with_playwright_token(&state.settings_read().chat_tools.playwright_extension_token),
+        None => redactions,
     }
 }
 
@@ -401,7 +404,7 @@ pub async fn run_command(
     state: Option<&AppState>,
     conversation_id: Option<&str>,
 ) -> Result<String, String> {
-    run_command_with_outcome(workspace, arguments, state, conversation_id)
+    run_command_with_outcome(workspace, arguments, state, conversation_id, &[])
         .await
         .map(|(content, _)| content)
 }
@@ -411,6 +414,7 @@ pub(crate) async fn run_command_with_outcome(
     arguments: &Value,
     state: Option<&AppState>,
     conversation_id: Option<&str>,
+    environment: &[(String, String)],
 ) -> Result<(String, ShellToolOutcome), String> {
     let command = arguments
         .get("command")
@@ -451,11 +455,19 @@ pub(crate) async fn run_command_with_outcome(
         .and_then(|v| v.as_bool())
         .unwrap_or_else(|| is_long_running_dev_command(&command));
     if background {
-        return run_shell_command_background(&command, cwd, state, conversation_id).await;
+        return run_shell_command_background(&command, cwd, state, conversation_id, environment)
+            .await;
     }
 
     let timeout_ms = bash_foreground_timeout_ms(arguments);
-    let output = run_shell_command(&command, cwd, timeout_ms, state).await?;
+    let output = exec_shell_command_with_env(
+        build_shell_command(&command),
+        cwd,
+        timeout_ms,
+        state,
+        environment,
+    )
+    .await?;
     let formatted = format_command_output(&output);
     let formatted = if output.stdout_offloaded || output.stderr_offloaded {
         formatted
@@ -809,14 +821,14 @@ async fn run_shell_command_background(
     cwd: PathBuf,
     state: Option<&AppState>,
     conversation_id: Option<&str>,
+    environment: &[(String, String)],
 ) -> Result<(String, ShellToolOutcome), String> {
     let job_id = uuid::Uuid::new_v4().to_string();
     let log_path = std::env::temp_dir().join(format!("{BG_CMD_LOG_PREFIX}{job_id}.log"));
 
-    // Open the per-job log for stdout+stderr capture. Two independent handles so
-    // both streams write concurrently (the OS interleaves appends).
+    // Vault-enabled processes stream through the redactor before the shared log.
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
+    options.append(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -831,10 +843,17 @@ async fn run_shell_command_background(
 
     let mut cmd = build_shell_command(command);
     cmd.current_dir(cwd.as_path())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(stdout_file))
-        .stderr(std::process::Stdio::from(stderr_file));
+        .stdin(std::process::Stdio::null());
     apply_shell_tool_env(&mut cmd, state);
+    cmd.envs(environment.iter().map(|(name, value)| (name, value)));
+    let logs = if !environment.is_empty() && state.is_some() {
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        Some((stdout_file, stderr_file))
+    } else {
+        cmd.stdout(stdout_file).stderr(stderr_file);
+        None
+    };
     #[cfg(target_os = "windows")]
     {
         // 只用 CREATE_NO_WINDOW（+ 新进程组，便于 taskkill /T 按树杀）：cmd.exe 拿到隐藏
@@ -884,6 +903,8 @@ async fn run_shell_command_background(
     // One-shot kill channel: the waiter task owns the live Child, so it is the
     // only place that can safely race a self-exit against a kill request. The
     // registry only holds the sender, never kills a pid directly.
+    let redactions = shell_output_redactions(Some(state), environment);
+    let display_command = redactions.redact(command);
     let started = state
         .background_commands_handle()
         .start(conversation_id, || {
@@ -896,7 +917,7 @@ async fn run_shell_command_background(
                 job_id: job_id.clone(),
                 conversation_id: conversation_id.map(str::to_string),
                 pid: child.id(),
-                command: command.to_string(),
+                command: display_command.clone(),
                 cwd: cwd.display().to_string(),
                 log_path: log_path.clone(),
                 status: BackgroundCommandStatus::Running,
@@ -919,6 +940,18 @@ async fn run_shell_command_background(
         .map(|id| id.to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
+    let readers = logs.map(|(stdout_file, stderr_file)| {
+        let stdout = child.stdout.take().expect("piped background stdout");
+        let stderr = child.stderr.take().expect("piped background stderr");
+        [
+            tauri::async_runtime::spawn(write_redacted_log(
+                stdout,
+                stdout_file,
+                redactions.clone(),
+            )),
+            tauri::async_runtime::spawn(write_redacted_log(stderr, stderr_file, redactions)),
+        ]
+    });
     // Reap the child off-thread: race a self-exit against a kill request. The
     // waiter owns the Child for its whole lifetime, so a kill always targets the
     // still-live process group (no reap-then-kill TOCTOU). The OS keeps writing
@@ -945,6 +978,20 @@ async fn run_shell_command_background(
                 }
             }
         };
+        if let Some(mut readers) = readers {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                for reader in &mut readers {
+                    let _ = reader.await;
+                }
+            })
+            .await
+            .is_err()
+            {
+                for reader in readers {
+                    reader.abort();
+                }
+            }
+        }
         let reaped = !matches!(status, BackgroundCommandStatus::Error { .. });
         waiter_state.complete(&waiter_job, status);
         if reaped {
@@ -953,7 +1000,7 @@ async fn run_shell_command_background(
     });
 
     let content = format!(
-        "background: true\njob_id: {job_id}\npid: {pid_text}\ncwd: {}\ncommand: {command}\n\nStarted in the background (never-ending server). It keeps running after this tool returns until kill_background or the app exits. Check logs with bash_output (job_id: {job_id}, default wait ~30s). Finite commands that will exit should stay in the foreground — omit background and let bash wait until they finish. List jobs with bash_output (no job_id). Do not start the same dev server twice.\n",
+        "background: true\njob_id: {job_id}\npid: {pid_text}\ncwd: {}\ncommand: {display_command}\n\nStarted in the background (never-ending server). It keeps running after this tool returns until kill_background or the app exits. Check logs with bash_output (job_id: {job_id}, default wait ~30s). Finite commands that will exit should stay in the foreground — omit background and let bash wait until they finish. List jobs with bash_output (no job_id). Do not start the same dev server twice.\n",
         cwd.display()
     );
     Ok((
@@ -1221,37 +1268,67 @@ struct PipeOutput {
 /// Byte-based overlap keeps a secret split across reads out of both the
 /// retained tail and the complete log. No newline-sized allocation is used.
 struct OutputRedactor {
-    secret: Vec<u8>,
+    redactions: crate::bots::vault::VaultRedactions,
     pending: Vec<u8>,
 }
+
 impl OutputRedactor {
+    fn new(redactions: crate::bots::vault::VaultRedactions) -> Self {
+        Self {
+            redactions,
+            pending: Vec::new(),
+        }
+    }
+
     fn push(&mut self, chunk: &[u8], eof: bool) -> Vec<u8> {
-        if self.secret.is_empty() {
+        let max_len = self.redactions.max_len();
+        if max_len == 0 {
             return chunk.to_vec();
         }
         self.pending.extend_from_slice(chunk);
         let mut output = Vec::new();
         let mut offset = 0;
-        while self.pending.len().saturating_sub(offset) >= self.secret.len() {
-            if self.pending[offset..].starts_with(&self.secret) {
-                output.extend_from_slice(b"[redacted]");
-                offset += self.secret.len();
+        while offset < self.pending.len() {
+            let pending = &self.pending[offset..];
+            if !eof && pending.len() < max_len && self.redactions.has_partial_prefix(pending) {
+                break;
+            }
+            if let Some((len, marker)) = self.redactions.match_at(pending) {
+                output.extend_from_slice(marker);
+                offset += len;
             } else {
                 output.push(self.pending[offset]);
                 offset += 1;
             }
         }
         self.pending.drain(..offset);
-        if eof {
-            output.append(&mut self.pending);
-        }
         output
+    }
+}
+
+async fn write_redacted_log(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    file: std::fs::File,
+    redactions: crate::bots::vault::VaultRedactions,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut file = tokio::fs::File::from_std(file);
+    let mut redactor = OutputRedactor::new(redactions);
+    let mut chunk = [0u8; 8192];
+    loop {
+        let count = pipe.read(&mut chunk).await?;
+        file.write_all(&redactor.push(&chunk[..count], count == 0))
+            .await?;
+        file.flush().await?;
+        if count == 0 {
+            return Ok(());
+        }
     }
 }
 
 async fn capture_pipe<R: tokio::io::AsyncRead + Unpin>(
     mut pipe: R,
-    secret: Vec<u8>,
+    redactions: crate::bots::vault::VaultRedactions,
 ) -> Result<PipeOutput, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let path = std::env::temp_dir().join(format!("kivio-bash-{}.log", uuid::Uuid::new_v4()));
@@ -1266,10 +1343,7 @@ async fn capture_pipe<R: tokio::io::AsyncRead + Unpin>(
         .open(&path)
         .map_err(|err| format!("Create output log {}: {err}", path.display()))?;
     let mut file = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
-    let mut redactor = OutputRedactor {
-        secret,
-        pending: Vec::new(),
-    };
+    let mut redactor = OutputRedactor::new(redactions);
     let mut tail = Vec::new();
     let mut total = 0usize;
     let mut newlines = 0usize;
@@ -1346,10 +1420,20 @@ async fn run_shell_command(
 }
 
 async fn exec_shell_command(
+    cmd: Command,
+    cwd: PathBuf,
+    timeout_ms: Option<u64>,
+    state: Option<&AppState>,
+) -> Result<CommandOutput, String> {
+    exec_shell_command_with_env(cmd, cwd, timeout_ms, state, &[]).await
+}
+
+async fn exec_shell_command_with_env(
     mut cmd: Command,
     cwd: PathBuf,
     timeout_ms: Option<u64>,
     state: Option<&AppState>,
+    environment: &[(String, String)],
 ) -> Result<CommandOutput, String> {
     cmd.current_dir(cwd)
         // stdin 必须为 null:coding-agent 的 shell 命令绝不能读交互终端的 stdin。
@@ -1359,6 +1443,7 @@ async fn exec_shell_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     apply_shell_tool_env(&mut cmd, state);
+    cmd.envs(environment.iter().map(|(name, value)| (name, value)));
     #[cfg(target_os = "windows")]
     {
         // 与后台路径同一组旗标：用户 Stop 会 drop 这个 future，KillProcessGroupOnDrop
@@ -1385,16 +1470,7 @@ async fn exec_shell_command(
     let child_pid = child.id();
     let stdout = child.stdout.take().ok_or("Command stdout unavailable")?;
     let stderr = child.stderr.take().ok_or("Command stderr unavailable")?;
-    let secret = state
-        .map(|state| {
-            state
-                .settings_read()
-                .chat_tools
-                .playwright_extension_token
-                .as_bytes()
-                .to_vec()
-        })
-        .unwrap_or_default();
+    let redactions = shell_output_redactions(state, environment);
     let wait = async {
         let (status, stdout, stderr) = tokio::try_join!(
             async {
@@ -1403,8 +1479,8 @@ async fn exec_shell_command(
                     .await
                     .map_err(|err| format!("Command failed: {err}"))
             },
-            capture_pipe(stdout, secret.clone()),
-            capture_pipe(stderr, secret)
+            capture_pipe(stdout, redactions.clone()),
+            capture_pipe(stderr, redactions)
         )?;
         Ok::<_, String>(CommandOutput {
             status_code: status.code(),
@@ -1434,7 +1510,7 @@ async fn exec_shell_command(
                 }
                 kill_on_cancel.disarm();
                 return match tokio::time::timeout(std::time::Duration::from_secs(2), wait).await {
-                    Ok(Ok(output)) => Err(redact_shell_output(format_timeout_with_partial(timeout_ms, &output), state)),
+                    Ok(Ok(output)) => Err(format_timeout_with_partial(timeout_ms, &output)),
                     Ok(Err(err)) => Err(format!(
                         "Command timed out after {timeout_ms}ms and was killed ({err})"
                     )),
@@ -1525,10 +1601,13 @@ mod tests {
             tokio::task::yield_now().await;
             writer.write_all(&body.as_bytes()[8192..]).await.unwrap();
         });
-        let captured = capture_pipe(reader, secret.as_bytes().to_vec())
-            .await
-            .unwrap()
-            .text;
+        let captured = capture_pipe(
+            reader,
+            crate::bots::vault::VaultRedactions::default().with_playwright_token(secret),
+        )
+        .await
+        .unwrap()
+        .text;
         producer.await.unwrap();
         let path = captured
             .lines()
@@ -1550,6 +1629,49 @@ mod tests {
             );
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vault_environment_is_injected_and_redacted_from_background_log_and_result() {
+        let state = bg_test_state();
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = NativeToolWorkspace::global(&[]);
+        let secret = "private/test value-abcd";
+        let handle = "KIVIO_SECRET_BASH_TEST";
+        let environment = [(handle.to_owned(), secret.to_owned())];
+        let args = serde_json::json!({
+            "cwd": dir.path(),
+            "command": r#"printf '%s' "$KIVIO_SECRET_BASH_TEST""#,
+            "background": true
+        });
+        let (_, outcome) = run_command_with_outcome(
+            &workspace,
+            &args,
+            Some(&state),
+            Some("vault-bot"),
+            &environment,
+        )
+        .await
+        .unwrap();
+        let job_id = outcome.job_id.unwrap();
+        let view = bash_output(
+            &state,
+            &serde_json::json!({"job_id": job_id, "wait_ms": 5_000}),
+            Some("vault-bot"),
+        )
+        .await
+        .unwrap();
+        let marker = format!("[REDACTED:{handle}]");
+        assert!(view.contains(&marker));
+        assert!(!view.contains(secret));
+        let log = state
+            .background_commands_handle()
+            .snapshot(&job_id, Some("vault-bot"))
+            .unwrap()
+            .log_path;
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), marker);
+        std::fs::remove_file(log).unwrap();
     }
 
     #[test]

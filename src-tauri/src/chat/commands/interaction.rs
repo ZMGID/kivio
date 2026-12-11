@@ -1061,9 +1061,88 @@ pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
     interaction_id: &str,
     remember: bool,
 ) -> crate::chat::interaction_state::ToolApprovalOutcome {
+    request_tool_approval_card(
+        app,
+        state,
+        conversation_id,
+        run_id,
+        generation,
+        record,
+        interaction_id,
+        remember,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn request_bot_tool_approval<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    conversation_id: &str,
+    run_id: &str,
+    generation: u64,
+    record: &ToolCallRecord,
+    interaction_id: &str,
+    bot_id: &str,
+    signature: Option<&str>,
+    irreversible: bool,
+) -> bool {
+    let mut record = record.clone();
+    if irreversible {
+        let mut args = serde_json::from_str::<Value>(&record.arguments).unwrap_or(Value::Null);
+        if !args.is_object() {
+            args = serde_json::json!({ "args": args });
+        }
+        args["_kivioApprovalWarning"] = crate::chat::tool_runtime::IRREVERSIBLE_WARNING.into();
+        record.arguments = args.to_string();
+    }
+    let remember = !irreversible && signature.is_some();
+    let outcome = request_tool_approval_card(
+        app,
+        state,
+        conversation_id,
+        run_id,
+        generation,
+        &record,
+        interaction_id,
+        remember,
+        signature,
+    )
+    .await;
+    if let Some(signature) = signature.filter(|_| remember && outcome.approved && outcome.always) {
+        let stored = crate::bots::try_service(app).is_some_and(|bots| {
+            match bots.store.allow_tool(bot_id, signature.to_owned()) {
+                Ok(changed) => {
+                    if changed {
+                        crate::bots::emit_changed(app);
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        if !stored {
+            return false;
+        }
+    }
+    outcome.approved
+}
+
+async fn request_tool_approval_card<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    conversation_id: &str,
+    run_id: &str,
+    generation: u64,
+    record: &ToolCallRecord,
+    interaction_id: &str,
+    remember: bool,
+    bot_signature: Option<&str>,
+) -> crate::chat::interaction_state::ToolApprovalOutcome {
     // 用户此前对该工具按过「总是允许」→ 本对话内直接放行，不弹卡、不占挂起表。
     // 内置 agent 与外部 CLI 都走这个函数，所以一处判断两条路同时生效。
     if remember
+        && bot_signature.is_none()
         && state
             .chat_interactions()
             .has_tool_always_allow(conversation_id, &record.name)
@@ -1077,7 +1156,7 @@ pub(crate) async fn request_scoped_tool_approval<R: tauri::Runtime>(
     let rx = state.chat_interactions().begin_scoped_tool_approval(
         interaction_id,
         conversation_id,
-        &record.name,
+        bot_signature.unwrap_or(&record.name),
         remember,
     );
     let summary = format_tool_approval_summary(record);

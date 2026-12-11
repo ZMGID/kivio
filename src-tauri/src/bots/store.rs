@@ -13,7 +13,8 @@ use uuid::Uuid;
 use super::templates::find_template;
 use super::types::{
     Bot, BotAvatar, BotConnectorSlot, BotCreateInput, BotExclusiveSkill, BotHomeDocument,
-    BotRuntimeSelection, BotSummary, BotTemplate, BotTidyUpConfig, BotUpdateInput, BotsSnapshot,
+    BotPageSummary, BotRuntimeSelection, BotSummary, BotTemplate, BotTidyUpConfig, BotUpdateInput,
+    BotsSnapshot,
 };
 
 #[path = "direct_store.rs"]
@@ -394,6 +395,7 @@ impl BotStore {
             // ADR-0004: newly created bots go to the very top of the manual order.
             let min_order = existing.iter().map(|b| b.sort_order).min().unwrap_or(1);
             let bot = Bot {
+                tool_policy: Default::default(),
                 id: bot_id.clone(),
                 slug,
                 name: name.clone(),
@@ -563,6 +565,12 @@ impl BotStore {
             if let Some(stale_days) = patch.items_stale_days {
                 bot.items_stale_days = stale_days.min(90);
             }
+            if let Some(policy) = patch.tool_policy {
+                if !matches!(policy.approval_policy.as_str(), "inherit" | "auto" | "readonly_auto_sensitive_confirm" | "always_confirm") {
+                    return Err("无效的 Bot 工具审批策略".into());
+                }
+                bot.tool_policy = policy;
+            }
             if let Some(connector_opt) = patch.connector {
                 bot.connector = connector_opt;
             }
@@ -577,6 +585,22 @@ impl BotStore {
 
         self.sync_managed_home_files_latest(&updated.id)?;
         Ok(updated)
+    }
+
+    pub(crate) fn allow_tool(&self, bot_id: &str, signature: String) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            let mut bot = self.get_bot(bot_id)?;
+            if bot.tool_policy.allowed_tools.contains(&signature) {
+                return Ok(false);
+            }
+            bot.tool_policy.allowed_tools.push(signature);
+            bot.updated_at = now_secs();
+            update_bot_row(conn, &bot)?;
+            self.cache
+                .write()
+                .rebuild_from(load_all_bots_from_conn(conn)?);
+            Ok(true)
+        })
     }
 
     pub(super) fn pending_runtime_owner(
@@ -684,6 +708,111 @@ impl BotStore {
             Ok(())
         })?;
         Ok(bot)
+    }
+
+    pub(crate) fn list_pages(&self, bot_id: &str) -> Result<Vec<BotPageSummary>, String> {
+        self.with_conn(|conn| {
+            let bot = self.get_bot(bot_id)?;
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "{PAGE_SELECT} WHERE bot_id = ?1 ORDER BY updated_at DESC, slug"
+                ))
+                .map_err(page_db_error)?;
+            let rows = stmt
+                .query_map([&bot.id], read_page_row)
+                .map_err(page_db_error)?;
+            rows.collect::<Result<_, _>>().map_err(page_db_error)
+        })
+    }
+
+    pub(crate) fn save_page(
+        &self,
+        bot_id: &str,
+        slug: &str,
+        title: &str,
+        height: u32,
+        conversation_id: &str,
+        html: &str,
+    ) -> Result<BotPageSummary, String> {
+        validate_page_slug(slug)?;
+        self.with_conn(|conn| {
+            let bot = self.get_bot(bot_id)?;
+            let path = self.page_path(&bot, slug, true)?;
+            let previous = read_page_file(&path)?;
+            let tx = conn.transaction().map_err(page_db_error)?;
+            let updated_at = now_secs();
+            tx.execute(
+                "INSERT INTO bot_pages (id, bot_id, slug, title, height, source_conversation_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (bot_id, slug) DO UPDATE SET title = excluded.title,
+                    height = excluded.height, source_conversation_id = excluded.source_conversation_id,
+                    updated_at = excluded.updated_at, revision = bot_pages.revision + 1",
+                params![format!("page:{}", Uuid::new_v4()), bot.id, slug, title, height, conversation_id, updated_at],
+            ).map_err(page_db_error)?;
+            let page = find_page(&tx, &bot.id, slug)?;
+            write_page_file(&path, html)?;
+            if let Err(error) = tx.commit() {
+                return Err(page_commit_error(error, &path, previous));
+            }
+            Ok(page)
+        })
+    }
+
+    pub(crate) fn read_page(
+        &self,
+        bot_id: &str,
+        page_id: &str,
+    ) -> Result<(BotPageSummary, String), String> {
+        self.with_conn(|conn| {
+            let bot = self.get_bot(bot_id)?;
+            let page = find_page(conn, &bot.id, page_id)?;
+            let path = self.page_path(&bot, &page.slug, false)?;
+            let html = read_page_file(&path)?.ok_or("常驻看板 HTML 文件不存在")?;
+            Ok((page, html))
+        })
+    }
+
+    pub(crate) fn delete_page(&self, bot_id: &str, page_id: &str) -> Result<(), String> {
+        self.with_conn(|conn| {
+            let bot = self.get_bot(bot_id)?;
+            let tx = conn.transaction().map_err(page_db_error)?;
+            let page = find_page(&tx, &bot.id, page_id)?;
+            let path = self.page_path(&bot, &page.slug, false)?;
+            let previous = read_page_file(&path)?;
+            tx.execute("DELETE FROM bot_pages WHERE id = ?1", [&page.id])
+                .map_err(page_db_error)?;
+            if previous.is_some() {
+                fs::remove_file(&path).map_err(|err| format!("删除常驻看板文件失败：{err}"))?;
+            }
+            tx.commit()
+                .map_err(|error| page_commit_error(error, &path, previous))
+        })
+    }
+
+    fn page_path(&self, bot: &Bot, slug: &str, create: bool) -> Result<PathBuf, String> {
+        validate_page_slug(slug)?;
+        if !is_safe_slug(&bot.slug) {
+            return Err("非法 Bot 家目录标识".into());
+        }
+        let home = self.bot_home_dir(bot);
+        if !home.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Err("Bot 家目录不存在或不安全".into());
+        }
+        verify_home_ownership_strict(&home, &bot.id)?;
+        let pages = home.join("pages");
+        if create {
+            match fs::create_dir(&pages) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(format!("创建常驻看板目录失败：{err}")),
+            }
+        }
+        match pages.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("常驻看板目录不安全".into()),
+        }
+        Ok(pages.join(format!("{slug}.html")))
     }
 
     // ===== Fast mtime-cached Home Document Reads & CAS Writes =====
@@ -870,6 +999,117 @@ impl BotStore {
 }
 
 // ===== Pure Helpers, Schema & File Initialization =====
+
+const PAGE_SELECT: &str = "SELECT id, bot_id, slug, title, height, revision,
+    source_conversation_id, updated_at FROM bot_pages";
+
+pub(crate) fn validate_page_slug(slug: &str) -> Result<(), String> {
+    let mut bytes = slug.bytes();
+    if slug.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        Ok(())
+    } else {
+        Err("page_id must match ^[a-z0-9][a-z0-9_-]{0,63}$".into())
+    }
+}
+
+fn find_page(conn: &Connection, bot_id: &str, page_id: &str) -> Result<BotPageSummary, String> {
+    conn.query_row(
+        &format!("{PAGE_SELECT} WHERE bot_id = ?1 AND (slug = ?2 OR id = ?2)"),
+        [bot_id, page_id],
+        read_page_row,
+    )
+    .optional()
+    .map_err(page_db_error)?
+    .ok_or_else(|| "Bot 常驻看板不存在".into())
+}
+
+fn read_page_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotPageSummary> {
+    Ok(BotPageSummary {
+        id: row.get(0)?,
+        bot_id: row.get(1)?,
+        slug: row.get(2)?,
+        title: row.get(3)?,
+        height: row.get(4)?,
+        revision: row.get(5)?,
+        source_conversation_id: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn page_db_error(err: rusqlite::Error) -> String {
+    format!("访问 Bot 常驻看板记录失败：{err}")
+}
+
+fn read_page_file(path: &Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err("常驻看板文件不安全".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("检查常驻看板文件失败：{err}")),
+    }
+    let file = options
+        .open(path)
+        .map_err(|err| format!("打开常驻看板失败：{err}"))?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err("常驻看板文件不安全".into());
+    }
+    let mut html = String::new();
+    let limit = crate::html_render::MAX_PAGE_BYTES;
+    file.take(limit as u64 + 1)
+        .read_to_string(&mut html)
+        .map_err(|err| format!("读取常驻看板失败：{err}"))?;
+    if html.len() > limit {
+        return Err("常驻看板 HTML 超出大小限制".into());
+    }
+    Ok(Some(html))
+}
+
+fn write_page_file(path: &Path, html: &str) -> Result<(), String> {
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().expect("page directory"))
+        .map_err(|err| format!("创建常驻看板临时文件失败：{err}"))?;
+    staged
+        .write_all(html.as_bytes())
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|err| format!("写入常驻看板失败：{err}"))?;
+    staged
+        .persist(path)
+        .map_err(|err| format!("保存常驻看板失败：{err}"))?;
+    Ok(())
+}
+
+fn page_commit_error(err: rusqlite::Error, path: &Path, previous: Option<String>) -> String {
+    let rollback = match previous {
+        Some(html) => write_page_file(path, &html),
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.to_string()),
+        },
+    };
+    match rollback {
+        Ok(()) => page_db_error(err),
+        Err(restore_error) => format!(
+            "{}，恢复常驻看板文件失败：{restore_error}",
+            page_db_error(err)
+        ),
+    }
+}
 
 pub fn compute_text_signature(text: &str) -> String {
     let mut hasher = Sha256::new();
@@ -1539,12 +1779,25 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             items_stale_days      INTEGER NOT NULL DEFAULT 5,
             items_seen_event_id   INTEGER NOT NULL DEFAULT 0,
             connector_json        TEXT,
+            tool_policy_json      TEXT,
             sort_order            INTEGER NOT NULL DEFAULT 0,
             created_at            INTEGER NOT NULL,
             updated_at            INTEGER NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_name_nocase
             ON bots(name COLLATE NOCASE);
+
+        CREATE TABLE IF NOT EXISTS bot_pages (
+            id TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            slug TEXT NOT NULL,
+            title TEXT NOT NULL,
+            height INTEGER NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            source_conversation_id TEXT,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(bot_id, slug)
+        );
 
         CREATE TABLE IF NOT EXISTS bot_pending_runtime (
             bot_id           TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -1650,29 +1903,27 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("initialize bots.sqlite schema: {e}"))?;
 
-    let has_kb_col = {
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(bots)")
-            .map_err(|e| format!("inspect bots schema: {e}"))?;
-        let mut rows = stmt
-            .query([])
-            .map_err(|e| format!("query bots schema: {e}"))?;
-        let mut found = false;
-        while let Some(row) = rows.next().map_err(|e| format!("read bots schema: {e}"))? {
-            let name: String = row.get(1).unwrap_or_default();
-            if name == "knowledge_base_ids_json" {
-                found = true;
-                break;
-            }
-        }
-        found
-    };
-    if !has_kb_col {
-        conn.execute(
+    for (column, migration) in [
+        (
+            "knowledge_base_ids_json",
             "ALTER TABLE bots ADD COLUMN knowledge_base_ids_json TEXT NOT NULL DEFAULT '[]'",
-            [],
-        )
-        .map_err(|e| format!("migrate bots knowledge_base_ids_json column: {e}"))?;
+        ),
+        (
+            "tool_policy_json",
+            "ALTER TABLE bots ADD COLUMN tool_policy_json TEXT",
+        ),
+    ] {
+        let found: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('bots') WHERE name = ?1)",
+                [column],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("inspect bots schema: {e}"))?;
+        if !found {
+            conn.execute(migration, [])
+                .map_err(|e| format!("migrate bots {column} column: {e}"))?;
+        }
     }
 
     let links_sql: Option<String> = conn
@@ -1729,8 +1980,8 @@ fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             id, slug, name, avatar_json, color, home_conversation_id, runtime_json,
             inherit_global_l1, knowledge_base_ids_json, paused, first_run, template_id, tidy_up_json,
             items_stale_days, items_seen_event_id, connector_json, sort_order,
-            created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            created_at, updated_at, tool_policy_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             bot.id,
             bot.slug,
@@ -1751,6 +2002,7 @@ fn insert_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             bot.sort_order,
             bot.created_at,
             bot.updated_at,
+            serde_json::to_string(&bot.tool_policy).map_err(|e| e.to_string())?,
         ],
     )
     .map_err(|e| format!("insert bot row: {e}"))?;
@@ -1788,8 +2040,9 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             items_stale_days = ?11,
             items_seen_event_id = ?12,
             connector_json = ?13,
-            updated_at = ?14
-         WHERE id = ?15",
+            updated_at = ?14,
+            tool_policy_json = ?15
+         WHERE id = ?16",
         params![
             bot.name,
             avatar_json,
@@ -1805,6 +2058,7 @@ fn update_bot_row(conn: &Connection, bot: &Bot) -> Result<(), String> {
             bot.items_seen_event_id,
             connector_json,
             bot.updated_at,
+            serde_json::to_string(&bot.tool_policy).map_err(|e| e.to_string())?,
             bot.id,
         ],
     )
@@ -1818,7 +2072,7 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
             "SELECT id, slug, name, avatar_json, color, home_conversation_id, runtime_json,
                     inherit_global_l1, paused, first_run, template_id, tidy_up_json,
                     items_stale_days, items_seen_event_id, connector_json, sort_order,
-                    created_at, updated_at, knowledge_base_ids_json
+                    created_at, updated_at, knowledge_base_ids_json, tool_policy_json
              FROM bots
              ORDER BY sort_order ASC, created_at DESC",
         )
@@ -1868,6 +2122,10 @@ fn load_all_bots_from_conn(conn: &Connection) -> Result<Vec<Bot>, String> {
                 items_stale_days: row.get::<_, i64>(12)?.max(0) as u32,
                 items_seen_event_id: row.get(13)?,
                 connector,
+                tool_policy: row
+                    .get::<_, Option<String>>(19)?
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default(),
                 sort_order: row.get(15)?,
                 created_at: row.get(16)?,
                 updated_at: row.get(17)?,
@@ -1903,6 +2161,151 @@ pub(crate) fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_pages_are_bot_scoped_versioned_and_cascade_on_delete() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().into()).unwrap();
+        let make_bot = |name: &str| {
+            store
+                .create_bot(BotCreateInput {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0
+        };
+        let bot = make_bot("Publisher");
+        let other = make_bot("Other Publisher");
+        let path = store.bot_home_dir(&bot).join("pages/overview.html");
+        let page = store
+            .save_page(&bot.id, "overview", "Overview", 420, "conv-1", "<p>v1</p>")
+            .unwrap();
+        assert_eq!(page.revision, 1);
+        let updated = store
+            .save_page(
+                &bot.id,
+                "overview",
+                "Daily overview",
+                520,
+                "conv-2",
+                "<p>v2</p>",
+            )
+            .unwrap();
+        assert_eq!(updated.id, page.id);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "<p>v2</p>");
+        assert_eq!(
+            serde_json::to_value(&updated).unwrap(),
+            json!({
+                "id": page.id, "botId": bot.id, "slug": "overview", "title": "Daily overview",
+                "height": 520, "revision": 2, "sourceConversationId": "conv-2",
+                "updatedAt": updated.updated_at,
+            })
+        );
+        assert!(store.read_page(&other.id, &page.id).is_err());
+        assert!(store.delete_page(&other.id, &page.id).is_err());
+        for slug in [
+            "",
+            "../escape",
+            "deep/path",
+            "a\\escape",
+            "Upper",
+            " leading",
+            "a.html",
+            "_a",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                store
+                    .save_page(&bot.id, slug, "Rejected", 420, "conv-1", "outside")
+                    .is_err(),
+                "{slug:?}"
+            );
+        }
+        assert!(!path
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("escape.html")
+            .exists());
+        drop(store);
+        let reopened = BotStore::open(dir.path().into()).unwrap();
+        assert_eq!(reopened.list_pages(&bot.id).unwrap(), [updated.clone()]);
+        assert_eq!(
+            reopened.read_page(&bot.id, &page.id).unwrap(),
+            (updated, "<p>v2</p>".into())
+        );
+        reopened.delete_page(&bot.id, "overview").unwrap();
+        assert!(!path.exists());
+        assert!(reopened.list_pages(&bot.id).unwrap().is_empty());
+        reopened
+            .save_page(&bot.id, "daily", "Daily", 420, "conv-1", "<p>daily</p>")
+            .unwrap();
+        reopened.delete_bot(&bot.id).unwrap();
+        reopened
+            .with_conn(|conn| {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM bot_pages WHERE bot_id = ?1",
+                        [&bot.id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_pages_reject_symlink_directories_and_foreign_homes() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = BotStore::open(dir.path().join("bots")).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "Publisher".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let home = store.bot_home_dir(&bot);
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("overview.html"), "<p>outside</p>").unwrap();
+        store
+            .save_page(&bot.id, "overview", "Safe", 420, "conv", "<p>safe</p>")
+            .unwrap();
+        fs::remove_dir_all(home.join("pages")).unwrap();
+        symlink(&outside, home.join("pages")).unwrap();
+        assert!(store
+            .save_page(&bot.id, "overview", "Unsafe", 420, "conv", "<p>bad</p>")
+            .is_err());
+        assert!(store.read_page(&bot.id, "overview").is_err());
+        assert!(store.delete_page(&bot.id, "overview").is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("overview.html")).unwrap(),
+            "<p>outside</p>"
+        );
+        fs::remove_file(home.join("pages")).unwrap();
+        fs::write(home.join("bot.json"), r#"{"id":"another-bot"}"#).unwrap();
+        assert!(store
+            .save_page(
+                &bot.id,
+                "overview",
+                "Wrong owner",
+                420,
+                "conv",
+                "<p>bad</p>"
+            )
+            .is_err());
+        assert!(!home.join("pages").exists());
+    }
 
     #[test]
     fn bot_runtime_switch_keeps_unapplied_topics_across_restart() {
@@ -2161,6 +2564,10 @@ mod tests {
         let store = BotStore::open(root.clone()).unwrap();
         let legacy = store.get_bot("bot_legacy").unwrap();
         assert!(legacy.knowledge_base_ids.is_empty());
+        assert_eq!(
+            legacy.tool_policy,
+            crate::bots::types::BotToolPolicy::default()
+        );
 
         let (bot, _) = store
             .create_bot(BotCreateInput {
@@ -2232,6 +2639,59 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn bot_tool_policy_updates_and_approved_signatures_survive_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BotStore::open(root.path().to_path_buf()).unwrap();
+        let create = |name: &str| {
+            store
+                .create_bot(BotCreateInput {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0
+        };
+        let owner = create("操作者");
+        let peer = create("旁观者");
+        let policy = crate::bots::types::BotToolPolicy {
+            approval_policy: "always_confirm".into(),
+            gate_irreversible_actions: false,
+            allowed_tools: vec!["native:write".into()],
+        };
+        store
+            .update_bot(
+                &owner.id,
+                BotUpdateInput {
+                    tool_policy: Some(policy.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let signature = "mcp:service:edit_draft";
+        assert!(store.allow_tool(&owner.id, signature.into()).unwrap());
+        assert!(!store.allow_tool(&owner.id, signature.into()).unwrap());
+        drop(store);
+        let reopened = BotStore::open(root.path().to_path_buf()).unwrap();
+        let actual = reopened.get_bot(&owner.id).unwrap().tool_policy;
+        assert_eq!(actual.approval_policy, policy.approval_policy);
+        assert!(!actual.gate_irreversible_actions);
+        assert_eq!(actual.allowed_tools, vec!["native:write", signature]);
+        assert!(reopened
+            .get_bot(&peer.id)
+            .unwrap()
+            .tool_policy
+            .allowed_tools
+            .is_empty());
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::json!({
+                "approvalPolicy":"always_confirm", "gateIrreversibleActions":false,
+                "allowedTools":["native:write",signature]
+            })
+        );
+    }
+
     #[test]
     fn bot_home_files_and_exclusive_skills_reject_symlinks() {
         use std::os::unix::fs::symlink;

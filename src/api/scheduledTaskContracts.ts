@@ -49,7 +49,7 @@ export type ScheduledTaskRunStatus =
   | 'skipped'
   | 'interrupted'
 
-export type ScheduledTaskSkipKind = 'missed' | 'precheck' | 'filter' | 'duplicateQueued' | 'cancelled'
+export type ScheduledTaskSkipKind = 'missed' | 'precheck' | 'filter' | 'duplicateQueued' | 'cancelled' | 'noChange'
 
 export interface ScheduledTaskPrecheckResult {
   command: string
@@ -85,6 +85,10 @@ export interface ScheduledTask {
   lastError: string | null
   missedRunGraceMinutes?: number
   precheck?: ScheduledTaskPrecheck | null
+  providerIdOverride?: string | null
+  modelOverride?: string | null
+  thinkingLevelOverride?: 'off' | 'low' | 'medium' | 'high' | null
+  silentOnNoChange?: boolean
   usageSummary?: ScheduledTaskUsageSummary
   source: 'user' | 'chat'
   createdAt: number
@@ -102,6 +106,10 @@ export interface ScheduledTaskInput {
   enabled?: boolean
   missedRunGraceMinutes?: number | null
   precheck?: ScheduledTaskPrecheck | null
+  providerIdOverride?: string | null
+  modelOverride?: string | null
+  thinkingLevelOverride?: 'off' | 'low' | 'medium' | 'high' | null
+  silentOnNoChange?: boolean | null
 }
 
 export interface ScheduledTaskRun {

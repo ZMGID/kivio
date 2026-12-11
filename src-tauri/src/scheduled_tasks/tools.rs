@@ -94,7 +94,9 @@ pub fn tool_definition() -> ChatToolDefinition {
                     },
                     "required": ["command"]
                 },
-                "id": {"type":"string"}, "enabled": {"type":"boolean"}
+                "id": {"type":"string"}, "enabled": {"type":"boolean"},
+                "thinking_level_override": {"type":"string", "enum":["off","low","medium","high"], "description":"Thinking level for this task only."},
+                "silent_on_no_change": {"type":"boolean", "description":"Ask for NO_CHANGE and retract the turn without notifying if no change is found."}
             }, "required":["action"]
         }),
         sensitive: false, annotations: None, output_schema: None,
@@ -175,6 +177,8 @@ struct CreateArgs {
     missed_run_grace_minutes: Option<u32>,
     #[serde(default)]
     precheck: Option<PrecheckArgs>,
+    thinking_level_override: Option<String>,
+    silent_on_no_change: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +193,8 @@ struct UpdateArgs {
     missed_run_grace_minutes: Option<u32>,
     #[serde(default)]
     precheck: Option<PrecheckArgs>,
+    thinking_level_override: Option<String>,
+    silent_on_no_change: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -563,6 +569,10 @@ fn dispatch<R: Runtime>(
                     enabled: Some(true),
                     missed_run_grace_minutes: args.missed_run_grace_minutes,
                     precheck: args.precheck.map(Into::into),
+                    provider_id_override: None,
+                    model_override: None,
+                    thinking_level_override: args.thinking_level_override,
+                    silent_on_no_change: args.silent_on_no_change,
                 },
                 TaskSource::Chat,
                 now,
@@ -602,6 +612,12 @@ fn dispatch<R: Runtime>(
                         .precheck
                         .map(Into::into)
                         .or_else(|| task.precheck.clone()),
+                    provider_id_override: task.provider_id_override.clone(),
+                    model_override: task.model_override.clone(),
+                    thinking_level_override: args
+                        .thinking_level_override
+                        .or_else(|| task.thinking_level_override.clone()),
+                    silent_on_no_change: args.silent_on_no_change,
                 },
                 task.source,
                 now,
@@ -753,6 +769,10 @@ fn describe(task: &ScheduledTask) -> Value {
         "lastRunStatus": task.last_run_status,
         "missedRunGraceMinutes": task.missed_run_grace_minutes,
         "precheck": task.precheck,
+        "providerIdOverride": task.provider_id_override,
+        "modelOverride": task.model_override,
+        "thinkingLevelOverride": task.thinking_level_override,
+        "silentOnNoChange": task.silent_on_no_change,
         "runCount": task.run_count,
         "lastError": task.last_error,
     })
@@ -826,11 +846,15 @@ mod tests {
             "name": "Cabinet reminder",
             "prompt": "Check the supply cabinet",
             "delay_minutes": 20,
+            "thinking_level_override": "low",
+            "silent_on_no_change": true,
             "conversationId": "other"
         });
         let created = call("caller", false, create.clone()).unwrap();
         let id = created["created"]["id"].as_str().unwrap();
         assert_eq!(svc.get(id).unwrap().conversation_id, "caller");
+        assert_eq!(created["created"]["thinkingLevelOverride"], "low");
+        assert_eq!(created["created"]["silentOnNoChange"], true);
         assert_eq!(
             call("caller", true, json!({ "action": "list" })).unwrap()["tasks"][0]["id"],
             id

@@ -129,6 +129,7 @@ export function runStatusLabel(
   if (status === 'skipped') {
     if (skipKind === 'precheck') return t.chatSchedulesPrecheckSkipped
     if (skipKind === 'filter') return t.chatSchedulesFilterSkipped
+    if (skipKind === 'noChange') return t.chatSchedulesNoChangeSkipped
     if (skipKind === 'missed') return t.chatSchedulesMissedSkipped
     if (skipKind === 'cancelled') return t.chatSchedulesCancelledSkipped
     return t.chatSchedulesSkipped

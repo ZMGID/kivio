@@ -249,6 +249,7 @@ const DOCK_TREE_EXPANDED_MAX_KEYS = 50
 
 export type RememberedDockTab =
   | 'bot_items'
+  | 'bot_pages'
   | 'bot_memory'
   | 'bot_chats'
   | 'bot_settings'

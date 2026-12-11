@@ -639,6 +639,7 @@ pub(crate) async fn chat_regenerate_message(
         None,
         crate::chat::agent::AgentRunEntry::Regenerate,
         None,
+        Default::default(),
     )
     .await;
     if reply_outcome.as_ref().is_err_and(|e| e == "cancelled") {
@@ -2486,6 +2487,7 @@ pub(crate) async fn chat_reply_with_model(
         Some(&arm),
         false,
         None,
+        Default::default(),
     )
     .await;
     if let Some((bot_id, conv_id)) = bot_guard {

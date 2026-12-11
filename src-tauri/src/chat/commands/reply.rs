@@ -44,6 +44,122 @@ use super::tooling::{
     await_chat_tool_discovery, list_tools_for_chat, resolve_request_skill,
 };
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReplyOptions<'a> {
+    pub provider_id: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub thinking_level: Option<&'a str>,
+    pub silent_on_no_change: bool,
+    pub(crate) silent_terminal: Option<&'a SilentReplyTerminal<'a>>,
+}
+
+impl<'a> ReplyOptions<'a> {
+    pub(super) fn requires_single_reply(self) -> bool {
+        self.silent_on_no_change || self.overrides_model() || self.thinking_level.is_some()
+    }
+
+    fn overrides_model(self) -> bool {
+        self.provider_id.is_some() || self.model.is_some()
+    }
+
+    pub(super) fn selection<'b>(&'b self, conversation: &'b Conversation) -> (&'b str, &'b str) {
+        (
+            self.provider_id.unwrap_or(&conversation.provider_id),
+            self.model.unwrap_or(&conversation.model),
+        )
+    }
+
+    pub(super) fn thinking(
+        self,
+        conversation: &Conversation,
+        settings: &crate::settings::Settings,
+        provider: Option<&crate::settings::ModelProvider>,
+        model: &str,
+    ) -> Result<(bool, Option<String>), String> {
+        let resolve =
+            |level| resolve_thinking(level, settings.chat.thinking_enabled, provider, model);
+        resolve(
+            self.thinking_level
+                .or(conversation.thinking_level.as_deref()),
+        )
+        .or_else(|error| {
+            // An inherited effort may be specific to the old model. Use the new
+            // model's default if the task changed the model without choosing an effort.
+            if self.thinking_level.is_none() && self.overrides_model() {
+                resolve(None)
+            } else {
+                Err(error)
+            }
+        })
+    }
+}
+
+pub(crate) fn is_no_change(text: &str) -> bool {
+    text.trim().trim_matches('`').trim() == "NO_CHANGE"
+}
+
+/// Keep the terminal event behind the transcript transaction so every window
+/// reloads the revised history. Dropping the receipt publishes the saved reply
+/// if the scheduler cannot withdraw it.
+pub(crate) struct SilentReplyTerminal<'a> {
+    app: &'a AppHandle,
+    pending: parking_lot::Mutex<Option<(String, String, u64)>>,
+}
+
+impl<'a> SilentReplyTerminal<'a> {
+    pub(super) fn new(app: &'a AppHandle) -> Self {
+        Self {
+            app,
+            pending: Default::default(),
+        }
+    }
+
+    pub(crate) fn defer(
+        &self,
+        guard: &mut crate::chat::protocol::RegisteredRunGuard,
+        run_id: &str,
+        outcome: &str,
+        text: &str,
+        revision: u64,
+    ) -> bool {
+        if outcome != "completed" || !is_no_change(text) {
+            return false;
+        }
+        let mut pending = self.pending.lock();
+        debug_assert!(pending.is_none());
+        *pending = Some((run_id.to_owned(), text.to_owned(), revision));
+        guard.defer_terminal();
+        true
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending.lock().is_some()
+    }
+
+    pub(super) fn finish(&self, withdrawn_revision: Option<u64>) {
+        let Some((run_id, text, revision)) = self.pending.lock().take() else {
+            return;
+        };
+        crate::chat::protocol::finish_run(
+            self.app,
+            &run_id,
+            "completed",
+            if withdrawn_revision.is_some() {
+                ""
+            } else {
+                &text
+            },
+            withdrawn_revision.unwrap_or(revision),
+        );
+    }
+}
+
+impl Drop for SilentReplyTerminal<'_> {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
 pub(super) async fn complete_assistant_reply(
     app: &AppHandle,
     state: &State<'_, AppState>,
@@ -54,6 +170,7 @@ pub(super) async fn complete_assistant_reply(
     active_skill_id: Option<&str>,
     entry: crate::chat::agent::AgentRunEntry,
     resumed_jobs: Option<&[String]>,
+    options: ReplyOptions<'_>,
 ) -> Result<Option<String>, String> {
     crate::chat::draft_journal::ensure_run_can_start(app, &conversation.id)?;
     let _bot_activity = conversation
@@ -99,11 +216,17 @@ pub(super) async fn complete_assistant_reply(
         None,
         false,
         resumed_jobs,
+        options,
     )
     .await;
     let supports_goal =
         conversation.agent_runtime.kind == crate::chat::types::AgentRuntimeKind::Builtin;
-    while supports_goal && outcome.as_ref().is_ok_and(|reply| reply.error.is_none()) {
+    while supports_goal
+        && outcome.as_ref().is_ok_and(|reply| reply.error.is_none())
+        && !options
+            .silent_terminal
+            .is_some_and(SilentReplyTerminal::is_pending)
+    {
         if !conversation
             .goal_state
             .as_ref()
@@ -130,6 +253,7 @@ pub(super) async fn complete_assistant_reply(
             None,
             false,
             None,
+            options,
         )
         .await;
         outcome = next;
@@ -161,6 +285,7 @@ pub(super) async fn complete_assistant_reply(
         }
     }
     if error.is_none()
+        && !options.silent_on_no_change
         && !conversation
             .goal_state
             .as_ref()
@@ -214,6 +339,7 @@ struct ReplyRequest<'a, 'state> {
     arm: Option<&'a ReplyArm>,
     probe: bool,
     resumed_jobs: Option<&'a [String]>,
+    options: ReplyOptions<'a>,
 }
 
 enum PreparedReply<'a> {
@@ -291,6 +417,7 @@ pub(super) fn complete_assistant_reply_inner<'a, 'state: 'a>(
     arm: Option<&'a ReplyArm>,
     probe: bool,
     resumed_jobs: Option<&'a [String]>,
+    options: ReplyOptions<'a>,
 ) -> impl std::future::Future<Output = Result<ArmReplyOutcome, String>> + Send + 'a + use<'a, 'state>
 {
     Box::pin(async move {
@@ -305,6 +432,7 @@ pub(super) fn complete_assistant_reply_inner<'a, 'state: 'a>(
             arm,
             probe,
             resumed_jobs,
+            options,
         };
         match prepare_assistant_reply(request, conversation).await? {
             PreparedReply::Finished(outcome) => Ok(outcome),
@@ -334,6 +462,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             arm,
             probe,
             resumed_jobs,
+            options,
         } = request;
         #[cfg(all(debug_assertions, target_os = "windows"))]
         crate::chat::probe::log_stack("reply entered");
@@ -378,7 +507,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                     .unwrap_or_default()
                 })
                 .unwrap_or_default();
-            return crate::external_agents::run_external_cli_reply(
+            return crate::external_agents::run::run_external_cli_reply_in(
                 app,
                 state,
                 conversation,
@@ -388,6 +517,9 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
                 &latest_user_file_paths,
                 active_skill_id,
                 entry,
+                None,
+                options.model,
+                options.silent_terminal,
             )
             .await
             .map(|outcome| {
@@ -425,12 +557,11 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         let settings = std::sync::Arc::new(state.settings_read().clone());
         // 多模型臂用自己的 provider/model；单模型用会话级（行为不变）。
         // 提前转成 owned，避免对 `conversation` 的长期不可变借用挡住后续的 `&mut conversation`。
-        let resolved_provider_id = arm
-            .map(|a| a.provider_id.clone())
-            .unwrap_or_else(|| conversation.provider_id.clone());
-        let resolved_model = arm
-            .map(|a| a.model.clone())
-            .unwrap_or_else(|| conversation.model.clone());
+        let (provider_id, model) = options.selection(conversation);
+        let (resolved_provider_id, resolved_model) = arm.map_or_else(
+            || (provider_id.to_owned(), model.to_owned()),
+            |arm| (arm.provider_id.clone(), arm.model.clone()),
+        );
         let provider =
             resolve_reply_provider(&settings, &resolved_provider_id, &resolved_model)?.clone();
 
@@ -445,12 +576,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
         }
         let language = crate::settings::resolve_chat_language(&settings);
         // Validate the conversation choice against model capabilities before generating.
-        let (thinking_enabled, thinking_level) = resolve_thinking(
-            conversation.thinking_level.as_deref(),
-            settings.chat.thinking_enabled,
-            Some(&provider),
-            &resolved_model,
-        )?;
+        let (thinking_enabled, thinking_level) =
+            options.thinking(conversation, &settings, Some(&provider), &resolved_model)?;
         let retry_attempts = if settings.retry_enabled {
             settings.retry_attempts as usize
         } else {
@@ -995,14 +1122,8 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             knowledge_base_prompt.as_deref(),
             &conversation.additional_directories,
         );
-        if let Some(dynamic_bot_ctx) = prepared_bot_prompts
-            .as_ref()
-            .and_then(|p| p.dynamic_turn_context.as_deref())
-        {
-            prepared_prompt
-                .context
-                .push_str(&format!("\n\n{dynamic_bot_ctx}"));
-        }
+        let bot_turn_context =
+            prepared_bot_prompts.and_then(|prompts| prompts.dynamic_turn_context);
         if !mentioned_builtin_plugins.is_empty() {
             let names: Vec<String> = mentioned_builtin_plugins
                 .iter()
@@ -1276,6 +1397,7 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             model: resolved_model.clone(),
             history,
             runtime_context: Some(prepared_prompt.context),
+            bot_turn_context,
             request_projection: Some(request_projection),
             tools,
             blocked_tool_calls,
@@ -1288,6 +1410,10 @@ fn prepare_assistant_reply<'a: 'prepare, 'state: 'a, 'prepare>(
             mcp_server_ids,
             settings: settings.as_ref().clone(),
             effective_chat_tools,
+            bot_tools: crate::chat::tool_runtime::BotToolScope::for_conversation(
+                app,
+                conversation.bot_id.as_deref(),
+            ),
             language,
             thinking_enabled,
             thinking_level,
@@ -1381,6 +1507,7 @@ fn finish_prepared_reply<'a, 'state: 'a>(
             last_user_api_content,
             entry,
             arm,
+            options,
             ..
         } = request;
         let ReplyCompletion {
@@ -1632,13 +1759,23 @@ fn finish_prepared_reply<'a, 'state: 'a>(
                 },
             );
         }
-        crate::chat::protocol::finish_run(
-            app,
-            &run_id,
-            &terminal_outcome,
-            &terminal_content,
-            conversation.revision,
-        );
+        if !options.silent_terminal.is_some_and(|terminal| {
+            terminal.defer(
+                &mut protocol_guard,
+                &run_id,
+                &terminal_outcome,
+                &terminal_content,
+                conversation.revision,
+            )
+        }) {
+            crate::chat::protocol::finish_run(
+                app,
+                &run_id,
+                &terminal_outcome,
+                &terminal_content,
+                conversation.revision,
+            );
+        }
         if let Some(error) = run_error {
             return Err(error);
         }

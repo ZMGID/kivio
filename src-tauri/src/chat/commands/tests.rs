@@ -5653,3 +5653,114 @@ fn completed_answer_promotion_distinguishes_handoffs_from_settled_or_substantive
     assert_eq!(multi_part[2].phase, ChatMessageSegmentPhase::Answer);
     assert_eq!(multi_part[5].phase, ChatMessageSegmentPhase::Answer);
 }
+
+#[tokio::test]
+async fn bot_irreversible_approval_is_once_even_with_a_prior_tool_grant() {
+    use super::interaction::{chat_confirm_tool_call, request_bot_tool_approval};
+    use crate::chat::protocol::{register_run, ChatPendingInteractionSnapshot};
+    use crate::state::{test_app_state, AppState};
+    use tauri::Manager;
+
+    let app = tauri::test::mock_app();
+    let temp = tempfile::tempdir().unwrap();
+    app.manage(test_app_state());
+    app.manage(crate::bots::Bots::load(temp.path().join("bots")).unwrap());
+    let app = app.handle();
+    let state = app.state::<AppState>();
+    let bots = crate::bots::service(app);
+    let (bot, _) = bots
+        .store
+        .create_bot(crate::bots::types::BotCreateInput {
+            name: "审批测试".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let generation = state.chat_runtime().begin_generation("conv");
+    register_run(app, "conv", "run", "message", 0);
+    let record = serde_json::from_value(serde_json::json!({
+        "id":"call", "name":"bash", "source":"native", "status":"pending",
+        "arguments":"{\"command\":\"ls\"}"
+    }))
+    .unwrap();
+    let signature = "native:bash";
+    let ordinary = request_bot_tool_approval(
+        app,
+        &state,
+        "conv",
+        "run",
+        generation,
+        &record,
+        "ordinary",
+        &bot.id,
+        Some(signature),
+        false,
+    );
+    tokio::pin!(ordinary);
+    assert!(futures::poll!(ordinary.as_mut()).is_pending());
+    chat_confirm_tool_call(
+        app.clone(),
+        state.clone(),
+        "ordinary".into(),
+        true,
+        Some(true),
+        None,
+    )
+    .unwrap();
+    assert!(ordinary.await);
+    assert_eq!(
+        bots.store
+            .get_bot(&bot.id)
+            .unwrap()
+            .tool_policy
+            .allowed_tools,
+        [signature]
+    );
+
+    let irreversible = serde_json::from_value(serde_json::json!({
+        "id":"call-2", "name":"bash", "source":"native", "status":"pending",
+        "arguments":"{\"command\":\"git reset --hard\"}"
+    }))
+    .unwrap();
+    let approval = request_bot_tool_approval(
+        app,
+        &state,
+        "conv",
+        "run",
+        generation,
+        &irreversible,
+        "once",
+        &bot.id,
+        Some(signature),
+        true,
+    );
+    tokio::pin!(approval);
+    assert!(futures::poll!(approval.as_mut()).is_pending());
+    let pending = state
+        .chat_protocol()
+        .running_snapshot("conv", "run", "message")
+        .unwrap()
+        .pending_interactions;
+    assert!(matches!(pending.as_slice(),
+        [ChatPendingInteractionSnapshot::ToolApprovalRequested { sensitivity, arguments_preview, .. }]
+            if sensitivity == "once" && arguments_preview.starts_with("Security warning: 不可逆外部操作，请核对草稿内容后再放行\n")
+            && arguments_preview.contains("git reset --hard")
+    ));
+    chat_confirm_tool_call(
+        app.clone(),
+        state.clone(),
+        "once".into(),
+        true,
+        Some(true),
+        None,
+    )
+    .unwrap();
+    assert!(approval.await);
+    assert_eq!(
+        bots.store
+            .get_bot(&bot.id)
+            .unwrap()
+            .tool_policy
+            .allowed_tools,
+        [signature]
+    );
+}

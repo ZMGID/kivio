@@ -103,6 +103,7 @@ mod tests {
 
     fn sample_bot(slot: Option<BotConnectorSlot>, paused: bool) -> Bot {
         Bot {
+            tool_policy: Default::default(),
             id: "bot_1".into(),
             slug: "helper".into(),
             name: "小助手".into(),

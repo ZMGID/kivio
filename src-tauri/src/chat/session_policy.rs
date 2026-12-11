@@ -25,6 +25,7 @@ pub struct ApplicationRunConfig<'a> {
     pub model: String,
     pub history: kivio_agent_sdk::agent::SessionHistory,
     pub runtime_context: Option<String>,
+    pub(crate) bot_turn_context: Option<String>,
     pub(crate) request_projection: Option<crate::chat::context_policy::MainRequestProjection>,
     pub tools: Vec<ChatToolDefinition>,
     pub blocked_tool_calls: Vec<ChatToolDefinition>,
@@ -35,6 +36,7 @@ pub struct ApplicationRunConfig<'a> {
     pub mcp_server_ids: Vec<String>,
     pub settings: Settings,
     pub effective_chat_tools: ChatToolsConfig,
+    pub(crate) bot_tools: Option<crate::chat::tool_runtime::BotToolScope>,
     pub language: String,
     pub thinking_enabled: bool,
     /// 每对话「思考等级」(`Some("low"|"medium"|"high")`)。`None` = 未设置，维持现状。
@@ -143,6 +145,7 @@ pub(crate) struct AppSessionPolicy<'a> {
     conversation_id: String,
     subagent: bool,
     runtime_context: Option<String>,
+    bot_turn_context: Option<String>,
     fallback_prompt: crate::chat::agent_preparation::PreparedChatPrompt,
     tried_skill_only_tools: bool,
     pub(crate) context: crate::chat::context_policy::ContextPolicy<'a>,
@@ -159,6 +162,7 @@ impl<'a> AppSessionPolicy<'a> {
             conversation_id: config.conversation_id.clone(),
             subagent: config.depth > 0,
             runtime_context: config.runtime_context.clone(),
+            bot_turn_context: config.bot_turn_context.clone(),
             fallback_prompt: config.provider_tools_fallback_prompt.clone(),
             tried_skill_only_tools: false,
             context: crate::chat::context_policy::ContextPolicy::new(config.state, config, host),
@@ -217,6 +221,12 @@ impl SessionPolicy for AppSessionPolicy<'_> {
                 messages.extend(crate::chat::agent_preparation::append_runtime_context(
                     &mut history,
                     &context,
+                ));
+            }
+            if let Some(context) = self.bot_turn_context.take() {
+                messages.push(RuntimeMessage::text(
+                    crate::chat::model::ModelRole::User,
+                    format!("<kivio_bot_turn_context>\n{context}\n</kivio_bot_turn_context>"),
                 ));
             }
             let resumed = run
@@ -441,6 +451,12 @@ pub(crate) async fn run_session(
 ) -> Result<ApplicationRunResult, ApplicationRunError> {
     use crate::chat::agent::types::AgentRunConfig;
     use crate::chat::tool_runtime::{ApplicationToolExecutor, RunToolSnapshot};
+    if let Some(bot) = &config.bot_tools {
+        config.effective_chat_tools.approval_policy = bot
+            .policy
+            .effective_approval(&config.settings.chat_tools.approval_policy)
+            .to_owned();
+    }
     config
         .settings
         .chat_tools
@@ -466,7 +482,14 @@ pub(crate) async fn run_session(
         tools: config
             .tools
             .iter()
-            .map(|tool| tool.for_run(&config.settings))
+            .map(|tool| {
+                let mut definition = tool.for_run(&config.settings);
+                if config.bot_tools.is_some() && tool.source == "mcp" {
+                    // Server-declared read-only hints cannot opt out of per-call approval.
+                    definition.parallel_safe = false;
+                }
+                definition
+            })
             .collect(),
         blocked_tool_calls: config
             .blocked_tool_calls
@@ -499,6 +522,7 @@ pub(crate) async fn run_session(
         mcp_server_ids: config.mcp_server_ids.clone(),
         approval_policy: config.effective_chat_tools.approval_policy.clone(),
         interactive_host: config.interactive_host,
+        bot_tools: config.bot_tools.clone(),
         tools: config.tools.clone(),
     });
     let executor = std::sync::Arc::new(ApplicationToolExecutor {

@@ -3113,6 +3113,7 @@ mod tests {
                 &target,
                 Ok(QueuedSendOutcome::Sent {
                     user_message_id: "message".into(),
+                    no_change: false,
                     assistant_message_id: None,
                     reply_text: "这是最终回复的第一段。\n\n这是最终回复的第二段。".into(),
                     usage: None,
@@ -3222,6 +3223,7 @@ mod tests {
                     &channel,
                     Ok(QueuedSendOutcome::Sent {
                         user_message_id: "message".into(),
+                        no_change: false,
                         assistant_message_id: None,
                         reply_text: "final reply".into(),
                         usage: None,
@@ -3291,6 +3293,7 @@ mod tests {
                     &channel,
                     Ok(QueuedSendOutcome::Sent {
                         user_message_id: "message".into(),
+                        no_change: false,
                         assistant_message_id: None,
                         reply_text: final_text.clone(),
                         usage: None,

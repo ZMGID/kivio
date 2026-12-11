@@ -846,6 +846,7 @@ pub(crate) fn test_run_config<'a>(state: &'a AppState, base_url: &str) -> AgentR
             mcp_server_ids: Vec::new(),
             settings: Settings::default(),
             effective_chat_tools: ChatToolsConfig::default(),
+            bot_tools: None,
             language: "zh-CN".to_string(),
             thinking_enabled: false,
             thinking_level: None,
@@ -853,6 +854,7 @@ pub(crate) fn test_run_config<'a>(state: &'a AppState, base_url: &str) -> AgentR
             max_output_tokens: 1024,
             retry_attempts: 1,
             runtime_context: None,
+            bot_turn_context: None,
             request_projection: None,
             provider_tools_fallback_prompt: Default::default(),
             initial_cache_usage: None,
@@ -7411,6 +7413,9 @@ impl<'a> ToolRoundContext<'a> {
             mcp_tool_ids: self.mcp_tool_ids,
             mcp_server_ids: self.mcp_server_ids,
             approval_policy: self.approval_policy,
+            bot_tools: None,
+            vault_environment: &[],
+            vault_redactions: None,
             interactive_host: self.interactive_host,
         }
     }

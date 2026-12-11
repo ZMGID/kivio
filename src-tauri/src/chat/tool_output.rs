@@ -14,12 +14,74 @@ pub(crate) async fn prepare(
     message_id: &str,
     tool: &ChatToolDefinition,
     arguments: &Value,
-    output: McpToolCallResult,
+    mut output: McpToolCallResult,
+    redactions: Option<&crate::bots::vault::VaultRedactions>,
 ) -> Result<AgentToolOutput, String> {
+    redact_mcp_output(&mut output, redactions);
     let output =
         super::artifacts::prepare_output(app, conversation_id, message_id, tool, arguments, output)
             .await?;
     from_mcp(tool, output)
+}
+
+pub(crate) fn redact_mcp_output(
+    output: &mut McpToolCallResult,
+    redactions: Option<&crate::bots::vault::VaultRedactions>,
+) {
+    if let Some(redactions) = redactions.filter(|redactions| redactions.max_len() != 0) {
+        use super::tool_runtime::redact_vault_secrets;
+        output.content = redact_vault_secrets(&output.content, redactions);
+        redact_value(&mut output.raw, redactions);
+        if let Some(structured) = &mut output.structured_content {
+            redact_value(structured, redactions);
+        }
+        for follow_up in &mut output.follow_up_user_messages {
+            let (ToolFollowUp::User(value) | ToolFollowUp::ValidatedImages(value)) = follow_up;
+            redact_value(value, redactions);
+        }
+        for artifact in &mut output.artifacts {
+            if let Some(id) = &mut artifact.id {
+                *id = redact_vault_secrets(id, redactions);
+            }
+            artifact.name = redact_vault_secrets(&artifact.name, redactions);
+            artifact.mime_type = redact_vault_secrets(&artifact.mime_type, redactions);
+            artifact.data_url = redact_vault_secrets(&artifact.data_url, redactions);
+            if let Some(path) = &mut artifact.path {
+                *path = redact_vault_secrets(path, redactions);
+            }
+        }
+    }
+}
+
+fn redact_value(value: &mut Value, redactions: &crate::bots::vault::VaultRedactions) {
+    match value {
+        Value::String(text) => *text = super::tool_runtime::redact_vault_secrets(text, redactions),
+        Value::Number(number) => {
+            let text = number.to_string();
+            let redacted = super::tool_runtime::redact_vault_secrets(&text, redactions);
+            if redacted != text {
+                *value = Value::String(redacted);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_value(item, redactions);
+            }
+        }
+        Value::Object(fields) => {
+            *fields = std::mem::take(fields)
+                .into_iter()
+                .map(|(key, mut item)| {
+                    redact_value(&mut item, redactions);
+                    (
+                        super::tool_runtime::redact_vault_secrets(&key, redactions),
+                        item,
+                    )
+                })
+                .collect();
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn from_mcp(

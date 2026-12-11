@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -66,6 +66,179 @@ pub struct UsageRecord {
     pub message_id: Option<String>,
     #[serde(default)]
     pub error_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotUsageBucket {
+    /// Total prompt tokens, including cache reads and writes.
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub request_count: u64,
+    pub cache_hit_rate: Option<f64>,
+}
+
+impl BotUsageBucket {
+    fn add(&mut self, other: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(other.cached_input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.cost_usd += other.cost_usd;
+        self.request_count = self.request_count.saturating_add(other.request_count);
+    }
+
+    fn finish(&mut self) {
+        self.cache_hit_rate = (self.input_tokens > 0).then(|| {
+            self.cached_input_tokens.min(self.input_tokens) as f64 / self.input_tokens as f64
+        });
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotUsageReport {
+    pub bot_id: String,
+    pub days: u32,
+    pub total: BotUsageBucket,
+    pub scheduled: BotUsageBucket,
+    pub interactive: BotUsageBucket,
+    pub routine_runs_total: u64,
+    pub routine_runs_failed: u64,
+    pub routine_runs_silent: u64,
+}
+
+pub(crate) fn summarize_bot_usage(
+    dir: &Path,
+    bot_id: String,
+    days: u32,
+    since: i64,
+    conversation_ids: &HashSet<String>,
+    runs: &[crate::scheduled_tasks::types::TaskRun],
+) -> Result<BotUsageReport, String> {
+    use crate::scheduled_tasks::types::{RunStatus, TaskSkipKind};
+
+    let mut report = BotUsageReport {
+        bot_id,
+        days,
+        ..Default::default()
+    };
+    let mut scheduled_messages = HashSet::new();
+    let mut legacy_windows: BTreeMap<&str, Vec<(i64, i64, bool)>> = BTreeMap::new();
+    for run in runs {
+        let Some(conversation_id) = run
+            .conversation_id
+            .as_deref()
+            .filter(|id| conversation_ids.contains(*id))
+        else {
+            continue;
+        };
+        if let Some(message_id) = run.assistant_message_id.as_deref() {
+            scheduled_messages.insert((conversation_id, message_id));
+        }
+        // Legacy or interrupted sends may lack a message key. Use the bounded
+        // send interval only when the scheduler actually delivered a message.
+        if let (Some(start), Some(end)) = (run.started_at, run.finished_at) {
+            if run.usage.is_some()
+                || matches!(run.status, RunStatus::Failed | RunStatus::Interrupted)
+            {
+                legacy_windows.entry(conversation_id).or_default().push((
+                    start,
+                    end,
+                    run.assistant_message_id.is_none(),
+                ));
+            }
+        }
+        if run.listed_at() < since {
+            continue;
+        }
+        let count = u64::from(run.occurrence_count.max(1));
+        report.routine_runs_total += count;
+        if run.status == RunStatus::Failed {
+            report.routine_runs_failed += count;
+        }
+        if matches!(
+            run.skip_kind,
+            Some(TaskSkipKind::Precheck | TaskSkipKind::Filter | TaskSkipKind::NoChange)
+        ) || (run.status == RunStatus::Succeeded && {
+            let output = run.output_snapshot.as_deref().unwrap_or_default().trim();
+            crate::bots::connector::should_suppress_outbound_reply(output)
+        }) {
+            report.routine_runs_silent += count;
+        }
+    }
+
+    if conversation_ids.is_empty() {
+        return Ok(report);
+    }
+    let db = store::open(dir)?;
+    let ids_json = serde_json::to_string(conversation_ids).map_err(|err| err.to_string())?;
+    let mut stmt = db
+        .prepare(
+            "SELECT conversation_id, message_id, created_at, completed_at, effective_input,
+                coalesce(cached_input_tokens, 0), coalesce(output_tokens, 0),
+                effective_total, coalesce(cost_usd, 0)
+         FROM accounted
+         WHERE conversation_id IN (SELECT value FROM json_each(?1)) AND completed_at >= ?2",
+        )
+        .map_err(|err| format!("读取 Bot 用量失败：{err}"))?;
+    let mut rows = stmt
+        .query(rusqlite::params![ids_json, since])
+        .map_err(|err| err.to_string())?;
+    while let Some(row) = rows.next().map_err(|err| err.to_string())? {
+        let parse = || -> rusqlite::Result<_> {
+            let conversation: String = row.get(0)?;
+            let message: Option<String> = row.get(1)?;
+            let created_at: i64 = row.get(2)?;
+            let completed_at: i64 = row.get(3)?;
+            let message = message.as_deref().filter(|id| !id.is_empty());
+            let scheduled = message
+                .is_some_and(|id| scheduled_messages.contains(&(conversation.as_str(), id)))
+                || legacy_windows
+                    .get(conversation.as_str())
+                    .is_some_and(|windows| {
+                        windows.iter().any(|&(start, end, missing_run_message)| {
+                            (message.is_none() || missing_run_message)
+                                && start <= created_at
+                                && completed_at <= end
+                                && start <= completed_at
+                        })
+                    });
+            let tokens = |column| row.get::<_, i64>(column).map(|n| n.max(0) as u64);
+            Ok((
+                scheduled,
+                BotUsageBucket {
+                    input_tokens: tokens(4)?,
+                    cached_input_tokens: tokens(5)?,
+                    output_tokens: tokens(6)?,
+                    total_tokens: tokens(7)?,
+                    cost_usd: row.get(8)?,
+                    request_count: 1,
+                    cache_hit_rate: None,
+                },
+            ))
+        };
+        let (scheduled, request) = parse().map_err(|err| err.to_string())?;
+        report.total.add(&request);
+        if scheduled {
+            report.scheduled.add(&request);
+        } else {
+            report.interactive.add(&request);
+        }
+    }
+    for bucket in [
+        &mut report.total,
+        &mut report.scheduled,
+        &mut report.interactive,
+    ] {
+        bucket.finish();
+    }
+    Ok(report)
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1177,6 +1350,143 @@ pub fn failure_status_from_message(message: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bot_usage_partitions_requests_and_normalizes_cache_tokens_across_providers() {
+        use crate::scheduled_tasks::types::TaskRun;
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = store::UsageLedger::default();
+        let record =
+            |id: &str, conversation: &str, message: Option<&str>, time: i64, anthropic: bool| {
+                let mut record = base_record(if anthropic {
+                    "anthropic_messages"
+                } else {
+                    "openai_chat"
+                });
+                record.id = id.into();
+                record.conversation_id = Some(conversation.into());
+                record.message_id = message.map(str::to_owned);
+                record.created_at = time;
+                record.completed_at = time;
+                record.input_tokens = Some(if anthropic { 20 } else { 100 });
+                record.cached_input_tokens = Some(if anthropic { 60 } else { 30 });
+                record.cache_creation_input_tokens = anthropic.then_some(20);
+                record.output_tokens = Some(5);
+                record.total_tokens = Some(if anthropic { 25 } else { 105 });
+                record.cost_usd = Some(0.25);
+                ledger.append(dir.path(), &record).unwrap();
+            };
+        record("call-1", "home", Some("scheduled-reply"), 24, true);
+        record("call-2", "home", Some("silent-reply"), 25, true);
+        record("call-3", "topic", Some("scheduled-reply"), 28, false);
+        record("call-4", "topic", None, 31, false);
+        record("old-call", "home", Some("scheduled-reply"), 9, true);
+        record("other-call", "other", Some("scheduled-reply"), 29, true);
+        let run = |id, status, extra: serde_json::Value| -> TaskRun {
+            let mut base = serde_json::json!({
+                "id":id, "taskId":"task", "trigger":"schedule", "status":status,
+                "conversationId":"home", "createdAt":22
+            });
+            base.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(base).unwrap()
+        };
+        let runs = [
+            run(
+                "scheduled",
+                "succeeded",
+                serde_json::json!({"assistantMessageId":"scheduled-reply", "outputSnapshot":"NO_REPLY", "usage":{"inputTokens":20}}),
+            ),
+            run(
+                "legacy",
+                "succeeded",
+                serde_json::json!({"conversationId":"topic","startedAt":30,"finishedAt":32,"usage":{"inputTokens":100},"outputSnapshot":"Updated"}),
+            ),
+            run(
+                "filter",
+                "skipped",
+                serde_json::json!({"skipKind":"filter","occurrenceCount":3}),
+            ),
+            run(
+                "precheck",
+                "skipped",
+                serde_json::json!({"skipKind":"precheck"}),
+            ),
+            run(
+                "no-change",
+                "skipped",
+                serde_json::json!({"skipKind":"noChange","assistantMessageId":"silent-reply","outputSnapshot":"NO_CHANGE","usage":{"inputTokens":100,"costUsd":0.25}}),
+            ),
+            run(
+                "literal-without-silent-mode",
+                "succeeded",
+                serde_json::json!({"outputSnapshot":"NO_CHANGE"}),
+            ),
+            run("failed", "failed", serde_json::json!({})),
+            run(
+                "other",
+                "failed",
+                serde_json::json!({"conversationId":"other"}),
+            ),
+            run("past", "failed", serde_json::json!({"createdAt":9})),
+        ];
+        let report = summarize_bot_usage(
+            dir.path(),
+            "bot".into(),
+            7,
+            10,
+            &HashSet::from(["home".into(), "topic".into()]),
+            &runs,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                report.total.request_count,
+                report.scheduled.request_count,
+                report.interactive.request_count
+            ),
+            (4, 3, 1)
+        );
+        assert_eq!(
+            (
+                report.total.input_tokens,
+                report.total.cached_input_tokens,
+                report.total.total_tokens
+            ),
+            (400, 180, 420)
+        );
+        assert_eq!(report.total.cost_usd, 1.0);
+        assert_eq!(report.scheduled.cost_usd, 0.75);
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["routineRunsSilent"],
+            6
+        );
+        assert_eq!(report.total.cache_hit_rate, Some(0.45));
+        assert_eq!(report.scheduled.cache_hit_rate, Some(0.5));
+        assert_eq!(report.interactive.cache_hit_rate, Some(0.3));
+        assert_eq!(
+            (
+                report.routine_runs_total,
+                report.routine_runs_failed,
+                report.routine_runs_silent
+            ),
+            (9, 1, 6)
+        );
+        let empty = summarize_bot_usage(
+            dir.path(),
+            "empty".into(),
+            7,
+            100,
+            &HashSet::from(["home".into()]),
+            &runs,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(empty).unwrap()["total"]["cacheHitRate"],
+            serde_json::Value::Null
+        );
+    }
 
     #[test]
     fn cache_cost_uses_protocol_counts_ttl_buckets_and_configured_prices() {

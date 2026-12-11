@@ -1986,6 +1986,10 @@ mod tests {
             .find(|tool| tool["name"] == html_render::HTML_RENDER_TOOL)
             .expect("html_render listed");
         assert_eq!(render["inputSchema"]["required"], json!(["title"]));
+        assert_eq!(
+            render["inputSchema"]["properties"]["page_id"]["type"],
+            "string"
+        );
         assert!(render["inputSchema"]["properties"]["path"]
             .get("minLength")
             .is_none());

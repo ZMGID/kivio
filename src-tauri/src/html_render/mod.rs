@@ -30,7 +30,7 @@ pub(crate) const MAX_TITLE: usize = 200;
 const MAX_HTML_INPUT: usize = 512_000;
 const MAX_PATH_LEN: usize = 2048;
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-const MAX_PAGE_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const MAX_PAGE_BYTES: usize = 25 * 1024 * 1024;
 const MIN_PREVIEW_WIDTH: u32 = 240;
 const MAX_PREVIEW_WIDTH: u32 = 1600;
 const PENDING_TTL: Duration = Duration::from_secs(10 * 60);
@@ -1185,6 +1185,15 @@ fn conversation_image_paths(
     conversation: &crate::chat::Conversation,
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    if let Some(bot_id) = conversation.bot_id.as_deref() {
+        if let Ok(home) = crate::bots::resolve_bot_home(app, bot_id) {
+            if home.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+                && crate::bots::store::verify_home_ownership_strict(&home, bot_id).is_ok()
+            {
+                paths.push(home);
+            }
+        }
+    }
     let external = conversation.agent_runtime.is_external();
     let cwd = external
         .then(|| crate::external_agents::session::load_live_handle(app, &conversation.id))
@@ -1267,7 +1276,8 @@ async fn publish(
     source: HtmlSource<'_>,
     title: &str,
     height: u32,
-) -> Result<HtmlRenderReference, String> {
+    arguments: &Value,
+) -> Result<HtmlToolResult, String> {
     let height = validate_render_meta(title, height)?;
     if let HtmlSource::Inline(html) = source {
         validate_html(html)?;
@@ -1276,6 +1286,12 @@ async fn publish(
         .get(app, conversation_id)
         .await
         .map_err(crate::chat::repository::repository_error)?;
+    let named_page = if let Some(bot_id) = conversation.bot_id.as_deref() {
+        let slug = named_page_slug(arguments)?;
+        slug.map(|slug| (bot_id.to_owned(), slug.to_owned()))
+    } else {
+        None
+    };
     let owned = source.to_owned();
     let app_for_prepare = app.clone();
     let html = tauri::async_runtime::spawn_blocking(move || {
@@ -1286,17 +1302,46 @@ async fn publish(
     .await
     .map_err(|error| format!("HTML render task failed: {error}"))??;
     let attachment_id = format!("htmlrender-{}", uuid::Uuid::new_v4());
+    // Both outputs receive the same validated HTML. The ordinary attachment remains
+    // available even if updating the named page fails.
+    let page_html = named_page.as_ref().map(|_| html.clone());
     crate::chat::repository::repository(app)
         .store_html_render(app, conversation_id, &attachment_id, html)
         .await
         .map_err(crate::chat::repository::repository_error)?;
     clear_preview_streak(conversation_id);
-    Ok(HtmlRenderReference {
+    let mut result = render_result(HtmlRenderReference {
         kind: HTML_RENDER_TOOL.to_owned(),
         attachment_id,
         title: title.trim().to_owned(),
         height,
-    })
+    })?;
+    if let Some(((bot_id, slug), html)) = named_page.zip(page_html) {
+        let title = title.trim().to_owned();
+        let app = app.clone();
+        let conversation_id = conversation_id.to_owned();
+        let page = tauri::async_runtime::spawn_blocking(move || {
+            let bots = crate::bots::try_service(&app).ok_or("Bots service is unavailable")?;
+            let page =
+                bots.store
+                    .save_page(&bot_id, &slug, &title, height, &conversation_id, &html)?;
+            crate::bots::emit_changed(&app);
+            Ok::<_, String>(page)
+        })
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|result| result);
+        match page {
+            Ok(page) => result.text.push_str(&format!(
+                "\nSaved to Bot Page \"{}\" (v{})",
+                page.slug, page.revision
+            )),
+            Err(err) => result
+                .text
+                .push_str(&format!("\nBot Page was not saved: {err}")),
+        }
+    }
+    Ok(result)
 }
 
 fn default_preview_dark(app: &AppHandle) -> bool {
@@ -1402,6 +1447,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "html": {"type": "string", "minLength": 1, "maxLength": MAX_HTML_INPUT, "description": "Inline HTML document (pass either html or path)."},
                     "path": {"type": "string", "minLength": 1, "maxLength": MAX_PATH_LEN, "description": "Absolute .html file path inside conversation dirs (pass either html or path)."},
                     "title": {"type": "string", "minLength": 1, "maxLength": MAX_TITLE},
+                    "page_id": {"type": "string", "description": "Bot conversations only. Use a stable slug such as daily-brief or overview to publish and update a saved dashboard in the Bot Pages panel."},
                     "height": {"type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT, "description": "Optional initial CSS px before auto-resize (defaults to 420; pass html_preview contentHeight if already previewed; values outside the range are clamped)."}
                 },
                 "required": ["title"]
@@ -1454,6 +1500,14 @@ fn html_source_arg<'a>(args: &'a Value) -> Result<HtmlSource<'a>, String> {
         (Some(_), Some(_)) => Err("Pass either html or path, not both.".into()),
         (None, None) => Err("Pass either html or path.".into()),
     }
+}
+
+fn named_page_slug(arguments: &Value) -> Result<Option<&str>, String> {
+    let slug = optional_string_arg(arguments, "page_id")?.filter(|slug| !slug.is_empty());
+    if let Some(slug) = slug {
+        crate::bots::store::validate_page_slug(slug)?;
+    }
+    Ok(slug)
 }
 
 fn render_args(args: &Value) -> Result<(HtmlSource<'_>, &str, u32), String> {
@@ -1521,8 +1575,7 @@ pub(crate) async fn call_tool(
     match name {
         HTML_RENDER_TOOL => {
             let (source, title, height) = render_args(args)?;
-            let reference = publish(app, conversation_id, source, title, height).await?;
-            render_result(reference)
+            publish(app, conversation_id, source, title, height, args).await
         }
         HTML_PREVIEW_TOOL => {
             let html = optional_string_arg(args, "html")?;
@@ -1748,6 +1801,12 @@ fn render_arguments_hash(arguments: &Value) -> Option<[u8; 32]> {
     hash.update(height.to_le_bytes());
     hash.update((title.len() as u64).to_le_bytes());
     hash.update(title);
+    let page_id = arguments
+        .get("page_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    hash.update((page_id.len() as u64).to_le_bytes());
+    hash.update(page_id);
     match source {
         HtmlSource::Inline(html) => {
             hash.update([0u8]);
@@ -1783,6 +1842,143 @@ mod tests {
         fs::File,
         io::{Seek, SeekFrom, Write},
     };
+
+    #[cfg(windows)]
+    #[test]
+    fn html_render_named_page_publishes_attachment_and_signs_latest_preview() {
+        use crate::bots::{commands, types::BotCreateInput, Bots};
+        use crate::external_agents::run::regression_tests::{
+            conversation, isolated_peer_test, mcp_initialize, mcp_rpc, run_peer, with_acp_peer,
+        };
+        use tauri::Manager;
+
+        if isolated_peer_test() {
+            return;
+        }
+        with_acp_peer("complete", |app, directory| {
+            app.manage(Bots::load(directory.join("bots")).unwrap());
+            let store = &crate::bots::service(app).store;
+            let bot = store
+                .create_bot(BotCreateInput {
+                    name: "Page Publisher".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0;
+            let home = store.bot_home_dir(&bot);
+            let image = home.join("tiny.gif");
+            fs::write(&image, b"GIF89a\x01\x00\x01\x00").unwrap();
+            let mut chat = conversation("conv_page_publisher");
+            chat.bot_id = Some(bot.id.clone());
+            let conversation_id = chat.id.clone();
+            run_peer(async {
+                let repo = crate::chat::repository::repository(app);
+                repo.create(app, chat).await.unwrap();
+                let plain = conversation("conv_plain_page");
+                let plain_id = plain.id.clone();
+                repo.create(app, plain).await.unwrap();
+
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                let credential = crate::app_mcp::issue_chat_credential(
+                    app,
+                    &conversation_id,
+                    crate::app_mcp::ChatMcpClient::Standard,
+                )
+                .await
+                .unwrap();
+                mcp_initialize(&client, &credential).await;
+
+                for (revision, headline) in [(1, "First"), (2, "Second")] {
+                    let html = format!(r#"<h1>{headline}</h1><img src="{}">"#, image.display());
+                    let reply = mcp_rpc(
+                        &client,
+                        &credential,
+                        json!({
+                            "jsonrpc":"2.0", "id":revision + 1, "method":"tools/call",
+                            "params":{"name":HTML_RENDER_TOOL,"arguments":{
+                                "html":html, "title":headline, "height":380, "page_id":"overview",
+                            }}
+                        }),
+                    )
+                    .await;
+                    let response = &reply["result"];
+                    assert!(
+                        !response["isError"].as_bool().unwrap_or(false),
+                        "{response}"
+                    );
+                    assert!(response["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&format!("Saved to Bot Page \"overview\" (v{revision})")));
+                    let attachment_id = response["structuredContent"]["attachmentId"]
+                        .as_str()
+                        .unwrap();
+                    let attachments =
+                        crate::chat::storage::conversation_attachments_path(app, &conversation_id)
+                            .unwrap();
+                    let html =
+                        fs::read_to_string(attachments.join(format!("{attachment_id}.html")))
+                            .unwrap();
+                    assert!(html.contains("data:image/gif;base64,"));
+                    assert_eq!(
+                        fs::read_to_string(home.join("pages/overview.html")).unwrap(),
+                        html
+                    );
+                    assert_eq!(
+                        commands::bots_list_pages(app.clone(), bot.id.clone()).unwrap()[0].revision,
+                        revision
+                    );
+                }
+
+                let listed = commands::bots_list_pages(app.clone(), bot.id.clone()).unwrap();
+                assert_eq!(listed.len(), 1);
+                assert_eq!(
+                    listed[0].source_conversation_id.as_deref(),
+                    Some(conversation_id.as_str())
+                );
+                let preview = commands::bots_open_page_preview(
+                    app.clone(),
+                    bot.id.clone(),
+                    listed[0].id.clone(),
+                )
+                .unwrap();
+                assert_eq!(preview.revision, 2);
+                assert_eq!(preview.title, "Second");
+                let request = || {
+                    tauri::http::Request::get(&preview.url)
+                        .body(Vec::new())
+                        .unwrap()
+                };
+                let response = crate::html_preview::serve(app, request());
+                assert_eq!(response.status(), 200);
+                assert!(String::from_utf8(response.into_body())
+                    .unwrap()
+                    .contains("<h1>Second</h1>"));
+                crate::html_preview::release_html_preview(preview.id);
+                assert_eq!(crate::html_preview::serve(app, request()).status(), 404);
+
+                let invalid = call_tool(
+                    app,
+                    &conversation_id,
+                    HTML_RENDER_TOOL,
+                    &json!({
+                        "html":"<p>invalid</p>", "title":"Invalid", "page_id":"../escape",
+                    }),
+                )
+                .await;
+                assert!(invalid.is_err());
+                let plain_result = call_tool(app, &plain_id, HTML_RENDER_TOOL, &json!({
+                    "html":"<p>attachment</p>", "title":"Ordinary conversation", "page_id":"overview",
+                })).await.unwrap();
+                assert!(plain_result.structured.is_some());
+                assert!(!plain_result.text.contains("Saved to Bot Page"));
+                commands::bots_delete_page(app.clone(), bot.id.clone(), "overview".into()).unwrap();
+                assert!(commands::bots_list_pages(app.clone(), bot.id.clone())
+                    .unwrap()
+                    .is_empty());
+            });
+        });
+    }
 
     #[tokio::test]
     #[ignore = "requires a locally installed Chromium-family browser"]

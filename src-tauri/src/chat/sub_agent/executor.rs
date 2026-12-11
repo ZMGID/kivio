@@ -1456,6 +1456,7 @@ impl ToolExecutor for Executor {
                 tool,
                 &result_arguments,
                 output,
+                ctx.vault_redactions,
             )
             .await
         })
@@ -3369,11 +3370,20 @@ async fn execute(
         mcp_tool_ids,
         mcp_server_ids,
         runtime_context: Some(prompt.context.clone()),
+        bot_turn_context: None,
         request_projection: None,
         tools,
         blocked_tool_calls: Vec::new(),
         settings,
         effective_chat_tools: effective,
+        bot_tools: crate::chat::storage::load_conversation(app, &host.record.root)
+            .ok()
+            .and_then(|conversation| {
+                crate::chat::tool_runtime::BotToolScope::for_conversation(
+                    app,
+                    conversation.bot_id.as_deref(),
+                )
+            }),
         language,
         thinking_enabled,
         thinking_level,

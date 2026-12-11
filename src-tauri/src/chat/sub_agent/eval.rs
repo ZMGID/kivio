@@ -63,6 +63,8 @@ impl Context {
             mcp_tool_ids: &self.mcp_tool_ids,
             mcp_server_ids: &self.mcp_server_ids,
             approval_policy: &self.approval_policy,
+            vault_environment: &[],
+            vault_redactions: None,
             interactive_host: self.interactive_host,
         }
     }

@@ -1728,6 +1728,8 @@ fn call_run_command(ctx: NativeCallCtx<'_>) -> NativeToolFuture<'_> {
             ctx.arguments,
             Some(ctx.state),
             owner.as_deref(),
+            ctx.native_ctx
+                .map_or(&[], |context| context.vault_environment),
         )
         .await?;
         outcome.workspace_busy_at_start = workspace_busy_at_start;

@@ -417,6 +417,26 @@ impl crate::chat::tool_runtime::ApplicationHost for ChatAgentHost {
     ) -> crate::chat::agent::AgentHostFuture<'a, bool> {
         Box::pin(async move {
             let record = crate::chat::agent_presentation::project_tool(record, Some(ctx.run_id));
+            if let Some(scope) = ctx.bot_tools {
+                let signature = crate::chat::tool_runtime::tool_signature(
+                    &record.source,
+                    record.server_id.as_deref(),
+                    &record.name,
+                );
+                return super::interaction::request_bot_tool_approval(
+                    &self.app,
+                    &self.app.state::<AppState>(),
+                    ctx.conversation_id,
+                    ctx.run_id,
+                    ctx.generation,
+                    &record,
+                    &uuid::Uuid::new_v4().to_string(),
+                    &scope.bot_id,
+                    signature.as_deref(),
+                    false,
+                )
+                .await;
+            }
             request_tool_approval(
                 &self.app,
                 &self.app.state::<AppState>(),
@@ -425,6 +445,32 @@ impl crate::chat::tool_runtime::ApplicationHost for ChatAgentHost {
                 ctx.generation,
                 &record,
                 &uuid::Uuid::new_v4().to_string(),
+            )
+            .await
+        })
+    }
+
+    fn request_irreversible_tool_approval<'a>(
+        &'a self,
+        ctx: &'a crate::chat::tool_runtime::ToolExecutionContext<'a>,
+        record: &'a crate::chat::agent::content::AgentToolCall,
+    ) -> crate::chat::agent::AgentHostFuture<'a, bool> {
+        Box::pin(async move {
+            let Some(scope) = ctx.bot_tools else {
+                return false;
+            };
+            let record = crate::chat::agent_presentation::project_tool(record, Some(ctx.run_id));
+            super::interaction::request_bot_tool_approval(
+                &self.app,
+                &self.app.state::<AppState>(),
+                ctx.conversation_id,
+                ctx.run_id,
+                ctx.generation,
+                &record,
+                &uuid::Uuid::new_v4().to_string(),
+                &scope.bot_id,
+                None,
+                true,
             )
             .await
         })
@@ -770,6 +816,7 @@ impl crate::chat::tool_runtime::ToolDispatcher for RegistryToolExecutor {
                 tool,
                 &result_arguments,
                 output,
+                ctx.vault_redactions,
             )
             .await
         })

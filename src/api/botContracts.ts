@@ -265,6 +265,84 @@ export interface BotExclusiveSkill {
   path: string
 }
 
+export type BotApprovalPolicyMode =
+  | 'inherit'
+  | 'auto'
+  | 'readonly_auto_sensitive_confirm'
+  | 'always_confirm'
+
+export interface BotToolPolicy {
+  approvalPolicy: BotApprovalPolicyMode
+  gateIrreversibleActions: boolean
+  allowedTools: string[]
+}
+
+export const DEFAULT_BOT_TOOL_POLICY: BotToolPolicy = {
+  approvalPolicy: 'inherit',
+  gateIrreversibleActions: true,
+  allowedTools: [],
+}
+
+export interface BotUsageBucket {
+  inputTokens: number
+  cachedInputTokens: number
+  outputTokens: number
+  totalTokens: number
+  costUsd: number
+  requestCount: number
+  cacheHitRate: number | null
+}
+
+export interface BotUsageReport {
+  botId: string
+  days: number
+  total: BotUsageBucket
+  scheduled: BotUsageBucket
+  interactive: BotUsageBucket
+  routineRunsTotal: number
+  routineRunsFailed: number
+  routineRunsSilent: number
+}
+
+export interface VaultSecretMeta {
+  id: string
+  name: string
+  description: string
+  maskedPreview: string
+  allowedBotIds: string[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface VaultSecretUpsertInput {
+  id?: string | null
+  name: string
+  value?: string | null
+  description?: string | null
+  allowedBotIds: string[]
+}
+
+export interface BotPageSummary {
+  id: string
+  botId: string
+  slug: string
+  title: string
+  height: number
+  revision: number
+  sourceConversationId?: string | null
+  updatedAt: number
+}
+
+export interface BotPagePreview {
+  id: string
+  url: string
+  slug: string
+  title: string
+  height: number
+  revision: number
+  updatedAt: number
+}
+
 export interface BotSummary {
   id: string
   slug: string
@@ -281,6 +359,7 @@ export interface BotSummary {
   tidyUp: BotTidyUpConfig
   itemsStaleDays: number
   itemsSeenEventId: number
+  toolPolicy?: BotToolPolicy | null
   connector?: BotConnectorSlot | null
   sortOrder: number
   createdAt: number
@@ -393,6 +472,7 @@ export interface BotUpdateInput {
   paused?: boolean
   tidyUp?: BotTidyUpConfig
   itemsStaleDays?: number
+  toolPolicy?: BotToolPolicy
   connector?: BotConnectorSlot | null
 }
 

@@ -8,7 +8,8 @@ use super::templates::builtin_templates;
 use super::tidy_up::{self, TidyUpOutcome};
 use super::types::{
     BotCreateInput, BotHomeDocument, BotItem, BotItemDetail, BotItemQuestion, BotItemStatus,
-    BotMemoryHistoryEntry, BotSummary, BotTemplate, BotUpdateInput, BotsSnapshot,
+    BotMemoryHistoryEntry, BotPagePreview, BotPageSummary, BotSummary, BotTemplate, BotUpdateInput,
+    BotsSnapshot,
 };
 use super::{
     create_bot_and_home_chat, create_bot_topic_conversation, delete_bot_and_cleanup, emit_changed,
@@ -18,6 +19,92 @@ use super::{
 #[tauri::command]
 pub fn bots_get_snapshot(app: AppHandle) -> Result<BotsSnapshot, String> {
     service(&app).store.snapshot()
+}
+
+#[tauri::command]
+pub async fn bots_get_usage(
+    app: AppHandle,
+    bot_id: String,
+    days: Option<u32>,
+) -> Result<crate::usage::BotUsageReport, String> {
+    let bot = service(&app).store.get_bot(&bot_id)?;
+    let days = days.unwrap_or(7).clamp(1, 90);
+    let since = super::store::now_secs() - i64::from(days) * 86_400;
+    let mut ids = crate::chat::repository::repository(&app)
+        .bot_conversation_ids(&app, &bot.id, true)
+        .await
+        .map_err(crate::chat::repository::repository_error)?
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    ids.extend(bot.home_conversation_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        let scheduler = crate::scheduled_tasks::service(&app);
+        let runs = scheduler.runs_for_conversations(&ids)?;
+        let state = app.state::<crate::state::AppState>();
+        crate::usage::summarize_bot_usage(&state.usage_dir, bot.id, days, since, &ids, &runs)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+pub fn bots_list_pages(app: AppHandle, bot_id: String) -> Result<Vec<BotPageSummary>, String> {
+    service(&app).store.list_pages(&bot_id)
+}
+
+#[tauri::command]
+pub fn bots_open_page_preview(
+    app: AppHandle,
+    bot_id: String,
+    page_id: String,
+) -> Result<BotPagePreview, String> {
+    let (page, html) = service(&app).store.read_page(&bot_id, &page_id)?;
+    let (id, url) = crate::html_preview::create_rendered_preview(html)?;
+    Ok(BotPagePreview {
+        id,
+        url,
+        slug: page.slug,
+        title: page.title,
+        height: page.height,
+        revision: page.revision,
+        updated_at: page.updated_at,
+    })
+}
+
+#[tauri::command]
+pub fn bots_open_page_in_browser(
+    app: AppHandle,
+    bot_id: String,
+    page_id: String,
+    theme_css: String,
+) -> Result<(), String> {
+    let (_, html) = service(&app).store.read_page(&bot_id, &page_id)?;
+    crate::html_preview::open_in_browser(app, &html, &theme_css)
+}
+
+#[tauri::command]
+pub fn bots_delete_page(app: AppHandle, bot_id: String, page_id: String) -> Result<(), String> {
+    service(&app).store.delete_page(&bot_id, &page_id)?;
+    emit_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn bots_vault_list(app: AppHandle) -> Result<Vec<super::vault::VaultSecretMeta>, String> {
+    super::vault::list(&app)
+}
+
+#[tauri::command]
+pub fn bots_vault_upsert(
+    app: AppHandle,
+    input: super::vault::VaultSecretUpsertInput,
+) -> Result<super::vault::VaultSecretMeta, String> {
+    super::vault::save_secret(&app, input)
+}
+
+#[tauri::command]
+pub fn bots_vault_delete(app: AppHandle, id: String) -> Result<(), String> {
+    super::vault::delete(&app, &id)
 }
 
 #[tauri::command]

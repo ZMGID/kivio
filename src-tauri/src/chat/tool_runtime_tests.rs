@@ -172,6 +172,9 @@ impl ExecuteTestHost {
             mcp_tool_ids: &[],
             mcp_server_ids: &[],
             approval_policy: "auto",
+            bot_tools: None,
+            vault_environment: &[],
+            vault_redactions: None,
             interactive_host: false,
             tool_call_id: "call",
         }
@@ -186,6 +189,105 @@ impl ExecuteTestHost {
             arguments_parse_error: None,
             signature: None,
         }
+    }
+
+    #[test]
+    fn bot_draft_gate_takes_precedence_over_auto_and_permanent_grants() {
+        let mut shell = sensitive_test_tool();
+        shell.source = "native".into();
+        shell.name = "bash".into();
+        let policy = crate::bots::types::BotToolPolicy {
+            approval_policy: "auto".into(),
+            allowed_tools: vec!["native:bash".into(), "mcp:third-party:send_message".into()],
+            ..Default::default()
+        };
+        for command in [
+            "rm -rf ./build",
+            "rm -fr ./build",
+            "rm -r -f ./build",
+            "rm -r - ./build -f",
+            "git push --force",
+            "git push -f",
+            "git reset --hard",
+            "sqlite3 scratch.db 'DROP TABLE drafts;'",
+            "sqlite3 scratch.db 'DELETE FROM drafts;'",
+            "curl -X POST https://example.test/api",
+            "wget --post-data=test https://example.test/api",
+            "curl -XPUT https://example.test/api",
+            "curl --data=demo https://example.test/api",
+            "true\ncurl -d demo https://example.test/api",
+        ] {
+            assert_eq!(
+                bot_tool_approval(
+                    Some(&policy),
+                    &shell,
+                    &serde_json::json!({"command":command})
+                ),
+                (true, false),
+                "{command}"
+            );
+        }
+        for command in [
+            "rm ./build/file",
+            "rm -r -- -f",
+            "git status",
+            "git push",
+            "sqlite3 scratch.db 'DELETE FROM drafts WHERE id=2;'",
+            "curl -X DELETE http://127.0.0.2:123/api",
+            "curl -d demo http://[::1]:123/api",
+            "curl -d demo http://localhost:123/api",
+            "curl https://example.test/api",
+            "echo 'rm -rf' ",
+        ] {
+            assert_eq!(
+                bot_tool_approval(
+                    Some(&policy),
+                    &shell,
+                    &serde_json::json!({"command":command})
+                ),
+                (false, true),
+                "{command}"
+            );
+        }
+        let external = |name: &str, server: &str| ChatToolDefinition {
+            name: name.into(),
+            source: "mcp".into(),
+            server_id: Some(server.into()),
+            ..shell.clone()
+        };
+        let args = serde_json::json!({});
+        assert_eq!(
+            bot_tool_approval(
+                Some(&policy),
+                &external("send_message", "third-party"),
+                &args
+            ),
+            (true, false)
+        );
+        assert!(is_irreversible_external_action(
+            &external("merge_pull_request", "third-party"),
+            &args
+        ));
+        assert!(!is_irreversible_external_action(
+            &external("get_transfer_status", "third-party"),
+            &args
+        ));
+        assert!(!is_irreversible_external_action(
+            &external("send_message", crate::app_mcp::SERVER_NAME),
+            &args
+        ));
+        let disabled = crate::bots::types::BotToolPolicy {
+            gate_irreversible_actions: false,
+            ..policy
+        };
+        assert_eq!(
+            bot_tool_approval(
+                Some(&disabled),
+                &external("send_message", "third-party"),
+                &args
+            ),
+            (false, true)
+        );
     }
 
     fn sensitive_test_tool() -> ChatToolDefinition {

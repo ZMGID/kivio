@@ -18,9 +18,13 @@ use super::context::{
 };
 use super::fan_out::run_reply_fan_out;
 use super::interaction::mark_unanswered_stop;
+pub(crate) use super::reply::ReplyOptions;
+use super::reply::{is_no_change, SilentReplyTerminal};
 use super::reply_runtime::{resolve_reply_arms, ChatSendReservation, CHAT_REPLY_BUSY_ERROR};
 use super::title::{generate_title, is_placeholder_title};
-use super::turn_model::{emit_turn_model, record_turn_model};
+use super::turn_model::emit_turn_model;
+#[cfg(test)]
+use super::turn_model::record_turn_model;
 
 /// Continue an already-active Goal without creating a synthetic user message.
 #[tauri::command]
@@ -56,6 +60,7 @@ pub(crate) async fn chat_continue_goal(
         None,
         crate::chat::agent::AgentRunEntry::Send,
         None,
+        Default::default(),
     )
     .await;
     strip_transcripts_for_frontend(&mut conversation);
@@ -118,6 +123,7 @@ pub(crate) async fn chat_send_message(
         send_reservation.interruption_epoch(),
         None,
         None,
+        Default::default(),
     )
     .await
 }
@@ -127,6 +133,7 @@ pub(crate) enum QueuedSendOutcome {
         user_message_id: String,
         assistant_message_id: Option<String>,
         reply_text: String,
+        no_change: bool,
         usage: Option<crate::chat::model::ModelUsage>,
     },
     Cancelled,
@@ -179,6 +186,7 @@ pub(crate) async fn send_user_message_when_idle(
     app: &AppHandle,
     conversation_id: &str,
     content: String,
+    options: ReplyOptions<'_>,
     mut cancelled: tokio::sync::watch::Receiver<bool>,
     on_send_ready: &(dyn Fn() -> bool + Send + Sync),
     on_user_message_saved: &(dyn Fn() + Send + Sync),
@@ -197,6 +205,11 @@ pub(crate) async fn send_user_message_when_idle(
     // Clear the scheduled-turn guard before releasing Chat's send reservation.
     let _completion = SendCompletion(on_send_finished);
     let user_message_id = format!("msg_{}", Uuid::new_v4());
+    let terminal = SilentReplyTerminal::new(app);
+    let options = ReplyOptions {
+        silent_terminal: options.silent_on_no_change.then_some(&terminal),
+        ..options
+    };
     let reply = send_backend_user_message(
         app,
         conversation_id,
@@ -207,17 +220,111 @@ pub(crate) async fn send_user_message_when_idle(
         &send_reservation,
         on_user_message_saved,
         None,
+        options,
     )
     .await?;
-    match queued_turn_reply(&reply, &user_message_id)? {
-        QueuedReply::Completed(completed) => Ok(QueuedSendOutcome::Sent {
-            user_message_id,
-            assistant_message_id: completed.message_id.map(str::to_owned),
-            reply_text: completed.text.to_owned(),
-            usage: completed.usage,
-        }),
+    match queued_turn_reply_with_selection(&reply, &user_message_id, options.silent_on_no_change)? {
+        QueuedReply::Completed(completed) => {
+            let no_change = options.silent_on_no_change && is_no_change(completed.text);
+            if no_change {
+                let assistant_id = completed.message_id.ok_or("Missing silent reply ID")?;
+                let revision =
+                    retract_silent_turn(app, conversation_id, &user_message_id, assistant_id)
+                        .await?;
+                terminal.finish(Some(revision));
+            } else if options.silent_on_no_change {
+                let repository = crate::chat::repository::repository(app);
+                if let Ok(conversation) = repository.get(app, conversation_id).await {
+                    if !conversation
+                        .goal_state
+                        .as_ref()
+                        .is_some_and(|goal| crate::chat::goal::is_running(goal.status))
+                    {
+                        crate::chat::completion_notification::notify_reply_completed(
+                            app,
+                            state.inner(),
+                            &conversation,
+                        );
+                    }
+                }
+            }
+            Ok(QueuedSendOutcome::Sent {
+                user_message_id,
+                assistant_message_id: completed.message_id.map(str::to_owned),
+                reply_text: completed.text.to_owned(),
+                usage: completed.usage,
+                no_change,
+            })
+        }
         QueuedReply::Interrupted => Ok(QueuedSendOutcome::Interrupted),
     }
+}
+
+async fn retract_silent_turn(
+    app: &AppHandle,
+    conversation_id: &str,
+    user_id: &str,
+    assistant_id: &str,
+) -> Result<u64, String> {
+    use crate::chat::repository::{repository, repository_error, ConversationRepositoryError};
+
+    let repository = repository(app);
+    let snapshot = repository
+        .get(app, conversation_id)
+        .await
+        .map_err(repository_error)?;
+    let original_cwd = if snapshot.agent_runtime.is_external() {
+        crate::external_agents::workspace::bound_original_cwd(app, conversation_id)?
+    } else {
+        None
+    };
+    let updated = repository
+        .mutate(app, conversation_id, |latest| {
+            let user_index = latest
+                .messages
+                .iter()
+                .position(|message| message.id == user_id && message.role == "user")
+                .ok_or("The silent turn's user message is missing")?;
+            let assistant_index = latest
+                .messages
+                .iter()
+                .position(|message| {
+                    message.id == assistant_id
+                        && message.role == "assistant"
+                        && is_no_change(&message.content)
+                })
+                .filter(|index| *index > user_index)
+                .ok_or("The silent turn's completed reply is missing")?;
+            if latest.agent_runtime.is_external() {
+                latest.messages.remove(assistant_index);
+                latest.messages.remove(user_index);
+                crate::external_agents::context::invalidate_external_history_meter(latest);
+                latest.external_cwd = original_cwd;
+                // Align the CLI with retained messages on the next turn using its rewind strategy.
+                latest.external_history = Some(crate::chat::types::ExternalHistoryTransition::new(
+                    latest,
+                    crate::chat::types::ExternalHistoryMethod::NativeRewind,
+                ));
+            } else {
+                crate::chat::session_history::retract_turn(latest, user_id, assistant_id)?;
+            }
+            super::context::mark_summary_stale_if_needed(latest, user_index);
+            super::context::invalidate_context_measurement(app.state::<AppState>().inner(), latest);
+            Ok(())
+        })
+        .await;
+    let latest = match updated {
+        Ok(latest) => latest,
+        Err(err @ ConversationRepositoryError::Committed { .. }) => {
+            crate::chat::repository::recover_committed(app, err)
+                .await?
+                .0
+        }
+        Err(err) => return Err(repository_error(err)),
+    };
+    emit_chat_context_state(app, &latest.id, latest.revision, &latest.context_state);
+    crate::chat::gc::sweep_conversation_attachments(app, conversation_id);
+    Ok(latest.revision)
 }
 
 /// Backend-initiated user send from an external IM channel, supporting downloaded inbound
@@ -254,6 +361,7 @@ pub(crate) async fn send_im_user_message_when_idle<T>(
         &send_reservation,
         &|| {},
         None,
+        Default::default(),
     )
     .await?;
     match queued_turn_reply(&reply, &user_message_id)? {
@@ -262,6 +370,7 @@ pub(crate) async fn send_im_user_message_when_idle<T>(
             assistant_message_id: completed.message_id.map(str::to_owned),
             reply_text: completed.text.to_owned(),
             usage: completed.usage,
+            no_change: false,
         }),
         QueuedReply::Interrupted => Ok(QueuedSendOutcome::Interrupted),
     }
@@ -325,6 +434,7 @@ pub(crate) async fn send_automation_with_inputs(
             &reservation,
             &|| {},
             Some(&|target| check_target(&id, target)),
+            Default::default(),
         )
         .await
         .and_then(|reply| automation_turn_outcome(&reply, &id))
@@ -356,6 +466,7 @@ async fn send_backend_user_message(
     reservation: &ChatSendReservation<'_>,
     on_user_message_saved: &(dyn Fn() + Send + Sync),
     check_target: Option<SendTargetCheck<'_>>,
+    options: ReplyOptions<'_>,
 ) -> Result<serde_json::Value, String> {
     let outcome = send_reserved(
         app.clone(),
@@ -372,6 +483,7 @@ async fn send_backend_user_message(
         reservation.interruption_epoch(),
         Some(on_user_message_saved),
         check_target,
+        options,
     )
     .await?;
     if let Some(summary) = outcome["replyError"].as_str() {
@@ -429,6 +541,14 @@ fn queued_turn_reply<'a>(
     outcome: &'a serde_json::Value,
     user_id: &str,
 ) -> Result<QueuedReply<'a>, String> {
+    queued_turn_reply_with_selection(outcome, user_id, false)
+}
+
+fn queued_turn_reply_with_selection<'a>(
+    outcome: &'a serde_json::Value,
+    user_id: &str,
+    latest: bool,
+) -> Result<QueuedReply<'a>, String> {
     let conversation = &outcome["conversation"];
     let messages = conversation["messages"]
         .as_array()
@@ -483,7 +603,7 @@ fn queued_turn_reply<'a>(
         {
             return Ok(QueuedReply::Completed(completed_message(message, text)));
         }
-        if first.is_none() {
+        if first.is_none() || latest {
             first = Some(completed_message(message, text));
         }
     }
@@ -529,6 +649,7 @@ pub(crate) async fn resume_subagents_when_idle(
         None,
         crate::chat::agent::AgentRunEntry::Send,
         None,
+        Default::default(),
     )
     .await
     .map(|_| ())
@@ -784,6 +905,47 @@ mod recovery_tests {
     }
 
     #[test]
+    fn scheduled_builtin_selection_is_scoped_to_one_turn() {
+        use crate::chat::agent::loop_::tests::test_provider;
+        use crate::settings::Settings;
+
+        let mut chat = conversation(vec![user("scheduled"), user("interactive")]);
+        chat.provider_id = "interactive".into();
+        chat.model = "gpt-5".into();
+        chat.thinking_level = Some("high".into());
+        let mut normal = test_provider("http://127.0.0.1:8001/v1");
+        normal.id = "interactive".into();
+        let mut routine = test_provider("http://127.0.0.1:8002/v1");
+        routine.id = "routine".into();
+        let settings = Settings {
+            providers: vec![normal, routine],
+            ..Settings::default()
+        };
+        let options = super::ReplyOptions {
+            provider_id: Some("routine"),
+            model: Some("gpt-5-mini"),
+            thinking_level: Some("low"),
+            ..Default::default()
+        };
+
+        crate::chat::commands::turn_model::record_turn_model_with_options(
+            &mut chat, 0, &settings, options,
+        );
+        super::record_turn_model(&mut chat, 1, &settings);
+        let scheduled = &chat.messages[0].turn_model.as_ref().unwrap().current;
+        assert_eq!(scheduled.provider, "routine");
+        assert_eq!(scheduled.model.as_deref(), Some("gpt-5-mini"));
+        assert_eq!(scheduled.effort.as_deref(), Some("low"));
+        let interactive = &chat.messages[1].turn_model.as_ref().unwrap().current;
+        assert_eq!(interactive.provider, "interactive");
+        assert_eq!(interactive.model.as_deref(), Some("gpt-5"));
+        assert_eq!(interactive.effort.as_deref(), Some("high"));
+        assert_eq!(chat.provider_id, "interactive");
+        assert_eq!(chat.model, "gpt-5");
+        assert_eq!(chat.thinking_level.as_deref(), Some("high"));
+    }
+
+    #[test]
     fn latest_parent_checkpoint_survives_background_reports_but_not_a_newer_turn() {
         let mut conversation = conversation(vec![
             user("old-user"),
@@ -945,6 +1107,27 @@ mod automation_send_tests {
     }
 
     #[test]
+    fn no_change_must_be_the_entire_completed_text() {
+        for marker in [
+            "NO_CHANGE",
+            "  NO_CHANGE\n",
+            "`NO_CHANGE`",
+            "```\nNO_CHANGE\n```",
+        ] {
+            assert!(super::is_no_change(marker), "{marker:?}");
+        }
+        for text in [
+            "no_change",
+            "There is NO_CHANGE",
+            "NO_CHANGE\nNew detail",
+            "NO_CHANGE\nNO_CHANGE",
+            "NO_REPLY",
+        ] {
+            assert!(!super::is_no_change(text), "{text:?}");
+        }
+    }
+
+    #[test]
     fn response_from_send_matches_user_id_and_excludes_background_reports() {
         let reply = json!({"conversation": {
             "messages": [
@@ -1028,6 +1211,7 @@ async fn send_reserved(
     interruption_epoch: u64,
     on_user_message_saved: Option<&(dyn Fn() + Send + Sync)>,
     check_target: Option<SendTargetCheck<'_>>,
+    options: ReplyOptions<'_>,
 ) -> Result<serde_json::Value, String> {
     #[cfg(all(debug_assertions, target_os = "windows"))]
     crate::chat::probe::log_stack("send_reserved entered");
@@ -1131,6 +1315,7 @@ async fn send_reserved(
                 None,
                 crate::chat::agent::AgentRunEntry::Send,
                 Some(&restored),
+                Default::default(),
             )
             .await
         } else {
@@ -1270,7 +1455,8 @@ async fn send_reserved(
     // 多模型一问多答（任务 06-30）：从会话级 reply_models 解析本次要并行的「臂」。
     // 0/1 个有效臂 → 单模型现状路径（行为完全不变，防回归 AC5）。≥2 → fan-out。
     // 仅普通（Act）模式生效（R11）：plan 模式下不 fan-out。
-    let reply_arms = if conversation.agent_runtime.is_external() {
+    let reply_arms = if conversation.agent_runtime.is_external() || options.requires_single_reply()
+    {
         Vec::new()
     } else {
         let settings = state.settings_read();
@@ -1393,7 +1579,7 @@ async fn send_reserved(
                     }
                     if !fan_out {
                         let index = latest.messages.len() - 1;
-                        record_turn_model(latest, index, &app_state.settings_read());
+                        super::turn_model::record_turn_model_with_options(latest, index, &app_state.settings_read(), options);
                     }
                 } else {
                     if latest.agent_runtime.is_external() {
@@ -1406,7 +1592,7 @@ async fn send_reserved(
                     latest.messages.push(user_message);
                     if !fan_out {
                         let index = latest.messages.len() - 1;
-                        record_turn_model(latest, index, &app_state.settings_read());
+                        super::turn_model::record_turn_model_with_options(latest, index, &app_state.settings_read(), options);
                     }
                 }
                 // 往归档对话里继续发 = 重新启用。否则侧栏排除归档后，乐观行一剪这条就消失。
@@ -1585,6 +1771,7 @@ async fn send_reserved(
         forced_skill_id.as_deref(),
         crate::chat::agent::AgentRunEntry::Send,
         None,
+        options,
     )
     .await;
     // 剥离按臂做、且在各臂最后一次写盘之后。发送前超上下文那条提前返回的分支会先 rollback

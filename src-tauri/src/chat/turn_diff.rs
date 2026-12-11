@@ -1311,7 +1311,7 @@ pub(crate) fn is_non_mutating_shell_command(raw: &str) -> bool {
     {
         return false;
     }
-    let Some(segments) = split_shell_segments(&sanitized) else {
+    let Some(segments) = split_shell_segments(&sanitized, false) else {
         return false;
     };
     !segments.is_empty() && segments.iter().all(|seg| is_non_mutating_segment(seg))
@@ -1339,7 +1339,10 @@ fn strip_benign_redirections(input: &str) -> String {
     s
 }
 
-fn split_shell_segments(input: &str) -> Option<Vec<Vec<String>>> {
+pub(crate) fn split_shell_segments(
+    input: &str,
+    allow_background: bool,
+) -> Option<Vec<Vec<String>>> {
     let mut segments: Vec<Vec<String>> = Vec::new();
     let mut current_tokens: Vec<String> = Vec::new();
     let mut token = String::new();
@@ -1370,12 +1373,12 @@ fn split_shell_segments(input: &str) -> Option<Vec<Vec<String>>> {
                     token.push('\\');
                 }
             }
-            c if c.is_ascii_whitespace() => {
+            c if c.is_ascii_whitespace() && c != '\n' => {
                 if !token.is_empty() {
                     current_tokens.push(std::mem::take(&mut token));
                 }
             }
-            ';' => {
+            ';' | '\n' => {
                 if !token.is_empty() {
                     current_tokens.push(std::mem::take(&mut token));
                 }
@@ -1395,8 +1398,11 @@ fn split_shell_segments(input: &str) -> Option<Vec<Vec<String>>> {
                 }
             }
             '&' => {
-                if chars.peek() == Some(&'&') {
-                    let _ = chars.next();
+                let conjunction = chars.peek() == Some(&'&');
+                if conjunction || allow_background {
+                    if conjunction {
+                        chars.next();
+                    }
                     if !token.is_empty() {
                         current_tokens.push(std::mem::take(&mut token));
                     }
@@ -1423,7 +1429,7 @@ fn split_shell_segments(input: &str) -> Option<Vec<Vec<String>>> {
     Some(segments)
 }
 
-fn is_env_assignment(tok: &str) -> bool {
+pub(crate) fn is_env_assignment(tok: &str) -> bool {
     let Some((name, _)) = tok.split_once('=') else {
         return false;
     };

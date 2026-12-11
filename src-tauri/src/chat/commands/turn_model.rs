@@ -9,6 +9,15 @@ pub(super) fn record_turn_model(
     index: usize,
     settings: &crate::settings::Settings,
 ) {
+    record_turn_model_with_options(conversation, index, settings, Default::default());
+}
+
+pub(super) fn record_turn_model_with_options(
+    conversation: &mut Conversation,
+    index: usize,
+    settings: &crate::settings::Settings,
+    options: super::reply::ReplyOptions<'_>,
+) {
     let runtime = &conversation.agent_runtime;
     let current = if let Some(id) = runtime
         .external_agent_id
@@ -16,9 +25,9 @@ pub(super) fn record_turn_model(
         .filter(|_| runtime.is_external())
     {
         let definition = crate::external_agents::registry::get_agent_def(id);
-        let model = runtime
-            .external_model
-            .as_deref()
+        let model = options
+            .model
+            .or(runtime.external_model.as_deref())
             .filter(|id| !id.is_empty() && *id != "default");
         let model_name = definition.and_then(|def| {
             def.fallback_models
@@ -37,21 +46,18 @@ pub(super) fn record_turn_model(
                 .filter(|value| !value.is_empty() && value != "default"),
         }
     } else {
-        let provider = settings.get_provider(&conversation.provider_id);
-        let effort = super::resolve_thinking(
-            conversation.thinking_level.as_deref(),
-            settings.chat.thinking_enabled,
-            provider,
-            &conversation.model,
-        )
-        .ok()
-        .and_then(|(enabled, level)| if enabled { level } else { Some("off".into()) });
+        let (provider_id, model) = options.selection(conversation);
+        let provider = settings.get_provider(provider_id);
+        let effort = options
+            .thinking(conversation, settings, provider, model)
+            .ok()
+            .and_then(|(enabled, level)| if enabled { level } else { Some("off".into()) });
         TurnModelSelection {
-            provider: conversation.provider_id.clone(),
+            provider: provider_id.to_owned(),
             provider_name: provider
                 .map(|p| p.name.clone())
-                .unwrap_or_else(|| conversation.provider_id.clone()),
-            model: Some(conversation.model.clone()),
+                .unwrap_or_else(|| provider_id.to_owned()),
+            model: Some(model.to_owned()),
             model_name: None,
             effort,
         }

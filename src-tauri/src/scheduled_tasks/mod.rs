@@ -202,6 +202,12 @@ impl ScheduledTasks {
             precheck,
         } = validate_input(&input, now)?;
 
+        let provider_id_override = clean_selection(input.provider_id_override.as_deref());
+        let model_override = clean_selection(input.model_override.as_deref());
+        let thinking_level_override = input
+            .thinking_level_override
+            .as_deref()
+            .and_then(types::normalize_thinking_override);
         let task = self.mutate_tasks(input.id.as_deref().map(str::trim), |tasks| {
             let task = match input
                 .id
@@ -234,6 +240,12 @@ impl ScheduledTasks {
                         existing.missed_run_grace_minutes = grace;
                     }
                     existing.precheck = precheck;
+                    existing.provider_id_override = provider_id_override;
+                    existing.model_override = model_override;
+                    existing.thinking_level_override = thinking_level_override;
+                    if let Some(silent) = input.silent_on_no_change {
+                        existing.silent_on_no_change = silent;
+                    }
                     existing.updated_at = now;
                     existing.revision = existing.revision.wrapping_add(1);
                     existing.clone()
@@ -255,6 +267,10 @@ impl ScheduledTasks {
                         missed_run_grace_minutes: missed_run_grace_minutes
                             .unwrap_or(DEFAULT_NEW_GRACE_MINUTES),
                         precheck,
+                        provider_id_override,
+                        model_override,
+                        thinking_level_override,
+                        silent_on_no_change: input.silent_on_no_change.unwrap_or_default(),
                         usage_summary: TaskUsageSummary::default(),
                         source,
                         created_at: now,
@@ -327,6 +343,27 @@ impl ScheduledTasks {
     pub fn runs(&self, task_id: &str) -> Result<Vec<TaskRun>, String> {
         let _runs = self.lock_runs();
         self.store.load_runs(task_id)
+    }
+
+    pub(crate) fn runs_for_conversations(
+        &self,
+        conversations: &std::collections::HashSet<String>,
+    ) -> Result<Vec<TaskRun>, String> {
+        let tasks = self.lock_tasks();
+        let _runs = self.lock_runs();
+        let mut result = Vec::new();
+        for task in tasks.iter() {
+            for mut run in self.store.load_runs(&task.id)? {
+                // Older run records omitted the binding until delivery.
+                let bound = run
+                    .conversation_id
+                    .get_or_insert_with(|| task.conversation_id.clone());
+                if conversations.contains(bound.as_str()) {
+                    result.push(run);
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn delete_run(&self, task_id: &str, run_id: &str) -> Result<(), String> {
@@ -926,6 +963,13 @@ fn summarize_runs_usage(runs: &[TaskRun]) -> TaskUsageSummary {
     summary
 }
 
+fn clean_selection(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 struct ValidInput {
     name: String,
     prompt: String,
@@ -1001,18 +1045,14 @@ pub async fn save_task(
             project_id,
             thinking_level,
         } => {
-            let clean = |value: &Option<String>| {
-                value
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
-            };
-            let (provider_id, model) = (clean(provider_id), clean(model));
+            let (provider_id, model) = (
+                clean_selection(provider_id.as_deref()),
+                clean_selection(model.as_deref()),
+            );
             if provider_id.is_some() != model.is_some() {
                 return Err("模型需要同时指定服务商和模型".into());
             }
-            let thinking_level = clean(thinking_level);
+            let thinking_level = clean_selection(thinking_level.as_deref());
             if thinking_level
                 .as_deref()
                 .is_some_and(|level| !matches!(level, "off" | "low" | "medium" | "high"))
@@ -1046,7 +1086,7 @@ pub async fn save_task(
                 provider_id,
                 model,
                 None,
-                clean(project_id),
+                clean_selection(project_id.as_deref()),
                 None,
                 None,
                 false,
@@ -1245,7 +1285,8 @@ pub fn start_run_with_prompt(
     tauri::async_runtime::spawn(async move {
         let outcome = execute(&app, &task, trigger, &run.id, prompt_override, receiver).await;
         let (status, error, disable, details) = match outcome {
-            ExecuteOutcome::Succeeded {
+            ExecuteOutcome::Completed {
+                no_change,
                 user_message_id,
                 assistant_message_id,
                 output_snapshot,
@@ -1253,11 +1294,15 @@ pub fn start_run_with_prompt(
                 precheck_result,
                 usage,
             } => (
-                RunStatus::Succeeded,
+                if no_change {
+                    RunStatus::Skipped
+                } else {
+                    RunStatus::Succeeded
+                },
                 None,
                 false,
                 RunFinishDetails {
-                    skip_kind: None,
+                    skip_kind: no_change.then_some(TaskSkipKind::NoChange),
                     precheck_result,
                     user_message_id: Some(user_message_id),
                     assistant_message_id,
@@ -1336,7 +1381,8 @@ pub async fn cancel_run(
 }
 
 enum ExecuteOutcome {
-    Succeeded {
+    Completed {
+        no_change: bool,
         user_message_id: String,
         assistant_message_id: Option<String>,
         output_snapshot: Option<String>,
@@ -1599,10 +1645,24 @@ async fn execute(
         }
     };
     let on_send_finished = || service(app).end_send(run_id);
-    let outcome = crate::chat::commands::send::send_user_message_when_idle(
+    use crate::chat::commands::send::{
+        send_user_message_when_idle, QueuedSendOutcome, ReplyOptions,
+    };
+    let mut prompt = prompt_override.unwrap_or_else(|| task.prompt.clone());
+    if task.silent_on_no_change {
+        prompt.push_str("\n\n[静默巡检模式：若经核查本次无实质新变化、无需打扰主人，请仅回复精确标记 NO_CHANGE，不要附带其他文字。]");
+    }
+    let outcome = send_user_message_when_idle(
         app,
         &task.conversation_id,
-        prompt_override.unwrap_or_else(|| task.prompt.clone()),
+        prompt,
+        ReplyOptions {
+            provider_id: task.provider_id_override.as_deref(),
+            model: task.model_override.as_deref(),
+            thinking_level: task.thinking_level_override.as_deref(),
+            silent_on_no_change: task.silent_on_no_change,
+            ..Default::default()
+        },
         cancelled,
         &on_send_ready,
         &on_user_message_saved,
@@ -1610,14 +1670,16 @@ async fn execute(
     )
     .await;
     match outcome {
-        Ok(crate::chat::commands::send::QueuedSendOutcome::Sent {
+        Ok(QueuedSendOutcome::Sent {
             user_message_id,
             assistant_message_id,
             reply_text,
+            no_change,
             usage,
         }) => {
             let trimmed = reply_text.trim();
-            if !trimmed.is_empty()
+            if !no_change
+                && !trimmed.is_empty()
                 && !crate::bots::connector::should_suppress_outbound_reply(trimmed)
             {
                 if let Ok(conv) =
@@ -1634,7 +1696,9 @@ async fn execute(
                     }
                 }
             }
-            let (output_snapshot, output_truncated) = if trimmed.is_empty() {
+            let (output_snapshot, output_truncated) = if no_change {
+                (Some("NO_CHANGE".into()), false)
+            } else if trimmed.is_empty() {
                 (None, false)
             } else {
                 let (text, truncated) = truncate_head_bytes(trimmed, MAX_OUTPUT_SNAPSHOT_BYTES);
@@ -1647,7 +1711,8 @@ async fn execute(
                 turn_started_at,
                 usage,
             );
-            ExecuteOutcome::Succeeded {
+            ExecuteOutcome::Completed {
+                no_change,
                 user_message_id,
                 assistant_message_id,
                 output_snapshot,
@@ -1656,10 +1721,8 @@ async fn execute(
                 usage,
             }
         }
-        Ok(crate::chat::commands::send::QueuedSendOutcome::Interrupted) => {
-            ExecuteOutcome::Interrupted { precheck_result }
-        }
-        Ok(crate::chat::commands::send::QueuedSendOutcome::Cancelled) => ExecuteOutcome::Cancelled,
+        Ok(QueuedSendOutcome::Interrupted) => ExecuteOutcome::Interrupted { precheck_result },
+        Ok(QueuedSendOutcome::Cancelled) => ExecuteOutcome::Cancelled,
         Err(message) => ExecuteOutcome::Failed {
             // A binding deleted during the idle wait must also disable the task.
             disable: crate::chat::storage::load_conversation(app, &task.conversation_id).is_err(),
@@ -1689,7 +1752,226 @@ mod tests {
             enabled: None,
             missed_run_grace_minutes: None,
             precheck: None,
+            provider_id_override: None,
+            model_override: None,
+            thinking_level_override: None,
+            silent_on_no_change: None,
         }
+    }
+
+    #[test]
+    fn scheduled_turn_overrides_round_trip_and_legacy_tasks_default() {
+        use serde_json::{json, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path());
+        let draft = json!({
+            "name": "Overview",
+            "prompt": "Check stock",
+            "schedule": {"kind": "webhook"},
+            "target": {"kind": "conversation", "conversationId": "conv_1"},
+            "providerIdOverride": " low-cost ",
+            "modelOverride": " gpt-5-mini ",
+            "thinkingLevelOverride": "low",
+            "silentOnNoChange": true
+        });
+        let saved = svc
+            .save(
+                serde_json::from_value(draft.clone()).unwrap(),
+                TaskSource::User,
+                1_000,
+            )
+            .unwrap();
+        drop(svc);
+        let reopened = service_in(dir.path());
+        let wire = serde_json::to_value(reopened.get(&saved.id).unwrap()).unwrap();
+        assert_eq!(wire["providerIdOverride"], "low-cost");
+        assert_eq!(wire["modelOverride"], "gpt-5-mini");
+        assert_eq!(wire["thinkingLevelOverride"], "low");
+        assert_eq!(wire["silentOnNoChange"], true);
+
+        let mut legacy = wire;
+        for key in [
+            "providerIdOverride",
+            "modelOverride",
+            "thinkingLevelOverride",
+            "silentOnNoChange",
+        ] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let legacy: ScheduledTask = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.provider_id_override, None);
+        assert_eq!(legacy.model_override, None);
+        assert_eq!(legacy.thinking_level_override, None);
+        assert!(!legacy.silent_on_no_change);
+
+        let mut edit = draft;
+        edit["id"] = json!(saved.id);
+        edit["providerIdOverride"] = Value::Null;
+        edit["modelOverride"] = Value::Null;
+        edit["thinkingLevelOverride"] = json!("unsupported");
+        edit["silentOnNoChange"] = json!(false);
+        let edited = reopened
+            .save(
+                serde_json::from_value(edit).unwrap(),
+                TaskSource::User,
+                1_001,
+            )
+            .unwrap();
+        assert_eq!(edited.provider_id_override, None);
+        assert_eq!(edited.model_override, None);
+        assert_eq!(edited.thinking_level_override, None);
+        assert!(!edited.silent_on_no_change);
+    }
+
+    #[test]
+    fn consecutive_no_change_runs_keep_each_usage_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service_in(dir.path());
+        let task = svc
+            .save(
+                input(ScheduleRule::Once { at: 2_000 }),
+                TaskSource::User,
+                1_000,
+            )
+            .unwrap();
+        for (now, tokens) in [(1_100, 31), (1_300, 46)] {
+            let (active, _cancel) = svc.queue_run(&task, RunTrigger::Manual, None, now).unwrap();
+            assert!(svc.begin_send(&task, &active.id, None));
+            svc.mark_running(&active.id, now).unwrap();
+            let finished = svc
+                .finish_run(
+                    &task,
+                    &active.id,
+                    RunStatus::Skipped,
+                    None,
+                    false,
+                    now + 1,
+                    RunFinishDetails {
+                        skip_kind: Some(TaskSkipKind::NoChange),
+                        output_snapshot: Some("NO_CHANGE".into()),
+                        usage: Some(TaskRunUsage {
+                            total_tokens: Some(tokens),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(finished).unwrap()["skipKind"],
+                "noChange"
+            );
+        }
+        drop(svc);
+        let reopened = service_in(dir.path());
+        let runs = reopened.runs(&task.id).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|run| run.status == RunStatus::Skipped
+            && run.skip_kind == Some(TaskSkipKind::NoChange)
+            && run.output_snapshot.as_deref() == Some("NO_CHANGE")));
+        let summary = reopened.get(&task.id).unwrap().usage_summary;
+        assert_eq!((summary.known_runs, summary.total_tokens), (2, 77));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scheduled_no_change_retracts_the_bound_turn_and_charges_the_override_model() {
+        use crate::bots::{commands::bots_get_usage, types::BotCreateInput, Bots};
+        use crate::chat::agent::loop_::tests::{test_provider, MockModelServer, MockResponse};
+        use crate::chat::repository::repository;
+        use crate::external_agents::run::regression_tests::{
+            conversation, isolated_peer_test, run_peer, with_acp_peer,
+        };
+        use serde_json::{json, Value};
+
+        if isolated_peer_test() {
+            return;
+        }
+        with_acp_peer("complete", |app, directory| {
+            let provider_server = MockModelServer::start(vec![MockResponse::Sse(vec![
+                json!({"choices":[{"delta":{"content":"`NO_CHANGE`"},"finish_reason":"stop"}]}).to_string(),
+                json!({"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":4,"total_tokens":21}}).to_string(),
+                "[DONE]".into(),
+            ])]);
+            let mut override_provider = test_provider(&provider_server.base_url);
+            override_provider.id = "routine".into();
+            let mut default_provider = test_provider("http://127.0.0.1:1/v1");
+            default_provider.id = "interactive".into();
+            app.state::<crate::state::AppState>()
+                .update_settings_for_test(|settings| {
+                    settings.providers = vec![default_provider, override_provider];
+                    settings.chat_completion_notifications = false;
+                });
+            app.manage(Bots::load(directory.join("bots")).unwrap());
+            app.manage(service_in(&directory.join("schedules")));
+            let bot = crate::bots::service(app)
+                .store
+                .create_bot(BotCreateInput {
+                    name: "Stock Watcher".into(),
+                    ..Default::default()
+                })
+                .unwrap()
+                .0;
+
+            run_peer(async {
+                let mut chat = conversation("conv_routine");
+                chat.bot_id = Some(bot.id.clone());
+                chat.agent_runtime = Default::default();
+                chat.provider_id = "interactive".into();
+                chat.model = "gpt-5".into();
+                chat.thinking_level = Some("high".into());
+                let chat = repository(app).create(app, chat).await.unwrap();
+
+                let mut draft = input(ScheduleRule::Webhook { filters: vec![] });
+                draft.target = TaskTarget::Conversation {
+                    conversation_id: chat.id.clone(),
+                };
+                draft.provider_id_override = Some("routine".into());
+                draft.model_override = Some("gpt-5-mini".into());
+                draft.thinking_level_override = Some("low".into());
+                draft.silent_on_no_change = Some(true);
+                let task = service(app)
+                    .save(draft, TaskSource::User, now_secs())
+                    .unwrap();
+                let active = start_run(app, task.clone(), RunTrigger::Manual, None).unwrap();
+                let run = loop {
+                    let run = service(app)
+                        .runs(&task.id)
+                        .unwrap()
+                        .into_iter()
+                        .find(|run| run.id == active.id)
+                        .unwrap();
+                    if run.status.is_terminal() {
+                        break run;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                };
+                assert_eq!(run.status, RunStatus::Skipped, "{run:?}");
+                assert_eq!(run.skip_kind, Some(TaskSkipKind::NoChange));
+                assert_eq!(run.output_snapshot.as_deref(), Some("NO_CHANGE"));
+                assert_eq!(run.usage.unwrap().total_tokens, Some(21));
+
+                let saved = repository(app).get(app, &chat.id).await.unwrap();
+                assert!(saved.messages.is_empty());
+                assert_eq!(saved.provider_id, "interactive");
+                assert_eq!(saved.model, "gpt-5");
+                assert_eq!(saved.thinking_level.as_deref(), Some("high"));
+                let requests = provider_server.captured_bodies();
+                assert_eq!(requests.len(), 1);
+                let request: Value = serde_json::from_str(&requests[0]).unwrap();
+                assert_eq!(request["model"], "gpt-5-mini");
+                assert_eq!(request["reasoning_effort"], "low");
+                assert!(request["messages"].to_string().contains("静默巡检模式"));
+
+                let report = bots_get_usage(app.clone(), bot.id.clone(), Some(7))
+                    .await
+                    .unwrap();
+                assert_eq!(report.routine_runs_silent, 1);
+                assert_eq!(report.scheduled.total_tokens, 21);
+                assert_eq!(report.interactive.total_tokens, 0);
+            });
+        });
     }
 
     #[test]
@@ -1985,6 +2267,10 @@ mod tests {
                 enabled: Some(true),
                 missed_run_grace_minutes: None,
                 precheck: None,
+                provider_id_override: None,
+                model_override: None,
+                thinking_level_override: None,
+                silent_on_no_change: None,
             },
             TaskSource::User,
             1000,

@@ -262,7 +262,15 @@ pub(crate) fn open_html_render(
     theme_css: String,
 ) -> Result<(), String> {
     let html = read_render(&app, &conversation_id, &attachment_id)?;
-    crate::commands::open_html_preview(app, inject_bootstrap_with_theme(&html, Some(&theme_css)))
+    open_in_browser(app, &html, &theme_css)
+}
+
+pub(crate) fn open_in_browser(
+    app: tauri::AppHandle,
+    html: &str,
+    theme_css: &str,
+) -> Result<(), String> {
+    crate::commands::open_html_preview(app, inject_bootstrap_with_theme(html, Some(theme_css)))
 }
 
 fn sanitize_csp_domains(values: Option<&serde_json::Value>) -> Vec<String> {
@@ -351,6 +359,24 @@ pub(crate) fn create_html_preview_with_csp(
     if html.len() > MAX_HTML_BYTES {
         return Err("HTML preview exceeds 2 MiB".into());
     }
+    register_preview(html, csp)
+}
+
+pub(crate) fn create_rendered_preview(html: String) -> Result<(String, String), String> {
+    if html.len() > crate::html_render::MAX_PAGE_BYTES {
+        return Err("HTML render preview exceeds the page size limit".into());
+    }
+    let id = register_preview(html, None)?;
+    // Mirror Tauri's convertFileSrc defaults for the registered scheme.
+    let url = if cfg!(any(target_os = "windows", target_os = "android")) {
+        format!("http://kivio-preview.localhost/{id}")
+    } else {
+        format!("kivio-preview://localhost/{id}")
+    };
+    Ok((id, url))
+}
+
+fn register_preview(html: String, csp: Option<String>) -> Result<String, String> {
     let mut previews = previews().lock().map_err(|_| "HTML preview unavailable")?;
     previews.retain(|_, preview| preview.created.elapsed() < PREVIEW_TTL);
     if previews.len() >= MAX_PREVIEWS {
@@ -439,6 +465,28 @@ fn serve_with(
 mod tests {
     fn serve(request: tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
         super::serve_with(request, |_, _| None)
+    }
+
+    #[test]
+    fn rendered_page_previews_use_the_sandbox_and_can_be_released() {
+        // Inline images can grow a published render beyond the generic preview input limit.
+        let body = format!(
+            "<p>Named page</p><!--{}-->",
+            "x".repeat(super::MAX_HTML_BYTES)
+        );
+        let (id, url) = super::create_rendered_preview(body).unwrap();
+        let request = || tauri::http::Request::get(&url).body(Vec::new()).unwrap();
+        let response = serve(request());
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            super::PREVIEW_CSP
+        );
+        let body = String::from_utf8(response.into_body()).unwrap();
+        assert!(body.contains("<p>Named page</p>"));
+        assert!(body.contains("id=\"kivio-preview-theme\""));
+        super::release_html_preview(id);
+        assert_eq!(serve(request()).status(), 404);
     }
 
     #[test]

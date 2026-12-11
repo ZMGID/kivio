@@ -210,6 +210,14 @@ pub struct ScheduledTask {
     #[serde(default)]
     pub precheck: Option<TaskPrecheck>,
     #[serde(default)]
+    pub provider_id_override: Option<String>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_thinking_override")]
+    pub thinking_level_override: Option<String>,
+    #[serde(default)]
+    pub silent_on_no_change: bool,
+    #[serde(default)]
     pub usage_summary: TaskUsageSummary,
     pub source: TaskSource,
     pub created_at: i64,
@@ -242,6 +250,29 @@ pub struct ScheduledTaskInput {
     pub missed_run_grace_minutes: Option<u32>,
     #[serde(default)]
     pub precheck: Option<TaskPrecheck>,
+    #[serde(default)]
+    pub provider_id_override: Option<String>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_thinking_override")]
+    pub thinking_level_override: Option<String>,
+    #[serde(default)]
+    pub silent_on_no_change: Option<bool>,
+}
+
+pub(super) fn normalize_thinking_override(value: &str) -> Option<String> {
+    match value.trim() {
+        level @ ("off" | "low" | "medium" | "high") => Some(level.to_owned()),
+        _ => None,
+    }
+}
+
+fn deserialize_thinking_override<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .as_deref()
+        .and_then(normalize_thinking_override))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,7 +292,7 @@ pub enum RunStatus {
     Running,
     Succeeded,
     Failed,
-    /// Not sent (missed, precheck failed, duplicate queue, or cancelled before sending).
+    /// Delivery was skipped or a completed silent check reported no change.
     Skipped,
     /// The app exited or the reply was interrupted after delivery.
     Interrupted,
@@ -279,6 +310,7 @@ pub enum TaskSkipKind {
     Missed,
     Precheck,
     Filter,
+    NoChange,
     DuplicateQueued,
     Cancelled,
 }

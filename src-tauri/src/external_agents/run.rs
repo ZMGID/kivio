@@ -237,6 +237,8 @@ pub async fn run_external_cli_reply(
         active_skill_id,
         entry,
         None,
+        None,
+        None,
     )
     .await
 }
@@ -254,6 +256,8 @@ pub(crate) async fn run_external_cli_reply_in(
     active_skill_id: Option<&str>,
     entry: AgentRunEntry,
     working_directory: Option<&std::path::Path>,
+    model_override: Option<&str>,
+    silent_terminal: Option<&crate::chat::commands::SilentReplyTerminal<'_>>,
 ) -> Result<ExternalCliTurnOutcome, String> {
     let run_generation = state
         .chat_runtime()
@@ -286,6 +290,8 @@ pub(crate) async fn run_external_cli_reply_in(
         active_skill_id,
         entry,
         working_directory,
+        model_override,
+        silent_terminal,
         run_generation,
         &run_id,
         &lease,
@@ -326,6 +332,8 @@ async fn run_external_cli_reply_owned(
     active_skill_id: Option<&str>,
     entry: AgentRunEntry,
     working_directory: Option<&std::path::Path>,
+    model_override: Option<&str>,
+    silent_terminal: Option<&crate::chat::commands::SilentReplyTerminal<'_>>,
     run_generation: u64,
     run_id: &str,
     lease: &Arc<SessionLease>,
@@ -333,6 +341,10 @@ async fn run_external_cli_reply_owned(
 ) -> Result<ExternalCliTurnOutcome, String> {
     let reply_started_at = Instant::now();
     let settings = state.settings_read().clone();
+    // A scheduled model choice belongs to the request, not to the saved CLI binding.
+    let external_model = model_override
+        .or(conversation.agent_runtime.external_model.as_deref())
+        .map(str::to_owned);
     let agent_id = conversation
         .agent_runtime
         .external_agent_id
@@ -574,7 +586,7 @@ async fn run_external_cli_reply_owned(
         def.id,
         def.resumes_session_via_cli,
         &daemon_instructions,
-        conversation.agent_runtime.external_model.as_deref(),
+        external_model.as_deref(),
     );
     let pi_realign = realigns_native_history(
         def.run.regenerate,
@@ -798,11 +810,7 @@ async fn run_external_cli_reply_owned(
                     .models
             }
         };
-        let selected = conversation
-            .agent_runtime
-            .external_model
-            .as_deref()
-            .unwrap_or("default");
+        let selected = external_model.as_deref().unwrap_or("default");
         models
             .iter()
             .find(|model| model.id == selected)
@@ -950,12 +958,10 @@ async fn run_external_cli_reply_owned(
     let wire_model = match def.run.model_selection {
         ModelSelectionStrategy::ClaudeWire => {
             crate::external_agents::session::claude_init::claude_wire_model(
-                conversation.agent_runtime.external_model.as_deref(),
+                external_model.as_deref(),
             )
         }
-        ModelSelectionStrategy::Direct => conversation
-            .agent_runtime
-            .external_model
+        ModelSelectionStrategy::Direct => external_model
             .clone()
             .filter(|m| !m.is_empty() && m != "default"),
     };
@@ -1068,7 +1074,7 @@ async fn run_external_cli_reply_owned(
         &assistant_message_id,
         None,
     )?;
-    let _protocol_guard =
+    let mut protocol_guard =
         crate::chat::protocol::RegisteredRunGuard::new(app, &run_id, conversation.revision);
     if lease.is_cancelled()
         || !state
@@ -1136,11 +1142,7 @@ async fn run_external_cli_reply_owned(
     };
     let started_at = Instant::now();
     let mut context_state = conversation.context_state.clone();
-    let context_model = conversation
-        .agent_runtime
-        .external_model
-        .clone()
-        .unwrap_or_default();
+    let context_model = external_model.clone().unwrap_or_default();
 
     crate::external_agents::context::reset_changed_external_meter(
         &mut context_state,
@@ -1194,6 +1196,7 @@ async fn run_external_cli_reply_owned(
     // （`--permission-prompt-tool stdio`），从 argv 读回来就不可能与 `build_args` 分叉。
     // 没有这条 flag 的 CLI（dsh 的 `session/ask`）靠 `ask_user::needs_host` 开通道，
     // 否则问用户会卡在 `NO_PROVIDER`。
+    let approval_bot_id = conversation.bot_id.clone();
     let approval_host =
         (turn_needs_approval_host(&args, def) || use_chat_mcp_questions(def, &resolved_bin)).then(
             || ApprovalHost {
@@ -1203,6 +1206,7 @@ async fn run_external_cli_reply_owned(
                 run_id: &run_id,
                 generation: run_generation,
                 agent_id: &agent_id,
+                bot_id: approval_bot_id.as_deref(),
                 auto_allow_tools: std::sync::atomic::AtomicBool::new(
                     should_auto_allow_external_tools(def, &args, build_options.sandbox.as_deref()),
                 ),
@@ -1243,7 +1247,7 @@ async fn run_external_cli_reply_owned(
                 let mut launch_config = launch_config_for_turn(
                     def.id,
                     def.stream_format,
-                    conversation.agent_runtime.external_model.as_deref(),
+                    external_model.as_deref(),
                     wire_reasoning,
                     conversation.agent_runtime.external_sandbox.as_deref(),
                     conversation.agent_runtime.external_agent_preset.as_deref(),
@@ -1370,7 +1374,7 @@ async fn run_external_cli_reply_owned(
                 let spawned = spawned_opt
                     .as_mut()
                     .expect("non-persistent path spawns a child");
-                let model = conversation.agent_runtime.external_model.as_deref();
+                let model = external_model.as_deref();
                 turn_delivery.mark_possibly_sent();
                 crate::external_agents::session::pi_rpc::run_pi_rpc_session(
                     &mut spawned.child,
@@ -1695,13 +1699,23 @@ async fn run_external_cli_reply_owned(
             eprintln!("Could not checkpoint native handoff: {error}");
         }
     }
-    crate::chat::protocol::finish_run(
-        app,
-        &run_id,
-        &terminal_outcome,
-        &terminal_content,
-        conversation.revision,
-    );
+    if !silent_terminal.is_some_and(|terminal| {
+        terminal.defer(
+            &mut protocol_guard,
+            run_id,
+            &terminal_outcome,
+            &terminal_content,
+            conversation.revision,
+        )
+    }) {
+        crate::chat::protocol::finish_run(
+            app,
+            &run_id,
+            &terminal_outcome,
+            &terminal_content,
+            conversation.revision,
+        );
+    }
 
     Ok(match terminal_outcome.as_str() {
         "completed" => ExternalCliTurnOutcome::Completed,
@@ -3857,6 +3871,7 @@ pub(crate) struct ApprovalHost<'a> {
     /// 用来找 `ask_user::codec_for`。问用户按 agent 分发，不按折叠后的工具名
     /// （`AskUserQuestion` 和 `ask_user_question` 折叠后一样）。
     agent_id: &'a str,
+    bot_id: Option<&'a str>,
     /// 普通工具就地放行、不弹卡（「完全」档；见 `claude_mode_auto_allows_tools`）。
     /// 这一档接上询问通道**只为了**问用户 / 计划卡，不是为了开始审批。
     ///
@@ -3864,6 +3879,64 @@ pub(crate) struct ApprovalHost<'a> {
     auto_allow_tools: std::sync::atomic::AtomicBool,
     /// 当前会话实际注入的第一方 `Kivio-server` 工具集合（未注入或 WSL 时为空，严禁自动放行）。
     kivio_mcp_tools: std::sync::Arc<parking_lot::RwLock<HashSet<String>>>,
+}
+
+fn external_approval_tool(
+    ask: &crate::external_agents::session::live::ApprovalAsk,
+) -> crate::mcp::ChatToolDefinition {
+    let raw = ask.tool_name.trim();
+    let qualified = raw
+        .strip_prefix("mcp__")
+        .and_then(|name| name.split_once("__"));
+    let form = || {
+        let field = |keys: &[&str]| {
+            keys.iter().find_map(|key| {
+                ask.input
+                    .get(key)
+                    .or_else(|| ask.input.get("_meta").and_then(|meta| meta.get(key)))
+                    .and_then(serde_json::Value::as_str)
+            })
+        };
+        field(&["serverId", "serverName", "server_name", "mcp_server_name"]).zip(field(&[
+            "toolName",
+            "tool_name",
+            "name",
+        ]))
+    };
+    let qualified = qualified.or_else(|| {
+        (raw == crate::external_agents::session::MCP_TOOL_APPROVAL)
+            .then(form)
+            .flatten()
+    });
+    let lower = raw.to_ascii_lowercase();
+    let (source, server, name) = if let Some((server, tool)) = qualified {
+        (
+            "mcp",
+            (server != crate::app_mcp::SERVER_NAME).then(|| server.to_owned()),
+            tool.to_owned(),
+        )
+    } else if ask.input["kind"] == "execute"
+        || matches!(lower.as_str(), "bash" | "run_command" | "terminal")
+    {
+        ("native", None, "bash".to_owned())
+    } else if matches!(lower.as_str(), "read" | "write" | "edit" | "grep" | "glob") {
+        ("native", None, lower)
+    } else {
+        ("external_cli", None, lower)
+    };
+    let sensitive = source != "native" || !matches!(name.as_str(), "read" | "grep" | "glob");
+    crate::mcp::ChatToolDefinition {
+        id: raw.to_owned(),
+        name,
+        description: String::new(),
+        source: source.into(),
+        server_id: server,
+        server_name: None,
+        input_schema: serde_json::Value::Null,
+        sensitive,
+        annotations: None,
+        output_schema: None,
+    }
 }
 
 impl ApprovalHost<'_> {
@@ -4091,6 +4164,66 @@ impl ApprovalHost<'_> {
         let can_remember = ask.tool_name != crate::external_agents::session::MCP_TOOL_APPROVAL
             && !ask.requires_manual_approval
             && ask.tool_name != "request_permissions";
+        // Some CLIs host part of their own tool policy. Apply Bot rules to the
+        // calls for which the protocol actually sends an approval request.
+        if let Some(bot) = self
+            .bot_id
+            .and_then(|id| crate::bots::try_service(self.app)?.store.get_bot(id).ok())
+        {
+            let definition = external_approval_tool(&ask);
+            let input = ask
+                .input
+                .get("rawInput")
+                .or_else(|| ask.input.get("args"))
+                .unwrap_or(&ask.input);
+            let (irreversible, allowed) = crate::chat::tool_runtime::bot_tool_approval(
+                Some(&bot.tool_policy),
+                &definition,
+                input,
+            );
+            let settings = self.state.settings_read().clone();
+            let policy = bot
+                .tool_policy
+                .effective_approval(&settings.chat_tools.approval_policy);
+            let approved = if !irreversible
+                && ask.tool_name != "request_permissions"
+                && !ask.requires_manual_approval
+                && !ask.requires_user_interaction
+                && (allowed
+                    || !crate::chat::tool_runtime::tool_requires_approval_for_policy(
+                        policy,
+                        &definition,
+                    )) {
+                true
+            } else {
+                let signature = crate::chat::tool_runtime::tool_signature(
+                    &definition.source,
+                    definition.server_id.as_deref(),
+                    &definition.name,
+                );
+                crate::chat::commands::interaction::request_bot_tool_approval(
+                    self.app,
+                    self.state,
+                    self.conversation_id,
+                    self.run_id,
+                    self.generation,
+                    &record,
+                    &ask.interaction_id,
+                    &bot.id,
+                    signature.as_deref().filter(|_| can_remember),
+                    irreversible,
+                )
+                .await
+            };
+            return crate::external_agents::session::live::ApprovalDecision {
+                interaction_id: ask.interaction_id,
+                approved,
+                updated_input: None,
+                set_permission_mode: None,
+                updated_permissions: None,
+                always: false,
+            };
+        }
         // 「完全」档：通道之所以接上只为了上面那两张卡，普通工具原地放行。
         // 少了这一条，选了「全自动放行」的用户会突然开始每个工具都被问一次。
         // 例外是 CLI 标了必须人工确认的安全检查（危险 `rm` 等）：bypass 下 CLI 仍然问，
@@ -4434,6 +4567,7 @@ async fn present_dsh_idle_ask(
         run_id: &run_id,
         generation,
         agent_id: "dsh",
+        bot_id: None,
         auto_allow_tools: std::sync::atomic::AtomicBool::new(true),
         kivio_mcp_tools: std::sync::Arc::new(parking_lot::RwLock::new(HashSet::new())),
     };

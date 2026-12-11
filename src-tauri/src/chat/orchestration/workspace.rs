@@ -350,6 +350,7 @@ pub(crate) async fn queue_handoff(
                 &app,
                 &source,
                 prompt,
+                Default::default(),
                 cancelled,
                 &check_writable,
                 &|| {},

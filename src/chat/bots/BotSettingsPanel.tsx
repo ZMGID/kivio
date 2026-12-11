@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { ArrowLeft, ArrowUpRight, Check, Copy, FolderOpen, Library, Pause, Save, Sparkles, Trash2 } from 'lucide-react'
+import { ArrowLeft, ArrowUpRight, Check, Copy, FolderOpen, Library, Pause, Save, ShieldAlert, Sparkles, Trash2, X } from 'lucide-react'
 import { api, isTauriRuntime, type Settings } from '../../api/tauri'
-import { getSettingsCached, peekSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
-import type { TidyUpFrequency } from '../../api/botContracts'
+import { getSettingsCached, peekSettings, subscribeSettings } from '../../api/settingsCache'
+import {
+  DEFAULT_BOT_TOOL_POLICY,
+  type BotApprovalPolicyMode,
+  type BotToolPolicy,
+  type TidyUpFrequency,
+} from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
 import { Select, Toggle } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
@@ -13,6 +18,8 @@ import { kbListLibraries, onKbIndex, type KnowledgeLibrary } from '../knowledgeB
 import { BotAvatarEditor } from './BotAvatar'
 import { BotImSection } from '../../settings/public/im'
 import { BotRuntimeFields } from './BotRuntimeFields'
+import { BotUsageSection } from './BotUsageSection'
+import { BotVaultSection } from './BotVaultSection'
 import { SmoothCollapse } from './SmoothCollapse'
 import { confirmAndDeleteBot, botErrorMessage, botUsingLook, findBotById, refreshBotsSnapshot, saveBotRuntime, useBotsSnapshot, usePendingBotRuntime } from './botsStore'
 
@@ -42,14 +49,14 @@ export function BotSettingsPanel({
   const [runningTidyNow, setRunningTidyNow] = useState(false)
   const [libraries, setLibraries] = useState<KnowledgeLibrary[]>([])
   const [settingsSnapshot, setSettingsSnapshot] = useState<Settings | null>(() => peekSettings())
-  const [approvalPolicy, setApprovalPolicy] = useState<string>(
+  const [globalApprovalPolicy, setGlobalApprovalPolicy] = useState<string>(
     () => peekSettings()?.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY,
   )
 
   useEffect(() => {
     const apply = (settings: Settings) => {
       setSettingsSnapshot(settings)
-      setApprovalPolicy(settings.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY)
+      setGlobalApprovalPolicy(settings.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY)
     }
     const unsub = subscribeSettings(apply)
     let cancelled = false
@@ -172,35 +179,41 @@ export function BotSettingsPanel({
     ? defaultRuntimeKind !== 'external'
     : effectiveRuntime.agentRuntime.kind !== 'external'
 
-  const approvalPolicyOptions = APPROVAL_POLICY_OPTIONS.map((option) => ({
-    value: option.value,
-    label: zh
-      ? option.label
-      : option.value === 'always_confirm'
-        ? 'Ask every time'
-        : option.value === 'readonly_auto_sensitive_confirm'
-          ? 'Auto read, ask sensitive'
-          : 'Full access',
-  }))
+  const toolPolicy: BotToolPolicy = {
+    approvalPolicy: bot.toolPolicy?.approvalPolicy ?? DEFAULT_BOT_TOOL_POLICY.approvalPolicy,
+    gateIrreversibleActions:
+      bot.toolPolicy?.gateIrreversibleActions ?? DEFAULT_BOT_TOOL_POLICY.gateIrreversibleActions,
+    allowedTools: bot.toolPolicy?.allowedTools ?? DEFAULT_BOT_TOOL_POLICY.allowedTools,
+  }
 
-  const handleApprovalPolicyChange = async (nextPolicy: string) => {
-    setApprovalPolicy(nextPolicy)
-    if (!isTauriRuntime()) return
-    try {
-      await updateSettingsCached((settings) => ({
-        ...settings,
-        chatTools: {
-          ...settings.chatTools,
-          approvalPolicy: nextPolicy,
-        },
-      }))
-    } catch (err) {
-      notifyError(botErrorMessage(err))
-      const latest = peekSettings()
-      if (latest) {
-        setApprovalPolicy(latest.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY)
-      }
-    }
+  const formatPolicyLabel = (value: string) => {
+    const match = APPROVAL_POLICY_OPTIONS.find((option) => option.value === value)
+    if (zh) return match?.label ?? value
+    if (value === 'always_confirm') return 'Ask every time'
+    if (value === 'readonly_auto_sensitive_confirm') return 'Auto read, ask sensitive'
+    return 'Full access'
+  }
+
+  const approvalPolicyOptions = [
+    {
+      value: 'inherit',
+      label: zh
+        ? `跟随全局（${formatPolicyLabel(globalApprovalPolicy)}）`
+        : `Follow global (${formatPolicyLabel(globalApprovalPolicy)})`,
+    },
+    ...APPROVAL_POLICY_OPTIONS.map((option) => ({
+      value: option.value,
+      label: formatPolicyLabel(option.value),
+    })),
+  ]
+
+  const saveToolPolicy = (patch: Partial<BotToolPolicy>) => {
+    void savePatch({
+      toolPolicy: {
+        ...toolPolicy,
+        ...patch,
+      },
+    })
   }
 
   const mountedKbCount = (bot.knowledgeBaseIds ?? []).filter((id) =>
@@ -314,19 +327,87 @@ export function BotSettingsPanel({
               }}
             />
             {usesBuiltinRuntime && (
-              <div className="space-y-1.5 border-t border-[color-mix(in_srgb,var(--text)_6%,transparent)] pt-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[12px] font-medium text-[var(--text)]">
-                    {zh ? '工具审批策略' : 'Tool Approval Policy'}
-                  </span>
-                  <span className="kv-bot-meta-chip">{zh ? '全局内置' : 'Global built-in'}</span>
+              <div className="space-y-2.5 border-t border-[color-mix(in_srgb,var(--text)_6%,transparent)] pt-2.5">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-medium text-[var(--text)]">
+                      {zh ? '专属工具审批策略' : 'Per-Bot Tool Approval'}
+                    </span>
+                    <span className="kv-bot-meta-chip">
+                      {toolPolicy.approvalPolicy === 'inherit'
+                        ? zh ? '继承全局' : 'Inherited'
+                        : zh ? '独立策略' : 'Bot-scoped'}
+                    </span>
+                  </div>
+                  <Select
+                    ariaLabel={zh ? '专属工具审批策略' : 'Per-Bot Tool Approval'}
+                    value={toolPolicy.approvalPolicy}
+                    onChange={(val) =>
+                      saveToolPolicy({ approvalPolicy: val as BotApprovalPolicyMode })
+                    }
+                    options={approvalPolicyOptions}
+                  />
                 </div>
-                <Select
-                  ariaLabel={zh ? '工具审批策略' : 'Tool Approval Policy'}
-                  value={approvalPolicy}
-                  onChange={(val) => void handleApprovalPolicyChange(val)}
-                  options={approvalPolicyOptions}
-                />
+
+                <div className="flex items-start justify-between gap-2.5 pt-0.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <ShieldAlert size={12.5} className="shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                      <span className="text-[12px] font-medium text-[var(--text)]">
+                        {zh ? '不可逆外部操作强制确认' : 'Gate irreversible external actions'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--text-muted)]">
+                      {zh
+                        ? '对外发消息、公开发布、强制推送或破坏性删除默认先出确认草稿，即使本 Bot 选了自动放行。'
+                        : 'Requires draft confirmation before external sends, publishing, force pushes, or destructive deletes—even under Full access.'}
+                    </p>
+                  </div>
+                  <div className="pt-0.5">
+                    <Toggle
+                      ariaLabel={zh ? '不可逆外部操作强制确认' : 'Gate irreversible external actions'}
+                      checked={toolPolicy.gateIrreversibleActions}
+                      onChange={(checked) =>
+                        saveToolPolicy({ gateIrreversibleActions: checked })
+                      }
+                    />
+                  </div>
+                </div>
+
+                {toolPolicy.allowedTools.length > 0 && (
+                  <div className="space-y-1.5 pt-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                        {zh ? '已永久放行的工具' : 'Always-allowed tools'}
+                      </span>
+                      <span className="kv-bot-meta-chip tabular-nums">
+                        {toolPolicy.allowedTools.length}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {toolPolicy.allowedTools.map((sig) => (
+                        <span
+                          key={sig}
+                          className="kv-bot-meta-chip inline-flex items-center gap-1 font-mono"
+                        >
+                          <span className="max-w-[180px] truncate">{sig}</span>
+                          <button
+                            type="button"
+                            aria-label={zh ? `撤销放行 ${sig}` : `Revoke ${sig}`}
+                            className="opacity-65 hover:opacity-100"
+                            onClick={() =>
+                              saveToolPolicy({
+                                allowedTools: toolPolicy.allowedTools.filter((item) => item !== sig),
+                              })
+                            }
+                          >
+                            <X size={10.5} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
             <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
@@ -336,6 +417,9 @@ export function BotSettingsPanel({
             </p>
           </div>
         </section>
+
+        {/* 2.5 用量与 Prefix Cache 命中率 */}
+        <BotUsageSection botId={bot.id} active={active} lang={lang} />
 
         {/* 3. 专属技能（skills/） */}
         <section>
@@ -603,6 +687,9 @@ export function BotSettingsPanel({
 
         {/* 6. 外部消息渠道（1 Bot <-> N IM 渠道） */}
         <BotImSection botId={bot.id} lang={lang} />
+
+        {/* 6.5 本地安全凭据箱（Vault，0600 私有文件，零明文入上下文） */}
+        <BotVaultSection botId={bot.id} active={active} lang={lang} />
 
         {/* 7. 独立家目录 */}
         <section>

@@ -3520,6 +3520,8 @@ mod kivio_agent_delegation_tests {
             mcp_tool_ids: &[],
             mcp_server_ids: &[],
             approval_policy: "auto",
+            vault_environment: &[],
+            vault_redactions: None,
             interactive_host: true,
         };
 

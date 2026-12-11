@@ -33,6 +33,7 @@ import { Input, SearchInput, Select, TextArea, Toggle } from '../../settings/pub
 import { chatApi } from '../api'
 import { useClampedMenuPosition } from '../useClampedMenuPosition'
 import { usePopoverMenu } from '../usePopoverMenu'
+import { ModelSelector } from '../ModelSelector'
 import { ScheduledRuntimeFields } from './ScheduledRuntimeFields'
 import type { ChatProject, ConversationListItem, ConversationSearchHit } from '../types'
 import { ScheduleDialog } from './ScheduleDialog'
@@ -330,6 +331,12 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     { kind: 'conversation', conversationId: task?.conversationId ?? '' },
   )
   const [enabled, setEnabled] = useState(task?.enabled ?? true)
+  const [providerIdOverride, setProviderIdOverride] = useState<string | null>(task?.providerIdOverride ?? null)
+  const [modelOverride, setModelOverride] = useState<string | null>(task?.modelOverride ?? null)
+  const [thinkingLevelOverride, setThinkingLevelOverride] = useState<'off' | 'low' | 'medium' | 'high' | null>(
+    task?.thinkingLevelOverride ?? null,
+  )
+  const [silentOnNoChange, setSilentOnNoChange] = useState<boolean>(task?.silentOnNoChange ?? false)
   const [projects, setProjects] = useState<ChatProject[]>([])
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<{ query: string; items: ConversationSearchHit[] } | null>(null)
@@ -355,6 +362,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
     schedule,
     missedRunGraceMinutes,
     precheck: normalizedPrecheck,
+    providerIdOverride,
+    modelOverride,
+    thinkingLevelOverride,
+    silentOnNoChange,
     target,
     enabled,
   })
@@ -471,6 +482,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
         enabled,
         missedRunGraceMinutes,
         precheck: normalizedPrecheck,
+        providerIdOverride,
+        modelOverride,
+        thinkingLevelOverride,
+        silentOnNoChange,
       })
       savedId.current = saved.id
       const boundTarget = { kind: 'conversation' as const, conversationId: saved.conversationId }
@@ -483,6 +498,10 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
         schedule,
         missedRunGraceMinutes,
         precheck: normalizedPrecheck,
+        providerIdOverride,
+        modelOverride,
+        thinkingLevelOverride,
+        silentOnNoChange,
         target: boundTarget,
         enabled,
       })
@@ -1215,6 +1234,89 @@ export function ScheduledTaskEditor({ task, template, onClose, onSaved, initialT
                 <Info size={13} strokeWidth={1.75} aria-hidden="true" />
                 <span>{t.chatSchedulesApprovalNote}</span>
               </p>
+            </div>
+
+            {/* 定时执行降档与静默（按单任务覆盖轻量模型/思考等级，无实质变化时不打扰） */}
+            <div className="kv-task-field">
+              <span className="kv-task-field-label">
+                {lang === 'zh' ? '成本降档与静默模式' : 'Efficiency & Quiet Mode'}
+              </span>
+              <div className="kv-task-panel">
+                <div className="kv-task-panel-body space-y-3">
+                  <div className="kv-task-grid-2">
+                    <div className="kv-task-field">
+                      <span className="kv-task-field-label">
+                        {lang === 'zh' ? '单次运行模型覆盖' : 'Run Model Override'}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant={modelOverride ? 'ghost' : 'default'}
+                          aria-pressed={!modelOverride}
+                          onClick={() => {
+                            setProviderIdOverride(null)
+                            setModelOverride(null)
+                          }}
+                        >
+                          {!modelOverride && <Check size={12} strokeWidth={2.2} className="text-[var(--accent)]" aria-hidden="true" />}
+                          {lang === 'zh' ? '跟随对话' : 'Follow chat'}
+                        </Button>
+                        <ModelSelector
+                          portal
+                          currentProviderId={providerIdOverride ?? ''}
+                          currentModel={modelOverride ?? ''}
+                          onModelChange={(providerId, model) => {
+                            setProviderIdOverride(providerId)
+                            setModelOverride(model)
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <div className="kv-task-field">
+                      <span className="kv-task-field-label">
+                        {lang === 'zh' ? '思考等级覆盖' : 'Thinking Effort Override'}
+                      </span>
+                      <Select
+                        value={thinkingLevelOverride ?? ''}
+                        ariaLabel={lang === 'zh' ? '思考等级覆盖' : 'Thinking Effort Override'}
+                        onChange={value => {
+                          if (value === 'off' || value === 'low' || value === 'medium' || value === 'high') {
+                            setThinkingLevelOverride(value)
+                          } else {
+                            setThinkingLevelOverride(null)
+                          }
+                        }}
+                        options={[
+                          { value: '', label: lang === 'zh' ? '跟随对话默认' : 'Follow chat default' },
+                          { value: 'off', label: t.chatSchedulesThinkingOff },
+                          { value: 'low', label: t.chatSchedulesThinkingLow },
+                          { value: 'medium', label: t.chatSchedulesThinkingMedium },
+                          { value: 'high', label: t.chatSchedulesThinkingHigh },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-start justify-between gap-3 border-t border-[color-mix(in_srgb,var(--text)_6%,transparent)] pt-2.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[12.5px] font-medium text-[var(--text)]">
+                        {lang === 'zh' ? '无实质变化时静默（NO_CHANGE）' : 'Stay quiet when nothing changed (NO_CHANGE)'}
+                      </div>
+                      <p className="kv-task-field-hint mt-0.5">
+                        {lang === 'zh'
+                          ? '若本次巡检回复 NO_CHANGE，仅记录在运行日志中，不向对话追加气泡、不推送提醒。'
+                          : 'When the run replies NO_CHANGE, log it silently without adding bubbles or sending notifications.'}
+                      </p>
+                    </div>
+                    <div className="pt-0.5">
+                      <Toggle
+                        checked={silentOnNoChange}
+                        ariaLabel={lang === 'zh' ? '无实质变化时静默（NO_CHANGE）' : 'Stay quiet when nothing changed'}
+                        onChange={setSilentOnNoChange}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </fieldset>

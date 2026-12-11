@@ -51,13 +51,18 @@ import type {
   BotDirectMessagePage,
   BotDirectMessageQuery,
   BotMemoryHistoryEntry,
+  BotPagePreview,
+  BotPageSummary,
   BotPeerRequestStatus,
   BotsSnapshot,
   BotSummary,
   BotTemplate,
   BotUpdateInput,
+  BotUsageReport,
   OwnerSaveItemInput,
   TidyUpOutcome,
+  VaultSecretMeta,
+  VaultSecretUpsertInput,
 } from './botContracts'
 import type { GoalState } from './goalContracts'
 import type {
@@ -2919,6 +2924,19 @@ export const api = {
     invoke<BotHomeDocument>('bots_undo_memory_change', { botId, historyId }),
   botsRunTidyUpNow: (botId: string) =>
     invoke<TidyUpOutcome>('bots_run_tidy_up_now', { botId }),
+  botsGetUsage: (botId: string, days?: number) =>
+    invoke<BotUsageReport>('bots_get_usage', { botId, days }),
+  botsVaultList: () => invoke<VaultSecretMeta[]>('bots_vault_list'),
+  botsVaultUpsert: (input: VaultSecretUpsertInput) =>
+    invoke<VaultSecretMeta>('bots_vault_upsert', { input }),
+  botsVaultDelete: (id: string) => invoke<void>('bots_vault_delete', { id }),
+  botsListPages: (botId: string) => invoke<BotPageSummary[]>('bots_list_pages', { botId }),
+  botsOpenPagePreview: (botId: string, pageId: string) =>
+    invoke<BotPagePreview>('bots_open_page_preview', { botId, pageId }),
+  botsOpenPageInBrowser: (botId: string, pageId: string, themeCss: string) =>
+    invoke<void>('bots_open_page_in_browser', { botId, pageId, themeCss }),
+  botsDeletePage: (botId: string, pageId: string) =>
+    invoke<void>('bots_delete_page', { botId, pageId }),
   onBotsChanged: (listener: (snapshot: BotsSnapshot) => void) =>
     on<BotsSnapshot>('bots-changed', (payload) => listener(payload)),
 

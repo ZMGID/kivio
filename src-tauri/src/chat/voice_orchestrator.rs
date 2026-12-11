@@ -241,8 +241,17 @@ fn answer_for_message(conversation: &Conversation, user_id: &str) -> Result<Stri
 
 async fn send_and_answer(app: &AppHandle, id: &str, request: String) -> Result<String, String> {
     let (sender, receiver) = tokio::sync::watch::channel(false);
-    let outcome =
-        send_user_message_when_idle(app, id, request, receiver, &|| true, &|| {}, &|| {}).await;
+    let outcome = send_user_message_when_idle(
+        app,
+        id,
+        request,
+        Default::default(),
+        receiver,
+        &|| true,
+        &|| {},
+        &|| {},
+    )
+    .await;
     drop(sender);
     let user_id = match outcome? {
         QueuedSendOutcome::Sent {

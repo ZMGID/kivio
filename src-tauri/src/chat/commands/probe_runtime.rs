@@ -225,6 +225,7 @@ pub(crate) async fn run_chat_probe(
             None,
             /* probe */ true,
             None,
+            Default::default(),
         )
         .await
         .map(|_| ())

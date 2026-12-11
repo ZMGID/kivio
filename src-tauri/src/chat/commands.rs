@@ -50,6 +50,7 @@ pub(crate) use vision_compat::{
 };
 
 mod reply;
+pub(crate) use reply::SilentReplyTerminal;
 use reply::{agent_run_entry_label, complete_assistant_reply, complete_assistant_reply_inner};
 use reply_runtime::ReplyArm;
 

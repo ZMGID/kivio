@@ -2,7 +2,7 @@
 // 宽度通过 CSS 变量 --chat-dock-width 直写（拖拽过程不触发 React 重渲），松手才持久化。
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, ListTodo, MessageCircleQuestion, MessageSquare, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
+import { Activity, Brain, Files, FolderTree, GitBranch, GitPullRequest, House, LayoutDashboard, ListTodo, MessageCircleQuestion, MessageSquare, Monitor, Plus, Settings2, Smartphone, Terminal, X } from 'lucide-react'
 import { i18n, type Lang } from '../../components/i18n'
 import { IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
@@ -15,6 +15,7 @@ import { DevicePanel } from './DevicePanel'
 import { PreviewPanel } from './PreviewPanel'
 import { SideAskPanel, type DockSideAskRequest } from './SideAskPanel'
 import { BotItemsPanel } from '../bots/BotItemsPanel'
+import { BotPagesPanel } from '../bots/BotPagesPanel'
 import { BotSoulMemoryPanel } from '../bots/BotSoulMemoryPanel'
 import { BotChatsPanel } from '../bots/BotChatsPanel'
 import { BotSettingsPanel } from '../bots/BotSettingsPanel'
@@ -26,6 +27,7 @@ import type { DockSubagent } from './dockPreview'
 
 export type DockTab =
   | 'bot_items'
+  | 'bot_pages'
   | 'bot_memory'
   | 'bot_chats'
   | 'bot_settings'
@@ -41,6 +43,7 @@ export type DockOpenTabRequest = { tab: DockTab }
 
 const BOT_PILL_TABS = [
   { tab: 'bot_items' as const, icon: House, zh: '主页', en: 'Home' },
+  { tab: 'bot_pages' as const, icon: LayoutDashboard, zh: '看板', en: 'Pages' },
   { tab: 'bot_memory' as const, icon: Brain, zh: '记忆', en: 'Memory' },
   { tab: 'bot_chats' as const, icon: MessageSquare, zh: '聊天', en: 'Chats' },
   { tab: 'files' as const, icon: Files, zh: '文件', en: 'Files' },
@@ -48,6 +51,7 @@ const BOT_PILL_TABS = [
 
 const BOT_DOCK_ENTRIES = [
   { tab: 'bot_items', key: 'i', icon: ListTodo, label: 'dockTabBotItems' },
+  { tab: 'bot_pages', key: 'b', icon: LayoutDashboard, label: 'dockTabBotPages' },
   { tab: 'bot_memory', key: 'm', icon: Brain, label: 'dockTabBotMemory' },
   { tab: 'bot_settings', key: 's', icon: Settings2, label: 'dockTabBotSettings' },
 ] as const
@@ -113,6 +117,7 @@ type RightDockProps = {
   subagent?: DockSubagent | null
   onBackFromSubagent?: () => void
   onOpenConversation?: (id: string) => void
+  onSendPrompt?: (prompt: string) => void
   onToggleTab: (tab: DockTab) => void
   onOpenTabRequestHandled: (request: DockOpenTabRequest) => void
   onWidthChange: (width: number) => void
@@ -202,6 +207,7 @@ export const RightDock = memo(function RightDock({
   subagent,
   onBackFromSubagent,
   onOpenConversation,
+  onSendPrompt,
   onToggleTab,
   onOpenTabRequestHandled,
   onWidthChange,
@@ -289,11 +295,11 @@ export const RightDock = memo(function RightDock({
     lastSeededBotIdRef.current = botId
     setOpenTabs((prev) => {
       const next = [...prev]
-      for (const tab of ['bot_items', 'bot_memory', 'bot_settings'] as const) {
+      for (const tab of ['bot_items', 'bot_pages', 'bot_memory', 'bot_settings'] as const) {
         if (!next.includes(tab)) next.unshift(tab)
       }
-      // 保持顺序：事项 -> 记忆 -> 设置 在最前；切入 Bot 页面时不默认展示旁路提问
-      const botOrder: DockTab[] = ['bot_items', 'bot_memory', 'bot_settings']
+      // 保持顺序：事项 -> 看板 -> 记忆 -> 设置 在最前；切入 Bot 页面时不默认展示旁路提问
+      const botOrder: DockTab[] = ['bot_items', 'bot_pages', 'bot_memory', 'bot_settings']
       const rest = next.filter((t) => !botOrder.includes(t) && t !== 'side_ask')
       return [...botOrder, ...rest]
     })
@@ -503,6 +509,15 @@ export const RightDock = memo(function RightDock({
               lang={lang}
               onOpenConversation={onOpenConversation}
               onOpenSettings={() => chooseEntry('bot_settings')}
+            />
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_pages'}>
+            <BotPagesPanel
+              key={botId}
+              botId={botId}
+              active={open && shown === 'bot_pages'}
+              lang={lang}
+              onSendPrompt={onSendPrompt}
             />
           </div>
           <div className="flex min-h-0 flex-1 flex-col" hidden={shown !== 'bot_memory'}>
