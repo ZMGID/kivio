@@ -38,6 +38,7 @@ pub mod notes;
 pub mod offline_models;
 mod opencode_free;
 pub mod path_env;
+pub mod peer_handoff;
 pub mod plugins;
 pub mod proc;
 pub mod prompts;
@@ -431,6 +432,12 @@ pub fn run() {
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
             app.manage(app_mcp::KivioServer::default());
+            match peer_handoff::PeerHandoffService::load_for_app(app.handle()) {
+                Ok(svc) => {
+                    app.manage(svc);
+                }
+                Err(error) => eprintln!("Failed to initialize peer handoff service: {error}"),
+            }
             match chat::orchestration_queue::OrchestrationQueue::load(
                 &app.path().app_data_dir()?.join("orchestration"),
             ) {
@@ -708,6 +715,9 @@ pub fn run() {
             chat::commands::catalog::chat_get_conversations,
             chat::commands::catalog::chat_get_conversation_summaries,
             app_mcp::peers::kivio_peer_settings,
+            peer_handoff::kivio_peer_client_pairing,
+            peer_handoff::kivio_peer_thread_relay,
+            peer_handoff::kivio_peer_handoff,
             chat::commands::interaction::chat_list_background_tasks,
             chat::commands::interaction::chat_clear_finished_background_tasks,
             chat::commands::interaction::chat_stop_external_background_task,

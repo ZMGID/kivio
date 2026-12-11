@@ -39,6 +39,12 @@ pub(crate) async fn chat_continue_goal(
     };
     let interruption_epoch = send_reservation.interruption_epoch();
     let mut conversation = crate::bots::load_conversation_for_turn(&app, &conversation_id).await?;
+    if let Some(moved) = crate::peer_handoff::thread_moved_to_in_app(&app, &conversation_id) {
+        return Err(format!(
+            "This conversation moved to {} ({}) and is now read-only on this machine.",
+            moved.moved_to_label, moved.moved_to_thread_id
+        ));
+    }
     let goal = conversation.goal_state.as_ref().ok_or("No Goal exists")?;
     if !crate::chat::goal::is_running(goal.status) {
         return Err("Goal is not active".into());
@@ -1242,6 +1248,12 @@ async fn send_reserved(
     let mut text_attachments = text_attachments.unwrap_or_default();
 
     let mut conversation = crate::bots::load_conversation_for_turn(&app, &conversation_id).await?;
+    if let Some(moved) = crate::peer_handoff::thread_moved_to_in_app(&app, &conversation_id) {
+        return Err(format!(
+            "This conversation moved to {} ({}) and is now read-only on this machine.",
+            moved.moved_to_label, moved.moved_to_thread_id
+        ));
+    }
     let direct_input =
         check_target.is_some() && user_message_id.starts_with(crate::bots::direct::PREFIX);
     let is_direct_retry =
