@@ -7,32 +7,32 @@ pub use native::{spawn, test_connection};
 mod native {
     use std::{
         ffi::OsStr,
-        fs::File,
-        io::Read,
         path::{Path, PathBuf},
         sync::Arc,
         time::Duration,
     };
 
     use rusqlite::{Connection, ErrorCode, OpenFlags};
+    use serde_json::Value;
     use tokio::{process::Command, sync::mpsc};
     use tokio_util::sync::CancellationToken;
 
     use super::super::super::{
         format::{markdown_to_plain_text, outbound_markdown_chunks},
         types::{
-            ImChannelStatus, ImInboundAttachment, ImInboundMessage, ImOutboundTarget, ImPlatform,
-            ImPlatformOptions, ImTestResult,
+            ImChannelStatus, ImInboundAttachment, ImInboundMessage, ImOutboundTarget,
+            ImPendingAttachment, ImPlatform, ImPlatformOptions, ImTestResult,
         },
     };
     use super::super::{
-        connection_test_result, emit_connected, save_inbox_media, AdapterEvent, BoxFuture,
-        ChannelRuntimeContext, ImOutboundClient, IM_MAX_ATTACHMENT_BYTES,
+        connection_test_result, emit_connected, read_local_media, save_inbox_media, AdapterEvent,
+        BoxFuture, ChannelRuntimeContext, ImOutboundClient, IM_MAX_ATTACHMENT_BYTES,
     };
 
     const CURSOR_KEY: &str = "imessage_rowid";
     const DISPLAY_NAME: &str = "macOS Messages";
     const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+    const OSASCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
     const DISK_ACCESS: &str = "无法读取 ~/Library/Messages/chat.db，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 Kivio 后重启。";
 
     const SEND_SCRIPT: &str = r#"on run argv
@@ -192,13 +192,11 @@ mod native {
         emit_connected(events, DISPLAY_NAME);
         let mut last_error = None;
         let channel_id = Arc::<str>::from(ctx.config.id);
-        let inbox_dir = Arc::new(ctx.inbox_dir);
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
             let channel_id = Arc::clone(&channel_id);
-            let inbox_dir = Arc::clone(&inbox_dir);
             let batch = read_database(path.clone(), move |db| {
-                read_batch(db, last_rowid, &channel_id, &inbox_dir)
+                read_batch(db, last_rowid, &channel_id)
             })
             .await;
             match batch {
@@ -229,7 +227,6 @@ mod native {
         db: &Connection,
         mut last_rowid: i64,
         channel_id: &str,
-        inbox_dir: &Path,
     ) -> rusqlite::Result<(i64, Vec<ImInboundMessage>)> {
         let mut statement = db.prepare(
             "SELECT m.ROWID, m.guid, m.text, m.attributedBody, c.guid, c.style, h.id
@@ -266,8 +263,8 @@ mod native {
                 .replace('\u{fffc}', "")
                 .trim()
                 .to_owned();
-            let attachments = message_attachments(db, last_rowid, inbox_dir)?;
-            if text.is_empty() && attachments.is_empty() {
+            let pending_attachments = message_attachments(db, last_rowid)?;
+            if text.is_empty() && pending_attachments.is_empty() {
                 continue;
             }
             messages.push(ImInboundMessage {
@@ -285,8 +282,8 @@ mod native {
                 sender_id,
                 sender_name: None,
                 text,
-                attachments,
-                pending_attachments: Vec::new(),
+                attachments: Vec::new(),
+                pending_attachments,
                 reply_token: None,
                 action_payload: None,
             });
@@ -297,8 +294,7 @@ mod native {
     fn message_attachments(
         db: &Connection,
         rowid: i64,
-        inbox_dir: &Path,
-    ) -> rusqlite::Result<Vec<ImInboundAttachment>> {
+    ) -> rusqlite::Result<Vec<ImPendingAttachment>> {
         let mut statement = db.prepare_cached(
             "SELECT a.ROWID, a.filename, a.mime_type, a.transfer_name
              FROM message_attachment_join maj
@@ -308,7 +304,7 @@ mod native {
         let mut rows = statement.query([rowid])?;
         let mut attachments = Vec::new();
         while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
+            let _id: i64 = row.get(0)?;
             let Some(path) = row
                 .get::<_, Option<String>>(1)?
                 .as_deref()
@@ -316,6 +312,13 @@ mod native {
             else {
                 continue;
             };
+            if !path
+                .metadata()
+                .ok()
+                .is_some_and(|meta| meta.is_file() && meta.len() <= IM_MAX_ATTACHMENT_BYTES as u64)
+            {
+                continue;
+            }
             let mime_type = row.get(2)?;
             let file_name = row
                 .get::<_, Option<String>>(3)?
@@ -325,34 +328,16 @@ mod native {
                         .map(|name| name.to_string_lossy().into_owned())
                 })
                 .unwrap_or_else(|| "attachment".into());
-            if let Some(local_path) =
-                copy_attachment(&path, inbox_dir, &format!("{id}_{file_name}"))
-            {
-                attachments.push(ImInboundAttachment {
-                    file_name,
-                    local_path: local_path.to_string_lossy().into_owned(),
-                    mime_type,
-                });
-            }
+            attachments.push(ImPendingAttachment {
+                file_name,
+                mime_type,
+                url_or_key: path.to_string_lossy().into_owned(),
+                aes_key: None,
+                kind: "file".into(),
+                extra: Value::Null,
+            });
         }
         Ok(attachments)
-    }
-
-    fn copy_attachment(path: &Path, inbox_dir: &Path, name: &str) -> Option<PathBuf> {
-        let metadata = path.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > IM_MAX_ATTACHMENT_BYTES as u64 {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        File::open(path)
-            .ok()?
-            .take(IM_MAX_ATTACHMENT_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() > IM_MAX_ATTACHMENT_BYTES {
-            return None;
-        }
-        save_inbox_media(inbox_dir, name, &bytes).ok()
     }
 
     /// The first NSString in an attributed-string archive carries the visible UTF-8 text.
@@ -408,15 +393,19 @@ mod native {
             } else {
                 "property sendFile : false"
             };
-            let output = Command::new("/usr/bin/osascript")
-                .args(["-e", fallback, "-e", file_mode, "-e", SEND_SCRIPT, "--"])
-                .arg(&target.chat_id)
-                .arg(payload)
-                .arg(self.service)
-                .kill_on_drop(true)
-                .output()
-                .await
-                .map_err(|err| format!("无法启动 osascript: {err}"))?;
+            let output = tokio::time::timeout(
+                OSASCRIPT_TIMEOUT,
+                Command::new("/usr/bin/osascript")
+                    .args(["-e", fallback, "-e", file_mode, "-e", SEND_SCRIPT, "--"])
+                    .arg(&target.chat_id)
+                    .arg(payload)
+                    .arg(self.service)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .map_err(|_| "Messages 发送超时（osascript 超过 30 秒未响应）".to_string())?
+            .map_err(|err| format!("无法启动 osascript: {err}"))?;
             if output.status.success() {
                 Ok(())
             } else {
@@ -466,10 +455,35 @@ mod native {
                 Ok(())
             })
         }
+
+        fn download_pending_attachment<'a>(
+            &'a self,
+            pending: &'a ImPendingAttachment,
+            inbox_dir: &'a Path,
+        ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
+            Box::pin(async move {
+                let path = Path::new(&pending.url_or_key);
+                let metadata = tokio::fs::metadata(path)
+                    .await
+                    .map_err(|err| format!("无法读取 Messages 附件: {err}"))?;
+                if !metadata.is_file() {
+                    return Err("Messages 附件必须是普通文件".into());
+                }
+                let bytes = read_local_media(path, IM_MAX_ATTACHMENT_BYTES).await?;
+                let local_path = save_inbox_media(inbox_dir, &pending.file_name, &bytes).await?;
+                Ok(Some(ImInboundAttachment {
+                    file_name: pending.file_name.clone(),
+                    local_path: local_path.to_string_lossy().into_owned(),
+                    mime_type: pending.mime_type.clone(),
+                }))
+            })
+        }
     }
 
     #[cfg(test)]
     mod tests {
+        use std::fs::File;
+
         use super::super::super::{spawn_adapter, test_runtime_context};
         use super::*;
         use rusqlite::params;
@@ -572,7 +586,7 @@ mod native {
                 Default::default(),
                 inbox.clone(),
             );
-            let _outbound = spawn_adapter(ctx, tx, cancel.clone()).unwrap();
+            let outbound = spawn_adapter(ctx, tx, cancel.clone()).unwrap();
             assert!(
                 matches!(next(&mut events).await, AdapterEvent::CursorUpdate { key, value } if key == "imessage_rowid" && value == "1")
             );
@@ -638,8 +652,14 @@ mod native {
                 )
             );
             assert!(group.is_group && !group.mentioned_bot);
-            assert_eq!(group.attachments.len(), 1);
-            let attachment = &group.attachments[0];
+            assert!(group.attachments.is_empty());
+            assert_eq!(group.pending_attachments.len(), 1);
+            assert!(std::fs::read_dir(&inbox).is_err());
+            let attachment = outbound
+                .download_pending_attachment(&group.pending_attachments[0], &inbox)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(attachment.file_name, "transfer.png");
             assert_eq!(attachment.mime_type.as_deref(), Some("image/png"));
             assert!(Path::new(&attachment.local_path).starts_with(&inbox));

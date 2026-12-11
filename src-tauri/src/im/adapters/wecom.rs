@@ -6,7 +6,7 @@
 //! - Native progressive streaming via `aibot_respond_msg` (`msgtype: "stream"`, `finish: false/true`).
 //! - Proactive notifications via `aibot_send_msg`.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,10 +24,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    read_response_bytes_limited, save_inbox_media,
+    platform_https_url, read_response_bytes_limited, save_inbox_media,
     ws::{backoff_delay, connect_wss, WsStream},
     AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle,
-    IM_MAX_ATTACHMENT_BYTES,
+    IM_MAX_ATTACHMENT_BYTES, UNREDIRECTED_HTTP,
 };
 use crate::im::format::{flatten_markdown_tables, split_markdown_chunks};
 use crate::im::types::{
@@ -38,6 +38,8 @@ use crate::im::types::{
 const WECOM_WSS_URL: &str = "wss://openws.work.weixin.qq.com";
 const STREAM_MAX_BYTES: usize = 20_480;
 const CONSUMED_REQ_ID_CAPACITY: usize = 512;
+const STREAMING_REQ_ID_CAPACITY: usize = 128;
+const STREAMING_REQ_ID_TTL: Duration = Duration::from_secs(10 * 60);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(75);
 
 fn new_req_id(prefix: &str) -> String {
@@ -45,21 +47,47 @@ fn new_req_id(prefix: &str) -> String {
 }
 
 struct WecomOutbound {
-    http: reqwest::Client,
     tx_slot: RwLock<Option<mpsc::UnboundedSender<String>>>,
     passive_requests: Mutex<PassiveRequests>,
 }
 
 #[derive(Default)]
 struct PassiveRequests {
-    streaming: HashSet<String>,
+    streaming: HashMap<String, Instant>,
     consumed: HashSet<String>,
     consumed_order: VecDeque<String>,
 }
 
 impl PassiveRequests {
-    fn is_available(&self, req_id: &str) -> bool {
-        !self.streaming.contains(req_id) && !self.consumed.contains(req_id)
+    fn prune_stale_streams(&mut self, now: Instant) {
+        self.streaming
+            .retain(|_, started| now.saturating_duration_since(*started) < STREAMING_REQ_ID_TTL);
+    }
+
+    fn is_available(&mut self, req_id: &str) -> bool {
+        self.prune_stale_streams(Instant::now());
+        !self.streaming.contains_key(req_id) && !self.consumed.contains(req_id)
+    }
+
+    fn start_stream(&mut self, req_id: &str) {
+        let now = Instant::now();
+        self.prune_stale_streams(now);
+        if !self.streaming.contains_key(req_id) && self.streaming.len() >= STREAMING_REQ_ID_CAPACITY
+        {
+            if let Some(oldest) = self
+                .streaming
+                .iter()
+                .min_by_key(|(_, started)| **started)
+                .map(|(id, _)| id.clone())
+            {
+                self.streaming.remove(&oldest);
+            }
+        }
+        self.streaming.insert(req_id.to_owned(), now);
+    }
+
+    fn clear_streams(&mut self) {
+        self.streaming.clear();
     }
 
     fn consume(&mut self, req_id: &str) {
@@ -175,12 +203,10 @@ impl ImOutboundClient for WecomOutbound {
         inbox_dir: &'a Path,
     ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
         Box::pin(async move {
-            if !pending.url_or_key.starts_with("https://") {
-                return Err("企业微信附件地址必须使用 https://".into());
-            }
-            let resp = self
-                .http
-                .get(&pending.url_or_key)
+            let url = validate_wecom_attachment_url(&pending.url_or_key)?;
+            let resp = UNREDIRECTED_HTTP
+                .get()
+                .get(url)
                 .timeout(Duration::from_secs(30))
                 .send()
                 .await
@@ -192,7 +218,7 @@ impl ImOutboundClient for WecomOutbound {
             if let Some(key) = pending.aes_key.as_deref() {
                 decrypt_wecom_media(&mut bytes, key)?;
             }
-            let saved = save_inbox_media(inbox_dir, &pending.file_name, &bytes)?;
+            let saved = save_inbox_media(inbox_dir, &pending.file_name, &bytes).await?;
             Ok(Some(ImInboundAttachment {
                 file_name: pending.file_name.clone(),
                 local_path: saved.to_string_lossy().into_owned(),
@@ -218,7 +244,7 @@ impl ImOutboundClient for WecomOutbound {
                 return Ok(None);
             }
             self.send_stream_chunk(req_id, &stream_id, content, false)?;
-            requests.streaming.insert(req_id.to_owned());
+            requests.start_stream(req_id);
             Ok(Some(StreamHandle {
                 platform_id: stream_id,
                 draft_id: 0,
@@ -271,6 +297,28 @@ impl ImOutboundClient for WecomOutbound {
             }
         })
     }
+}
+
+fn validate_wecom_attachment_url(raw: &str) -> Result<reqwest::Url, String> {
+    if !raw.starts_with("https://") {
+        return Err("企业微信附件地址必须使用 https://".into());
+    }
+    let url = platform_https_url(raw).ok_or("无效的企业微信附件 HTTPS 地址")?;
+    let trusted = url.host_str().is_some_and(|host| {
+        [
+            ".weixin.qq.com",
+            ".qpic.cn",
+            ".wecom.work",
+            ".gtimg.cn",
+            ".qlogo.cn",
+        ]
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+    });
+    if !trusted {
+        return Err("企业微信附件地址不在受信任的企微 CDN 域名范围内".into());
+    }
+    Ok(url)
 }
 
 fn response_code(frame: &Value) -> Option<i64> {
@@ -381,7 +429,6 @@ pub fn spawn(
         .trim()
         .to_string();
     let outbound = Arc::new(WecomOutbound {
-        http: ctx.http,
         tx_slot: RwLock::new(None),
         passive_requests: Mutex::default(),
     });
@@ -415,6 +462,7 @@ pub fn spawn(
             )
             .await;
             *runner_out.tx_slot.write() = None;
+            runner_out.passive_requests.lock().clear_streams();
             match res {
                 Ok(()) => break,
                 Err(err) => {
@@ -825,7 +873,6 @@ mod tests {
     async fn only_first_reply_chunk_uses_the_passive_request() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let outbound = WecomOutbound {
-            http: reqwest::Client::new(),
             tx_slot: RwLock::new(Some(tx)),
             passive_requests: Mutex::default(),
         };
@@ -917,7 +964,6 @@ mod tests {
     async fn active_streams_remain_reserved_when_old_consumed_requests_are_evicted() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let outbound = WecomOutbound {
-            http: reqwest::Client::new(),
             tx_slot: RwLock::new(Some(tx)),
             passive_requests: Mutex::default(),
         };
@@ -961,7 +1007,6 @@ mod tests {
     async fn pushed_and_streamed_messages_flatten_wide_tables() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let outbound = WecomOutbound {
-            http: reqwest::Client::new(),
             tx_slot: RwLock::new(Some(tx)),
             passive_requests: Mutex::default(),
         };
@@ -1022,5 +1067,45 @@ mod tests {
             assert_eq!(pending.aes_key.as_deref(), Some("encoded-key"));
             assert_eq!(pending.kind, if kind == "mixed" { "image" } else { kind });
         }
+    }
+
+    #[test]
+    fn wecom_attachment_url_enforces_https_and_cdn_allowlist() {
+        for trusted in [
+            "https://wwcdn.weixin.qq.com/node/wework/images/a.png",
+            "https://qyapi.weixin.qq.com/cgi-bin/media/get",
+            "https://p.qpic.cn/wework/a.jpg",
+            "https://files.wecom.work/download/123",
+        ] {
+            assert!(
+                validate_wecom_attachment_url(trusted).is_ok(),
+                "rejected {trusted}"
+            );
+        }
+        for untrusted in [
+            "http://wwcdn.weixin.qq.com/a.png",
+            "https://127.0.0.1/secret",
+            "https://[::1]/secret",
+            "https://evil.example/a.png",
+            "https://evilweixin.qq.com/a.png",
+            "https://wwcdn.weixin.qq.com:8443/a.png",
+            "https://user@wwcdn.weixin.qq.com/a.png",
+        ] {
+            assert!(
+                validate_wecom_attachment_url(untrusted).is_err(),
+                "accepted {untrusted}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn passive_streaming_requests_are_bounded_when_never_finished() {
+        let mut requests = PassiveRequests::default();
+        for index in 0..=STREAMING_REQ_ID_CAPACITY {
+            requests.start_stream(&format!("stream-{index}"));
+        }
+        assert_eq!(requests.streaming.len(), STREAMING_REQ_ID_CAPACITY);
+        requests.clear_streams();
+        assert!(requests.streaming.is_empty());
     }
 }

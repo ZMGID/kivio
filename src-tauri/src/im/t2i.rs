@@ -1,7 +1,7 @@
 //! Local, self-contained Markdown cards for IM replies.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use tauri::AppHandle;
 
@@ -181,6 +181,33 @@ fn inline_block(html: &mut String, tag: &str, text: &str) {
     html.push_str(&format!("</{tag}>\n"));
 }
 
+async fn sweep_stale_t2i_pngs(inbox_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(inbox_dir).await else {
+        return;
+    };
+    let cutoff = SystemTime::now().checked_sub(Duration::from_secs(300));
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with("t2i-") && name.ends_with(".png")) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .zip(cutoff)
+            .is_some_and(|(modified, cutoff)| modified < cutoff);
+        if stale {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
 pub async fn render_markdown_to_temp_png(
     app: &AppHandle,
     inbox_dir: &Path,
@@ -192,16 +219,12 @@ pub async fn render_markdown_to_temp_png(
     tokio::fs::create_dir_all(inbox_dir)
         .await
         .map_err(|err| err.to_string())?;
-    let prefix = format!("t2i-{}", uuid::Uuid::new_v4());
-    // Keep the tempfile guard until the write succeeds, with no await before handing it off.
-    let mut file = tempfile::Builder::new()
-        .prefix(&prefix)
-        .rand_bytes(0)
-        .suffix(".png")
-        .tempfile_in(inbox_dir)
-        .map_err(|err| err.to_string())?;
-    file.write_all(&png).map_err(|err| err.to_string())?;
-    let (_, path) = file.keep().map_err(|err| err.to_string())?;
+    sweep_stale_t2i_pngs(inbox_dir).await;
+    let path = inbox_dir.join(format!("t2i-{}.png", uuid::Uuid::new_v4()));
+    if let Err(err) = tokio::fs::write(&path, &png).await {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(err.to_string());
+    }
     Ok(path)
 }
 

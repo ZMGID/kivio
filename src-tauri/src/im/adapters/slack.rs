@@ -519,7 +519,7 @@ impl ImOutboundClient for Slack {
                 return Err(format!("Slack 附件下载失败 ({})", response.status()));
             }
             let bytes = read_response_bytes_limited(response, IM_MAX_ATTACHMENT_BYTES).await?;
-            save_pending_attachment(pending, inbox_dir, &bytes)
+            save_pending_attachment(pending, inbox_dir, &bytes).await
         })
     }
 

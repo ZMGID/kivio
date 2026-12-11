@@ -22,10 +22,10 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    read_response_bytes_limited, save_inbox_media,
+    read_local_media, read_response_bytes_limited, save_inbox_media,
     ws::{backoff_delay, connect_wss},
     AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle,
-    IM_MAX_ATTACHMENT_BYTES,
+    IM_MAX_ATTACHMENT_BYTES, IM_MAX_UPLOAD_BYTES,
 };
 use crate::im::format::{render_qr_svg, split_markdown_chunks};
 use crate::im::types::{
@@ -705,7 +705,7 @@ impl ImOutboundClient for FeishuOutbound {
                 .map(str::to_owned)
                 .or_else(|| pending.mime_type.clone());
             let bytes = read_response_bytes_limited(resp, IM_MAX_ATTACHMENT_BYTES).await?;
-            let saved = save_inbox_media(inbox_dir, &pending.file_name, &bytes)?;
+            let saved = save_inbox_media(inbox_dir, &pending.file_name, &bytes).await?;
             Ok(Some(ImInboundAttachment {
                 file_name: pending.file_name.clone(),
                 local_path: saved.to_string_lossy().into_owned(),
@@ -827,9 +827,6 @@ impl ImOutboundClient for FeishuOutbound {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let token = self.tenant_access_token().await?;
-            let bytes = tokio::fs::read(file_path)
-                .await
-                .map_err(|e| format!("读取待上传飞书文件失败: {e}"))?;
             let file_name = file_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -841,6 +838,12 @@ impl ImOutboundClient for FeishuOutbound {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
+            let max_bytes = if is_image {
+                IM_MAX_UPLOAD_BYTES
+            } else {
+                IM_MAX_ATTACHMENT_BYTES
+            };
+            let bytes = read_local_media(file_path, max_bytes).await?;
             let (path, kind, key_field, form) = if is_image {
                 (
                     "/open-apis/im/v1/images",

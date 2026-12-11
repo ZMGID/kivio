@@ -164,8 +164,10 @@ impl ImGateway {
     }
 
     fn publish_snapshot(&self, app: &AppHandle) -> Result<ImSnapshot, String> {
-        let runtime = self.runtime.lock();
-        let snapshot = self.snapshot_locked(app, &runtime)?;
+        let snapshot = {
+            let runtime = self.runtime.lock();
+            self.snapshot_locked(app, &runtime)?
+        };
         let _ = app.emit(IM_CHANGED_EVENT, &snapshot);
         Ok(snapshot)
     }

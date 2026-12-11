@@ -101,17 +101,21 @@ impl ImStore {
     }
 
     pub fn insert_channel(&self, channel: &ImChannelConfig) -> Result<(), String> {
-        self.check_fingerprint_conflict(
-            channel.platform,
-            channel.identity_fingerprint.as_deref(),
-            None,
-        )?;
         let allowed_json = serde_json::to_string(&channel.allowed_senders)
             .map_err(|e| format!("serialize allowed_senders: {e}"))?;
         let options_json = serde_json::to_string(&channel.platform_options)
             .map_err(|e| format!("serialize platform_options: {e}"))?;
-        let conn = self.db.lock();
-        conn.execute(
+        let mut conn = self.db.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin im_channel insert: {e}"))?;
+        check_fingerprint_conflict(
+            &tx,
+            channel.platform,
+            channel.identity_fingerprint.as_deref(),
+            None,
+        )?;
+        tx.execute(
             "INSERT INTO im_channels (
                 id, platform, bot_id, display_name, enabled, credential_ref,
                 identity_fingerprint, session_routing, group_policy, allowed_senders_json,
@@ -139,6 +143,8 @@ impl ImStore {
             ],
         )
         .map_err(|e| format!("insert im_channel: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit im_channel insert: {e}"))?;
         Ok(())
     }
 
@@ -881,6 +887,14 @@ fn init_schema(conn: &mut Connection) -> Result<(), String> {
         params![PAIRING_CAP_PER_CHANNEL],
     )
     .map_err(|e| format!("cap existing pairings: {e}"))?;
+    if let Err(err) = tx.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_im_channels_fp_unique
+         ON im_channels(platform, identity_fingerprint)
+         WHERE identity_fingerprint IS NOT NULL AND identity_fingerprint != ''",
+        [],
+    ) {
+        eprintln!("[im/store] skipping unique fingerprint index due to existing rows: {err}");
+    }
     tx.commit()
         .map_err(|e| format!("commit im_pairings migration: {e}"))
 }
@@ -1220,5 +1234,41 @@ mod tests {
                 .last_chat_id,
             "group"
         );
+    }
+
+    #[test]
+    fn unique_fingerprint_index_blocks_duplicate_non_null_fingerprints_and_allows_nulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImStore::open(dir.path().to_path_buf()).unwrap();
+        store
+            .insert_channel(&sample_channel("im_1", "bot_a", "dup_fp"))
+            .unwrap();
+        // Raw SQL bypass should still be blocked by the partial unique index.
+        let db = store.db.lock();
+        let raw_dup = db.execute(
+            "INSERT INTO im_channels (
+                id, platform, bot_id, display_name, enabled, credential_ref,
+                identity_fingerprint, created_at, updated_at
+             ) VALUES ('im_2', 'feishu', 'bot_a', 'dup', 1, 'ref2', 'dup_fp', 1, 1)",
+            [],
+        );
+        assert!(raw_dup.is_err());
+        // Multiple NULL fingerprints remain permitted.
+        db.execute(
+            "INSERT INTO im_channels (
+                id, platform, bot_id, display_name, enabled, credential_ref,
+                identity_fingerprint, created_at, updated_at
+             ) VALUES ('im_n1', 'feishu', 'bot_a', 'n1', 1, 'refn1', NULL, 1, 1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO im_channels (
+                id, platform, bot_id, display_name, enabled, credential_ref,
+                identity_fingerprint, created_at, updated_at
+             ) VALUES ('im_n2', 'feishu', 'bot_a', 'n2', 1, 'refn2', NULL, 1, 1)",
+            [],
+        )
+        .unwrap();
     }
 }

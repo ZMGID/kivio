@@ -499,8 +499,7 @@ impl ImOutboundClient for DingTalkOutbound {
             let name = nonempty_string(&body, "fileName")
                 .or_else(|| nonempty_string(&body, "fieldName"))
                 .unwrap_or(&pending.file_name);
-            let unique_name = format!("{}_{}", uuid::Uuid::new_v4().simple(), name);
-            let path = save_inbox_media(inbox_dir, &unique_name, &bytes)?;
+            let path = save_inbox_media(inbox_dir, name, &bytes).await?;
             Ok(Some(ImInboundAttachment {
                 file_name: name.to_owned(),
                 local_path: path.to_string_lossy().into_owned(),

@@ -551,7 +551,6 @@
 /* ── Native Dialog Modal (Tactile Sheet Layout) ──────────────── */
 
 .kv-modal.kv-im-modal {
-  position: relative;
   display: flex;
   flex-direction: column;
   width: min(640px, calc(100vw - 32px));
@@ -560,11 +559,6 @@
   padding: 0;
   gap: 0;
   overflow: hidden;
-  border-radius: 18px;
-  background: var(--theme-surface);
-  box-shadow:
-    0 24px 60px -16px color-mix(in srgb, var(--text) 22%, transparent),
-    0 4px 16px -4px color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 .kv-im-modal-header {

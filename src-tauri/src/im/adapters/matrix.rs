@@ -590,7 +590,7 @@ impl ImOutboundClient for Matrix {
                     .map(str::to_owned);
             }
             let bytes = read_response_bytes_limited(response, IM_MAX_ATTACHMENT_BYTES).await?;
-            save_pending_attachment(&pending, inbox_dir, &bytes)
+            save_pending_attachment(&pending, inbox_dir, &bytes).await
         })
     }
 

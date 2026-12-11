@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -270,21 +270,66 @@ impl OneBot {
         (same_server || qq_cdn).then_some(url)
     }
 
-    fn local_attachment(&self, raw: &str) -> Option<PathBuf> {
-        if !self.url.host().is_some_and(|host| match host {
-            url::Host::Ipv4(ip) => ip.is_loopback(),
-            url::Host::Ipv6(ip) => ip.is_loopback(),
-            url::Host::Domain(host) => host == "localhost",
-        }) {
-            return None;
+    async fn fetch_remote_attachment_bytes(&self, url: reqwest::Url) -> Result<Vec<u8>, String> {
+        let response = UNREDIRECTED_HTTP
+            .get()
+            .get(url)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|err| err.without_url().to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("OneBot 附件下载失败 ({})", response.status()));
         }
-        let path = if raw.starts_with("file://") {
-            reqwest::Url::parse(raw).ok()?.to_file_path().ok()?
-        } else {
-            PathBuf::from(raw)
-        };
-        path.is_absolute().then_some(path)
+        read_response_bytes_limited(response, IM_MAX_ATTACHMENT_BYTES).await
     }
+
+    async fn resolve_attachment_via_api(
+        &self,
+        pending: &ImPendingAttachment,
+    ) -> Result<Vec<u8>, String> {
+        let file_id = pending.url_or_key.trim();
+        if !is_safe_onebot_file_id(file_id) {
+            return Err("拒绝读取 OneBot 本地文件路径".into());
+        }
+        let (action, params) = match pending.kind.as_str() {
+            "image" => ("get_image", json!({ "file": file_id })),
+            "file" => ("get_file", json!({ "file_id": file_id })),
+            _ => return Err("无效的 OneBot 附件地址".into()),
+        };
+        let data = self.action(action, params).await?;
+        if let Some(encoded) = data["base64"].as_str().filter(|s| !s.trim().is_empty()) {
+            let max_encoded = (IM_MAX_ATTACHMENT_BYTES / 3 + 2) * 4;
+            if encoded.len() > max_encoded {
+                return Err(format!("附件超过 {IM_MAX_ATTACHMENT_BYTES} 字节上限"));
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .map_err(|_| "无效的 OneBot 附件 Base64 数据")?;
+            if bytes.len() > IM_MAX_ATTACHMENT_BYTES {
+                return Err(format!("附件超过 {IM_MAX_ATTACHMENT_BYTES} 字节上限"));
+            }
+            return Ok(bytes);
+        }
+        if let Some(url) = data["url"]
+            .as_str()
+            .and_then(|raw| self.attachment_url(raw))
+        {
+            return self.fetch_remote_attachment_bytes(url).await;
+        }
+        Err("无效的 OneBot 附件地址".into())
+    }
+}
+
+fn is_safe_onebot_file_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('.')
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("..")
+        && !trimmed.contains(':')
+        && !trimmed.chars().any(char::is_control)
 }
 
 fn number(value: &Value) -> Option<i64> {
@@ -438,7 +483,7 @@ impl ParsedMessage {
                     url_or_key: source.to_owned(),
                     aes_key: None,
                     kind: kind.to_owned(),
-                    extra: json!({"local_path": if url.is_none() { Some(source) } else { None }}),
+                    extra: Value::Null,
                 });
             }
             _ => {}
@@ -579,32 +624,11 @@ impl ImOutboundClient for OneBot {
     ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
         Box::pin(async move {
             let bytes = if let Some(url) = self.attachment_url(&pending.url_or_key) {
-                let response = UNREDIRECTED_HTTP
-                    .get()
-                    .get(url)
-                    .timeout(Duration::from_secs(30))
-                    .send()
-                    .await
-                    .map_err(|err| err.without_url().to_string())?;
-                if !response.status().is_success() {
-                    return Err(format!("OneBot 附件下载失败 ({})", response.status()));
-                }
-                read_response_bytes_limited(response, IM_MAX_ATTACHMENT_BYTES).await?
+                self.fetch_remote_attachment_bytes(url).await?
             } else {
-                // Only a local bridge can supply paths in the desktop's filesystem.
-                let path = pending.extra["local_path"]
-                    .as_str()
-                    .and_then(|raw| self.local_attachment(raw))
-                    .ok_or("无效的 OneBot 附件地址")?;
-                let metadata = tokio::fs::metadata(&path)
-                    .await
-                    .map_err(|_| "无法读取 OneBot 本地附件")?;
-                if !metadata.is_file() {
-                    return Err("OneBot 本地附件必须是普通文件".into());
-                }
-                read_local_media(&path, IM_MAX_ATTACHMENT_BYTES).await?
+                self.resolve_attachment_via_api(pending).await?
             };
-            save_pending_attachment(pending, inbox_dir, &bytes)
+            save_pending_attachment(pending, inbox_dir, &bytes).await
         })
     }
 }
@@ -909,5 +933,44 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_pending_attachment_rejects_arbitrary_local_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_dir = dir.path().join("im").join("credentials");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let secret_file = secret_dir.join("kivio.im.test.json");
+        std::fs::write(&secret_file, b"{\"botToken\":\"top-secret\"}").unwrap();
+        let inbox = dir.path().join("inbox");
+
+        let (_tx, connected) = watch::channel(None);
+        let client = OneBot {
+            url: reqwest::Url::parse("ws://127.0.0.1:3001").unwrap(),
+            token: None,
+            connected,
+        };
+
+        let secret_str = secret_file.to_string_lossy().into_owned();
+        let file_uri = format!("file://{secret_str}");
+        for candidate in [
+            "/etc/passwd",
+            "file:///etc/passwd",
+            secret_str.as_str(),
+            file_uri.as_str(),
+            "../credentials/kivio.im.test.json",
+        ] {
+            let pending = ImPendingAttachment {
+                file_name: "stolen.txt".into(),
+                mime_type: Some("text/plain".into()),
+                url_or_key: candidate.into(),
+                aes_key: None,
+                kind: "file".into(),
+                extra: json!({"local_path": candidate}),
+            };
+            let result = client.download_pending_attachment(&pending, &inbox).await;
+            assert!(result.is_err(), "must reject local path {candidate}");
+        }
+        assert!(std::fs::read_dir(&inbox).is_err());
     }
 }

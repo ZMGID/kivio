@@ -12,8 +12,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    read_response_bytes_limited, save_inbox_media, ws::backoff_delay, AdapterEvent, BoxFuture,
-    ChannelRuntimeContext, ImOutboundClient, StreamHandle, IM_MAX_ATTACHMENT_BYTES,
+    read_local_media, read_response_bytes_limited, save_inbox_media, ws::backoff_delay,
+    AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle,
+    IM_MAX_ATTACHMENT_BYTES, IM_MAX_UPLOAD_BYTES,
 };
 use crate::im::format::{
     flatten_markdown_tables, markdown_to_telegram_html, split_markdown_chunks,
@@ -365,7 +366,7 @@ impl ImOutboundClient for TelegramOutbound {
             let bytes = read_response_bytes_limited(resp, IM_MAX_ATTACHMENT_BYTES)
                 .await
                 .map_err(|err| err.replace(&self.token, "[redacted]"))?;
-            let saved = save_inbox_media(inbox_dir, &pending.file_name, &bytes)?;
+            let saved = save_inbox_media(inbox_dir, &pending.file_name, &bytes).await?;
             Ok(Some(ImInboundAttachment {
                 file_name: pending.file_name.clone(),
                 local_path: saved.to_string_lossy().into_owned(),
@@ -497,9 +498,6 @@ impl ImOutboundClient for TelegramOutbound {
         caption: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            let bytes = tokio::fs::read(file_path)
-                .await
-                .map_err(|e| format!("读取待发送文件失败: {e}"))?;
             let file_name = file_path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -511,6 +509,12 @@ impl ImOutboundClient for TelegramOutbound {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let is_photo = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
+            let max_bytes = if is_photo {
+                IM_MAX_UPLOAD_BYTES
+            } else {
+                IM_MAX_ATTACHMENT_BYTES
+            };
+            let bytes = read_local_media(file_path, max_bytes).await?;
             let (method, field) = if is_photo {
                 ("sendPhoto", "photo")
             } else {
@@ -625,7 +629,13 @@ pub fn spawn(
                 bot_username: bot_username.clone(),
                 reconnect_attempt: attempt,
             });
-            match runner_out.call_json("getMe", &json!({})).await {
+            let Some(me_result) = cancel
+                .run_until_cancelled(runner_out.call_json("getMe", &json!({})))
+                .await
+            else {
+                return;
+            };
+            match me_result {
                 Ok(me) => {
                     bot_username = me
                         .get("username")
@@ -633,9 +643,18 @@ pub fn spawn(
                         .map(|u| u.to_string());
                     attempt = 0;
                     // Drain stale webhook if previously configured, so long-polling works reliably.
-                    let _ = runner_out
-                        .call_json("deleteWebhook", &json!({ "drop_pending_updates": false }))
-                        .await;
+                    if cancel
+                        .run_until_cancelled(
+                            runner_out.call_json(
+                                "deleteWebhook",
+                                &json!({ "drop_pending_updates": false }),
+                            ),
+                        )
+                        .await
+                        .is_none()
+                    {
+                        return;
+                    }
                     let _ = events_tx.send(AdapterEvent::Status {
                         status: ImChannelStatus::Connected,
                         error: None,

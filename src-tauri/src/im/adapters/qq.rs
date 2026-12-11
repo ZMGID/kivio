@@ -29,10 +29,10 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    read_response_bytes_limited, save_inbox_media,
+    platform_https_url, read_response_bytes_limited, save_inbox_media,
     ws::{backoff_delay, connect_wss},
     AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, StreamHandle,
-    IM_MAX_ATTACHMENT_BYTES,
+    IM_MAX_ATTACHMENT_BYTES, UNREDIRECTED_HTTP,
 };
 use crate::im::format::{
     flatten_markdown_tables, markdown_to_plain_text, render_qr_svg, split_markdown_chunks,
@@ -338,9 +338,19 @@ impl QqOutbound {
         .await
     }
 
-    fn target_url(&self, target: &ImOutboundTarget, resource: &str) -> String {
+    fn target_url(&self, target: &ImOutboundTarget, resource: &str) -> Result<String, String> {
+        let chat_id = target.chat_id.trim();
+        if chat_id.is_empty() || matches!(chat_id, "." | "..") {
+            return Err("无效的 QQ 目标会话 ID".into());
+        }
         let scope = if target.is_group { "groups" } else { "users" };
-        format!("{}/v2/{scope}/{}/{resource}", self.api_base, target.chat_id)
+        let mut url =
+            reqwest::Url::parse(&self.api_base).map_err(|_| "无效的 QQ API 地址".to_string())?;
+        url.path_segments_mut()
+            .map_err(|_| "无效的 QQ API 地址".to_string())?
+            .pop_if_empty()
+            .extend(["v2", scope, chat_id, resource]);
+        Ok(url.into())
     }
 
     fn passive_reply<'a>(&self, target: &'a ImOutboundTarget) -> Result<PassiveReply<'a>, String> {
@@ -402,7 +412,7 @@ impl QqOutbound {
         let (msg_id, seq) = self
             .passive_reply(target)?
             .ok_or("QQ 流式回复需要有效的 msg_id")?;
-        let url = self.target_url(target, "stream_messages");
+        let url = self.target_url(target, "stream_messages")?;
         let mut content = content.to_owned();
         if done && !content.ends_with('\n') {
             content.push('\n');
@@ -489,7 +499,7 @@ impl ImOutboundClient for QqOutbound {
             if text.trim().is_empty() {
                 return Ok(());
             }
-            let url = self.target_url(target, "messages");
+            let url = self.target_url(target, "messages")?;
             let mut reply = self.passive_reply(target)?;
             if !self.supports_markdown() {
                 return self.send_plain_text(&url, &mut reply, text).await;
@@ -629,9 +639,10 @@ impl ImOutboundClient for QqOutbound {
                 }
             }
             let mut reply = self.passive_reply(target)?;
+            let files_url = self.target_url(target, "files")?;
             let data = self
                 .post_json(
-                    &self.target_url(target, "files"),
+                    &files_url,
                     &upload,
                     Duration::from_secs(60),
                     "QQ 上传附件",
@@ -649,7 +660,8 @@ impl ImOutboundClient for QqOutbound {
             if let Some(caption) = caption.filter(|caption| !caption.trim().is_empty()) {
                 message["content"] = json!(caption);
             }
-            self.post_message(&self.target_url(target, "messages"), message, &mut reply)
+            let messages_url = self.target_url(target, "messages")?;
+            self.post_message(&messages_url, message, &mut reply)
                 .await
                 .map_err(|err| err.to_string())
         })
@@ -661,12 +673,10 @@ impl ImOutboundClient for QqOutbound {
         inbox_dir: &'a Path,
     ) -> BoxFuture<'a, Result<Option<ImInboundAttachment>, String>> {
         Box::pin(async move {
-            if !pending.url_or_key.starts_with("https://") {
-                return Err("QQ 附件地址必须使用 https://".into());
-            }
-            let resp = self
-                .http
-                .get(&pending.url_or_key)
+            let url = validate_qq_attachment_url(&pending.url_or_key)?;
+            let resp = UNREDIRECTED_HTTP
+                .get()
+                .get(url)
                 .timeout(Duration::from_secs(20))
                 .send()
                 .await
@@ -675,8 +685,7 @@ impl ImOutboundClient for QqOutbound {
                 return Err(format!("QQ 附件下载失败 (HTTP {})", resp.status()));
             }
             let bytes = read_response_bytes_limited(resp, IM_MAX_ATTACHMENT_BYTES).await?;
-            let unique_name = format!("{}_{}", uuid::Uuid::new_v4().simple(), pending.file_name);
-            let saved = save_inbox_media(inbox_dir, &unique_name, &bytes)?;
+            let saved = save_inbox_media(inbox_dir, &pending.file_name, &bytes).await?;
             Ok(Some(ImInboundAttachment {
                 file_name: pending.file_name.clone(),
                 local_path: saved.to_string_lossy().into_owned(),
@@ -684,6 +693,22 @@ impl ImOutboundClient for QqOutbound {
             }))
         })
     }
+}
+
+fn validate_qq_attachment_url(raw: &str) -> Result<reqwest::Url, String> {
+    if !raw.starts_with("https://") {
+        return Err("QQ 附件地址必须使用 https://".into());
+    }
+    let url = platform_https_url(raw).ok_or("无效的 QQ 附件 HTTPS 地址")?;
+    let trusted = url.host_str().is_some_and(|host| {
+        [".qq.com", ".qq.com.cn", ".qpic.cn", ".qlogo.cn", ".gtimg.cn"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    });
+    if !trusted {
+        return Err("QQ 附件地址不在受信任的 QQ CDN 域名范围内".into());
+    }
+    Ok(url)
 }
 
 pub async fn test_connection(
@@ -863,8 +888,14 @@ async fn run_qq_session(
     session_id: &mut Option<String>,
     last_seq: &mut Option<u64>,
 ) -> Result<(), SessionError> {
-    let ws_url = client.fetch_gateway_url().await?;
-    let ws_stream = connect_wss(&ws_url).await?;
+    let Some(ws_url) = cancel.run_until_cancelled(client.fetch_gateway_url()).await else {
+        return Ok(());
+    };
+    let ws_url = ws_url?;
+    let Some(ws_stream) = cancel.run_until_cancelled(connect_wss(&ws_url)).await else {
+        return Ok(());
+    };
+    let ws_stream = ws_stream?;
     let (mut ws_sink, mut ws_source) = ws_stream.split();
 
     let mut heartbeat_ms: u64 = 41250;
@@ -932,7 +963,12 @@ async fn run_qq_session(
                             heartbeat.tick().await;
                         }
                         heartbeat_active = true;
-                        let token = client.access_token().await?;
+                        let Some(token) = cancel.run_until_cancelled(client.access_token()).await
+                        else {
+                            let _ = ws_sink.close().await;
+                            return Ok(());
+                        };
+                        let token = token?;
                         let auth_frame = if let (Some(ref sid), Some(seq)) = (session_id.as_ref(), *last_seq) {
                             json!({
                                 "op": 6,
@@ -1803,5 +1839,48 @@ mod tests {
 
         let expired = parse_qq_bind_poll(&json!({"retcode": 0, "data": {"status": 3}}), &key_b64);
         assert_eq!(expired.status, "expired");
+    }
+
+    #[test]
+    fn qq_attachment_url_enforces_https_and_cdn_allowlist() {
+        for trusted in [
+            "https://multimedia.nt.qq.com.cn/download?appid=1407",
+            "https://gchat.qpic.cn/gchatpic_new/1/2/0",
+            "https://c2cpicdw.qpic.cn/offpic_new/1/2/0",
+            "https://cdn.gtimg.cn/img.png",
+        ] {
+            assert!(validate_qq_attachment_url(trusted).is_ok(), "rejected {trusted}");
+        }
+        for untrusted in [
+            "http://gchat.qpic.cn/img.png",
+            "https://127.0.0.1/secret",
+            "https://[::1]/secret",
+            "https://evil.example/img.png",
+            "https://evilqq.com/img.png",
+            "https://gchat.qpic.cn:8443/img.png",
+            "https://user@gchat.qpic.cn/img.png",
+            "https://gchat.qpic.cn/img.png#frag",
+        ] {
+            assert!(
+                validate_qq_attachment_url(untrusted).is_err(),
+                "accepted {untrusted}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_url_percent_encodes_chat_id_and_rejects_traversal_segments() {
+        let client = outbound("https://api.sgroup.qq.com".into(), true);
+        let mut target = target(false);
+        target.chat_id = "../groups/victim?x=1#frag".into();
+        let url = client.target_url(&target, "messages").unwrap();
+        assert_eq!(
+            url,
+            "https://api.sgroup.qq.com/v2/users/..%2Fgroups%2Fvictim%3Fx=1%23frag/messages"
+        );
+        for bad in ["", " ", ".", ".."] {
+            target.chat_id = bad.into();
+            assert!(client.target_url(&target, "messages").is_err(), "accepted {bad:?}");
+        }
     }
 }

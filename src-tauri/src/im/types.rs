@@ -469,7 +469,7 @@ fn default_true() -> bool {
 
 /// Raw credentials stored strictly in local private files under `<im_root>/credentials/`
 /// (never persisted to SQLite or returned to frontend).
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ImChannelSecrets {
     /// Platform Bot Token, or optional OneBot access token.
@@ -496,6 +496,28 @@ pub struct ImChannelSecrets {
     /// WeChat iLink `ilink_bot_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wechat_ilink_bot_id: Option<String>,
+}
+
+impl std::fmt::Debug for ImChannelSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |value: &Option<String>| {
+            if value.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                "<redacted>"
+            } else {
+                "<empty>"
+            }
+        };
+        f.debug_struct("ImChannelSecrets")
+            .field("bot_token", &redact(&self.bot_token))
+            .field("app_token", &redact(&self.app_token))
+            .field("app_id", &redact(&self.app_id))
+            .field("app_secret", &redact(&self.app_secret))
+            .field("bot_id", &redact(&self.bot_id))
+            .field("secret", &redact(&self.secret))
+            .field("wechat_bot_token", &redact(&self.wechat_bot_token))
+            .field("wechat_ilink_bot_id", &redact(&self.wechat_ilink_bot_id))
+            .finish()
+    }
 }
 
 impl ImChannelSecrets {
@@ -1147,5 +1169,33 @@ mod tests {
             .unwrap()
             .get("proactiveChatId")
             .is_none());
+    }
+
+    #[test]
+    fn channel_secrets_debug_redacts_all_secret_values() {
+        let secrets = ImChannelSecrets {
+            bot_token: Some("bot-token-raw".into()),
+            app_token: Some("xapp-token-raw".into()),
+            app_id: Some("app-id-raw".into()),
+            app_secret: Some("app-secret-raw".into()),
+            bot_id: Some("bot-id-raw".into()),
+            secret: Some("wecom-secret-raw".into()),
+            wechat_bot_token: Some("wechat-token-raw".into()),
+            wechat_ilink_bot_id: Some("wechat-bot-raw".into()),
+        };
+        let formatted = format!("{secrets:?}");
+        for raw in [
+            "bot-token-raw",
+            "xapp-token-raw",
+            "app-id-raw",
+            "app-secret-raw",
+            "bot-id-raw",
+            "wecom-secret-raw",
+            "wechat-token-raw",
+            "wechat-bot-raw",
+        ] {
+            assert!(!formatted.contains(raw), "leaked {raw} in {formatted}");
+        }
+        assert!(formatted.contains("<redacted>"));
     }
 }

@@ -29,6 +29,7 @@ use super::{
 };
 
 const HEARTBEAT: Duration = Duration::from_secs(30);
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(90);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 const QUOTE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -166,12 +167,16 @@ impl Mattermost {
         let mut connected = false;
         let auth_deadline = tokio::time::sleep(AUTH_TIMEOUT);
         tokio::pin!(auth_deadline);
-        let mut heartbeat = interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
+        let mut last_activity = Instant::now();
+        let mut heartbeat = interval_at(last_activity + HEARTBEAT, HEARTBEAT);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut seq = 2;
         loop {
             let frame = tokio::select! {
                 _ = &mut auth_deadline, if !connected => return Err("Mattermost WebSocket 认证超时".into()),
+                _ = tokio::time::sleep_until(last_activity + LIVENESS_TIMEOUT), if connected => {
+                    return Err("Mattermost WebSocket 心跳响应超时".into());
+                }
                 _ = heartbeat.tick(), if connected => {
                     socket.send(Message::text(json!({ "seq": seq, "action": "ping" }).to_string()))
                         .await.map_err(|err| err.to_string())?;
@@ -184,12 +189,20 @@ impl Mattermost {
                 .ok_or("Mattermost WebSocket 已断开")?
                 .map_err(|err| err.to_string())?;
             let raw = match frame {
-                Message::Text(text) => text,
+                Message::Text(text) => {
+                    last_activity = Instant::now();
+                    text
+                }
                 Message::Ping(payload) => {
+                    last_activity = Instant::now();
                     socket
                         .send(Message::Pong(payload))
                         .await
                         .map_err(|err| err.to_string())?;
+                    continue;
+                }
+                Message::Pong(_) => {
+                    last_activity = Instant::now();
                     continue;
                 }
                 Message::Close(_) => return Err("Mattermost WebSocket 已断开".into()),
@@ -202,6 +215,7 @@ impl Mattermost {
                 if event["event"] == "hello" || event["status"] == "OK" {
                     emit_connected(events, &user.username);
                     connected = true;
+                    last_activity = Instant::now();
                 } else if event["status"] == "FAIL" {
                     return Err("Mattermost WebSocket 认证失败".into());
                 }
@@ -402,7 +416,7 @@ impl ImOutboundClient for Mattermost {
                 mime_type: info.mime_type,
                 ..pending.clone()
             };
-            save_pending_attachment(&pending, inbox_dir, &bytes)
+            save_pending_attachment(&pending, inbox_dir, &bytes).await
         })
     }
 

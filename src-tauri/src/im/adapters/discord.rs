@@ -349,8 +349,7 @@ impl ImOutboundClient for DiscordOutbound {
             let response =
                 discord_response(UNREDIRECTED_HTTP.get().get(url).timeout(HTTP_TIMEOUT)).await?;
             let bytes = read_response_bytes_limited(response, IM_MAX_ATTACHMENT_BYTES).await?;
-            let unique_name = format!("{}_{}", uuid::Uuid::new_v4().simple(), pending.file_name);
-            let path = save_inbox_media(inbox_dir, &unique_name, &bytes)?;
+            let path = save_inbox_media(inbox_dir, &pending.file_name, &bytes).await?;
             Ok(Some(ImInboundAttachment {
                 file_name: pending.file_name.clone(),
                 local_path: path.to_string_lossy().into_owned(),

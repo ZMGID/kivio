@@ -317,12 +317,12 @@ fn im_http_error(error: reqwest::Error) -> String {
     error.without_url().to_string()
 }
 
-fn save_pending_attachment(
+async fn save_pending_attachment(
     pending: &ImPendingAttachment,
     inbox_dir: &Path,
     bytes: &[u8],
 ) -> Result<Option<super::types::ImInboundAttachment>, String> {
-    let local_path = save_inbox_media(inbox_dir, &pending.file_name, bytes)?;
+    let local_path = save_inbox_media(inbox_dir, &pending.file_name, bytes).await?;
     Ok(Some(super::types::ImInboundAttachment {
         file_name: pending.file_name.clone(),
         local_path: local_path.to_string_lossy().into_owned(),
@@ -432,13 +432,10 @@ pub async fn read_response_bytes_limited(
     Ok(bytes)
 }
 
-/// Save inbound media bytes cleanly inside `<bot_home>/inbox/im/<sanitized_name>`.
-pub fn save_inbox_media(
-    inbox_dir: &Path,
-    preferred_name: &str,
-    bytes: &[u8],
-) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(inbox_dir).map_err(|e| format!("create im inbox dir: {e}"))?;
+fn sanitize_inbox_filename(preferred_name: &str) -> String {
+    const MAX_STEM_CHARS: usize = 100;
+    const MAX_EXT_CHARS: usize = 16;
+
     let safe_base: String = preferred_name
         .chars()
         .map(|c| {
@@ -450,14 +447,71 @@ pub fn save_inbox_media(
         })
         .collect();
     let trimmed = safe_base.trim_matches('.');
-    let file_name = if trimmed.is_empty() {
-        format!("im_{}.bin", uuid::Uuid::new_v4().simple())
-    } else {
-        format!("{}_{}", chrono::Utc::now().timestamp_millis(), trimmed)
+    let ts = chrono::Utc::now().timestamp_millis();
+    let uid = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = &uid[..8];
+    if trimmed.is_empty() {
+        return format!("im_{ts}_{suffix}.bin");
+    }
+    let (raw_stem, raw_ext) = match trimmed.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+        _ => (trimmed, None),
     };
+    let stem: String = raw_stem
+        .trim_end_matches('.')
+        .chars()
+        .take(MAX_STEM_CHARS)
+        .collect();
+    let ext: Option<String> = raw_ext
+        .map(|ext| ext.chars().take(MAX_EXT_CHARS).collect::<String>())
+        .filter(|ext| !ext.is_empty());
+    match (stem.is_empty(), ext) {
+        (true, Some(ext)) => format!("im_{ts}_{suffix}.{ext}"),
+        (true, None) => format!("im_{ts}_{suffix}.bin"),
+        (false, Some(ext)) => format!("{ts}_{suffix}_{stem}.{ext}"),
+        (false, None) => format!("{ts}_{suffix}_{stem}"),
+    }
+}
+
+/// Save inbound media bytes cleanly inside `<bot_home>/inbox/im/<sanitized_name>`.
+pub async fn save_inbox_media(
+    inbox_dir: &Path,
+    preferred_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    tokio::fs::create_dir_all(inbox_dir)
+        .await
+        .map_err(|e| format!("create im inbox dir: {e}"))?;
+    let file_name = sanitize_inbox_filename(preferred_name);
     let dest = inbox_dir.join(file_name);
-    std::fs::write(&dest, bytes).map_err(|e| format!("write im attachment: {e}"))?;
+    tokio::fs::write(&dest, bytes)
+        .await
+        .map_err(|e| format!("write im attachment: {e}"))?;
     Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn save_inbox_media_caps_long_names_and_avoids_same_ms_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_name = format!("{}.{}", "a".repeat(300), "x".repeat(40));
+        let first = save_inbox_media(dir.path(), &long_name, b"one")
+            .await
+            .unwrap();
+        let second = save_inbox_media(dir.path(), &long_name, b"two")
+            .await
+            .unwrap();
+        assert_ne!(first, second);
+        for (path, expected) in [(&first, b"one".as_slice()), (&second, b"two".as_slice())] {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(name.len() < 200, "filename too long: {name}");
+            assert!(name.ends_with(&format!(".{}", "x".repeat(16))));
+            assert_eq!(tokio::fs::read(path).await.unwrap(), expected);
+        }
+    }
 }
 
 #[cfg(test)]

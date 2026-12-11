@@ -10,7 +10,7 @@ import {
 import { Button, IconButton } from '../../components/Button'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
-import { Toggle } from '../components'
+import { Toggle } from '../public/controls'
 import { ImChannelModal } from './ImChannelModal'
 import { ImPlatformBadge, ImPlatformGlyph } from './ImPlatformIcon'
 import {

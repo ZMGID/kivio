@@ -67,7 +67,9 @@ function readImessageService(options?: ImPlatformOptions) {
 }
 
 function normalizeNumber(value: string | number | undefined, { min, max, defaultValue }: typeof T2I_THRESHOLD) {
-  const number = value === '' ? defaultValue : Number(value)
+  const number = value === undefined || (typeof value === 'string' && value.trim() === '')
+    ? defaultValue
+    : Number(value)
   return Number.isFinite(number) ? Math.min(max, Math.max(min, Math.trunc(number))) : defaultValue
 }
 

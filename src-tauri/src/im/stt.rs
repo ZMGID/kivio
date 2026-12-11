@@ -111,7 +111,13 @@ pub(super) async fn append_transcripts(
 }
 
 async fn convert_to_wav(input: &Path, input_format: &str) -> Option<(tempfile::TempDir, PathBuf)> {
-    let dir = tempfile::tempdir().ok()?;
+    let dir = match tempfile::tempdir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("[im/stt] failed to create temp dir for ffmpeg conversion: {err}");
+            return None;
+        }
+    };
     let output = dir.path().join("voice.wav");
     let mut command = tokio::process::Command::new("ffmpeg");
     command
@@ -140,12 +146,21 @@ async fn convert_to_wav(input: &Path, input_format: &str) -> Option<(tempfile::T
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    tokio::time::timeout(CONVERSION_TIMEOUT, command.status())
-        .await
-        .ok()?
-        .ok()?
-        .success()
-        .then_some((dir, output))
+    match tokio::time::timeout(CONVERSION_TIMEOUT, command.status()).await {
+        Ok(Ok(status)) if status.success() => Some((dir, output)),
+        Ok(Ok(status)) => {
+            eprintln!("[im/stt] ffmpeg {input_format} conversion exited with {status}");
+            None
+        }
+        Ok(Err(err)) => {
+            eprintln!("[im/stt] failed to invoke ffmpeg for {input_format}: {err}");
+            None
+        }
+        Err(_) => {
+            eprintln!("[im/stt] ffmpeg {input_format} conversion timed out");
+            None
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -166,14 +181,23 @@ async fn transcribe(
         Some("opus") => convert_to_wav(source, "ogg").await,
         _ => None,
     };
-    let bytes = read_local_media(
+    let bytes = match read_local_media(
         converted
             .as_ref()
             .map_or(source, |(_, path)| path.as_path()),
         IM_MAX_ATTACHMENT_BYTES,
     )
     .await
-    .ok()?;
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!(
+                "[im/stt] failed to read audio attachment {}: {err}",
+                attachment.file_name
+            );
+            return None;
+        }
+    };
     let (name, mime) = if converted.is_some() {
         ("voice.wav", "audio/wav")
     } else {
@@ -185,11 +209,29 @@ async fn transcribe(
                 .unwrap_or("application/octet-stream"),
         )
     };
-    let part = multipart::Part::bytes(bytes)
+    let effective_mime = if multipart::Part::bytes(Vec::new()).mime_str(mime).is_ok() {
+        mime
+    } else {
+        eprintln!(
+            "[im/stt] invalid mime for {}, falling back to application/octet-stream",
+            attachment.file_name
+        );
+        "application/octet-stream"
+    };
+    let part = match multipart::Part::bytes(bytes)
         .file_name(name.to_owned())
-        .mime_str(mime)
-        .ok()?;
-    let response = http
+        .mime_str(effective_mime)
+    {
+        Ok(part) => part,
+        Err(err) => {
+            eprintln!(
+                "[im/stt] failed to prepare multipart upload for {}: {err}",
+                attachment.file_name
+            );
+            return None;
+        }
+    };
+    let response = match http
         .post(url.clone())
         .bearer_auth(key)
         .timeout(REQUEST_TIMEOUT)
@@ -200,10 +242,38 @@ async fn transcribe(
         )
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let transcript = response.json::<Transcription>().await.ok()?.text;
+    {
+        Ok(resp) => match resp.error_for_status() {
+            Ok(ok) => ok,
+            Err(err) => {
+                eprintln!(
+                    "[im/stt] transcription request rejected for {}: {}",
+                    attachment.file_name,
+                    err.without_url()
+                );
+                return None;
+            }
+        },
+        Err(err) => {
+            eprintln!(
+                "[im/stt] transcription request failed for {}: {}",
+                attachment.file_name,
+                err.without_url()
+            );
+            return None;
+        }
+    };
+    let transcript = match response.json::<Transcription>().await {
+        Ok(body) => body.text,
+        Err(err) => {
+            eprintln!(
+                "[im/stt] failed to parse transcription response for {}: {}",
+                attachment.file_name,
+                err.without_url()
+            );
+            return None;
+        }
+    };
     let transcript = transcript.trim();
     (!transcript.is_empty()).then(|| transcript.to_owned())
 }
@@ -448,5 +518,39 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(std::fs::read(&voice.local_path).unwrap(), b"wave-data");
+    }
+
+    #[tokio::test]
+    async fn invalid_mime_falls_back_to_octet_stream_for_transcription() {
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let server = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(move |body: Bytes| {
+                let tx = tx.clone();
+                async move {
+                    tx.send(String::from_utf8_lossy(&body).into_owned()).unwrap();
+                    Json(json!({"text": "fallback ok"}))
+                }
+            }),
+        );
+        let url = super::super::adapters::mock_http(server)
+            .await
+            .join("v1/")
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path(), vec![provider(&url)]);
+        let voice = attachment(dir.path(), "voice.wav", Some("not a valid/mime\r\n"));
+        std::fs::write(&voice.local_path, b"wave-data").unwrap();
+        let mut text = String::new();
+        append_transcripts(
+            &state,
+            &ImPlatformOptions::default(),
+            std::slice::from_ref(&voice),
+            &mut text,
+        )
+        .await;
+        assert_eq!(text, "[语音转写] fallback ok");
+        let body = requests.try_recv().unwrap();
+        assert!(body.contains("Content-Type: application/octet-stream"));
     }
 }

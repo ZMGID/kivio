@@ -25,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    read_response_bytes_limited, save_inbox_media, ws::backoff_delay, AdapterEvent, BoxFuture,
-    ChannelRuntimeContext, ImOutboundClient, IM_MAX_ATTACHMENT_BYTES,
+    platform_https_url, read_response_bytes_limited, save_inbox_media, ws::backoff_delay,
+    AdapterEvent, BoxFuture, ChannelRuntimeContext, ImOutboundClient, IM_MAX_ATTACHMENT_BYTES,
 };
 use crate::im::format::{markdown_to_plain_text, render_qr_svg, split_markdown_chunks};
 use crate::im::types::{
@@ -399,8 +399,8 @@ impl ImOutboundClient for WechatOutbound {
                 .ok_or("无效的微信附件 AES 密钥")?;
             let query = url::form_urlencoded::byte_serialize(pending.url_or_key.as_bytes())
                 .collect::<String>();
-            let resp = self
-                .http
+            let cdn_http = self.cdn_http.as_ref().map_err(Clone::clone)?;
+            let resp = cdn_http
                 .get(format!(
                     "{ILINK_CDN_BASE}/download?encrypted_query_param={query}"
                 ))
@@ -413,7 +413,7 @@ impl ImOutboundClient for WechatOutbound {
             }
             let encrypted = read_response_bytes_limited(resp, IM_MAX_ATTACHMENT_BYTES).await?;
             let plaintext = decrypt_aes_128_ecb_pkcs7(&encrypted, &key)?;
-            let saved = save_inbox_media(inbox_dir, &pending.file_name, &plaintext)?;
+            let saved = save_inbox_media(inbox_dir, &pending.file_name, &plaintext).await?;
             Ok(Some(ImInboundAttachment {
                 file_name: pending.file_name.clone(),
                 local_path: saved.to_string_lossy().into_owned(),
@@ -858,17 +858,18 @@ fn nonempty_string(value: &Value) -> Option<&str> {
     value.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn is_trusted_wechat_cdn_host(host: &str) -> bool {
+    [".weixin.qq.com", ".wechat.com", ".qpic.cn"]
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+}
+
 fn wechat_upload_url(upload: &Value, filekey: &str) -> Result<reqwest::Url, String> {
     if let Some(full_url) = nonempty_string(&upload["upload_full_url"]) {
         let invalid = "无效的微信 CDN HTTPS 上传地址";
-        let url = reqwest::Url::parse(full_url).map_err(|_| invalid)?;
-        if url.scheme() != "https"
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(invalid.into());
-        }
+        let url = platform_https_url(full_url)
+            .filter(|url| url.host_str().is_some_and(is_trusted_wechat_cdn_host))
+            .ok_or(invalid)?;
         return Ok(url);
     }
     let param = nonempty_string(&upload["upload_param"]).ok_or("微信 iLink 未返回附件上传地址")?;
@@ -1328,7 +1329,7 @@ mod tests {
         .unwrap();
         let (api_requests, mut api) = mpsc::unbounded_channel();
         let (cdn_requests, mut cdn) = mpsc::unbounded_channel();
-        let full_url = format!("{base_url}/signed-upload");
+        let full_url = format!("https://{cdn_host}/signed-upload");
         let upload_param = "+abc/=&";
         let api_handler = post(
             move |OriginalUri(uri): OriginalUri, headers: HeaderMap, Json(body): Json<Value>| {
@@ -1634,5 +1635,33 @@ mod tests {
         assert_eq!(cache.get("user0").as_deref(), Some("refreshed"));
         assert_eq!(cache.get("user511").as_deref(), Some("original"));
         assert_eq!(cache.get("new-user").as_deref(), Some("new-token"));
+    }
+
+    #[test]
+    fn wechat_upload_url_enforces_trusted_https_cdn_hosts() {
+        for trusted in [
+            "https://novac2c.cdn.weixin.qq.com/c2c/upload?sig=1",
+            "https://media.wechat.com/upload",
+            "https://upload.qpic.cn/put",
+            "https://res.wechat.com/upload",
+        ] {
+            let url = wechat_upload_url(&json!({"upload_full_url": trusted}), "key").unwrap();
+            assert_eq!(url.as_str(), trusted);
+        }
+        for untrusted in [
+            "http://novac2c.cdn.weixin.qq.com/upload",
+            "https://127.0.0.1/upload",
+            "https://[::1]/upload",
+            "https://localhost/upload",
+            "https://evil.example/upload",
+            "https://evilweixin.qq.com/upload",
+            "https://novac2c.cdn.weixin.qq.com:8443/upload",
+            "https://user@novac2c.cdn.weixin.qq.com/upload",
+        ] {
+            assert!(
+                wechat_upload_url(&json!({"upload_full_url": untrusted}), "key").is_err(),
+                "accepted {untrusted}"
+            );
+        }
     }
 }
