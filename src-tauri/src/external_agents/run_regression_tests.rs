@@ -754,6 +754,21 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
                     "schedule"
                 );
                 if antigravity {
+                    for name in [
+                        "pull_request_read",
+                        "pull_request_list",
+                        "list_thread_pull_requests",
+                        "watch_pull_request",
+                        "unwatch_pull_request",
+                        "ci_logs",
+                        "ci_rerun",
+                    ] {
+                        let found =
+                            mcp_successful(&client, &lease, "tool_search", json!({"query": name}))
+                                .await;
+                        assert_eq!(found["tools"][0]["name"], name);
+                        assert!(found["tools"][0]["inputSchema"].is_object());
+                    }
                     let delegate = response["result"]["tools"]
                         .as_array()
                         .unwrap()
@@ -2204,7 +2219,7 @@ fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
                     def.id
                 );
                 let task = json!({"agent":"kimi","task":"approved cross-runtime fixture","request_id":"native-scope"});
-                for entry in &entries {
+                for entry in entries {
                     assert_eq!(
                         entry["requires_confirmation"], false,
                         "source {} target {} should auto-approve",
