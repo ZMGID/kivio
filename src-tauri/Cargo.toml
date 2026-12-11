@@ -95,7 +95,7 @@ tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 aes = "0.8"
 aes-gcm = "0.10"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
-tokio = { version = "1", features = ["time", "process", "io-std", "io-util", "net", "sync", "rt-multi-thread", "macros", "fs"] }
+tokio = { version = "1", features = ["time", "process", "io-std", "io-util", "net", "sync", "rt-multi-thread", "macros", "fs", "signal"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 quick-xml = { version = "0.41", features = ["serialize"] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
@@ -157,6 +157,11 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "
 croner = "4"
 jsonschema = { version = "0.60.2", default-features = false }
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
+bytes = "1"
+form_urlencoded = "1"
+http-body-util = "0.1"
+tower-service = "0.3"
 
 # macOS 平台特有依赖（系统 API 调用）
 [target.'cfg(target_os = "macos")'.dependencies]

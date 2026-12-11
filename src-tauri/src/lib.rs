@@ -24,6 +24,7 @@ pub mod fonts;
 mod html_preview;
 mod html_render;
 pub mod im;
+pub mod kivio_link;
 pub mod lens;
 pub mod lens_commands;
 #[cfg(any(target_os = "macos", test))]
@@ -140,12 +141,7 @@ fn app_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
 
-/// 应用入口函数
-/// 初始化 Tauri Builder，加载插件，配置窗口事件处理，设置全局状态、热键和托盘
-pub fn run() {
-    // Agent runs await IPC → reply → session → loop in one task; tools run in their own tasks.
-    // 8 MiB is reserved headroom, not committed memory. Debug builds accept a smaller value so the
-    // stack regression can prove the structure on the 2 MiB default instead of relying on headroom.
+fn ensure_async_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
         let stack = cfg!(debug_assertions)
             .then(|| std::env::var("KIVIO_WORKER_STACK_BYTES").ok()?.parse().ok())
@@ -158,6 +154,13 @@ pub fn run() {
             .expect("failed to build the async runtime")
     });
     tauri::async_runtime::set(RUNTIME.handle().clone());
+    &RUNTIME
+}
+
+/// 应用入口函数
+/// 初始化 Tauri Builder，加载插件，配置窗口事件处理，设置全局状态、热键和托盘
+pub fn run() {
+    let _ = ensure_async_runtime();
     let context = app_context();
     assert_eq!(
         context.config().identifier,
@@ -317,8 +320,31 @@ pub fn run() {
             _ => {}
         })
         .setup(|app| {
-            backup::recover_at_startup(&app.path().app_data_dir()?)
-                .map_err(std::io::Error::other)?;
+            let app_data_dir = app.path().app_data_dir()?;
+            let (desktop_ownership_guard, reused_daemon_bootstrap) =
+                match kivio_link::ownership::ServerOwnershipGuard::acquire(&app_data_dir) {
+                    Ok(guard) => (Some(guard), None),
+                    Err(kivio_link::ownership::OwnershipError::AlreadyOwned { .. }) => {
+                        match tauri::async_runtime::block_on(
+                            kivio_link::ownership::probe_reusable_local_daemon(&app_data_dir),
+                        ) {
+                            Some(reused) => (None, Some(reused)),
+                            None => {
+                                return Err(std::io::Error::other(format!(
+                                    "A Kivio server already owns {}. Stop that server before launching another owner.",
+                                    app_data_dir.display()
+                                ))
+                                .into());
+                            }
+                        }
+                    }
+                    Err(err) => return Err(std::io::Error::other(err.to_string()).into()),
+                };
+            let reusing_local_daemon = reused_daemon_bootstrap.is_some();
+
+            if !reusing_local_daemon {
+                backup::recover_at_startup(&app_data_dir).map_err(std::io::Error::other)?;
+            }
             extensions::resume(app.handle().clone());
             let launched_from_autostart = std::env::args().any(|arg| arg == AUTOSTART_ARG);
 
@@ -339,16 +365,13 @@ pub fn run() {
                 }
             }
 
-            // 清理上次崩溃 / 强杀 / 旧版本遗留的截图 PNG（24h 之前的，避免误删并发实例的活文件）
-            // These legacy temp prefixes are shared with installed production builds.
-            // A Dev startup must not clean up another installation's files.
-            if !app_data::is_dev() {
-                cleanup_orphan_temp_files();
-                cleanup_stale_sandbox_exports();
+            if !reusing_local_daemon {
+                if !app_data::is_dev() {
+                    cleanup_orphan_temp_files();
+                    cleanup_stale_sandbox_exports();
+                }
+                chat::gc::sweep_conversation_side_artifacts(app.handle());
             }
-            // 会话副产物：空/孤儿工作区目录、已删会话残留的附件目录。只碰 Kivio 自己造的
-            // `conv_*` 目录，非空的孤儿工作区只报数不删（里面是用户产物）。
-            chat::gc::sweep_conversation_side_artifacts(app.handle());
 
             // 周期性回收闲置的持久外部 CLI **进程**（10 分钟无活动即丢弃 → actor 关闭子进程）。
             // 原生会话 id 仍落在 disk 上，下一轮（或重新打开这条对话）必须 resume，不是开新会话。
@@ -424,9 +447,16 @@ pub fn run() {
                     .map_err(|err| format!("app_data_dir unavailable: {err}"))?
                     .join("im"),
             )?);
-            app.manage(std::sync::Arc::new(remote_web::RemoteWebGateway::load(
+            let gateway = std::sync::Arc::new(remote_web::RemoteWebGateway::load(
                 app.path().app_data_dir()?.join("remote_web"),
-            )?));
+            )?);
+            if let Some(guard) = desktop_ownership_guard {
+                gateway.attach_ownership_guard(guard, "desktop");
+            }
+            if let Some(reused) = reused_daemon_bootstrap {
+                gateway.set_reused_daemon(reused);
+            }
+            app.manage(gateway);
             app.manage(chat::media_station::MediaStation::default());
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
@@ -442,7 +472,9 @@ pub fn run() {
             // setup 返回前完成草稿恢复，确保 UI run 不与日志恢复/删除并发。
             // 必须放在 ConversationRepository manage 之后：恢复路径要取仓库状态，
             // 曾在 manage 之前 spawn，有草稿残留且调度赶巧时直接 state() panic、启动即崩。
-            {
+            if reusing_local_daemon {
+                app.manage(chat::draft_journal::RecoveryFailures::default());
+            } else {
                 let handle = app.handle().clone();
                 // Recovery only awaits filesystem/repository work, never the UI event loop.
                 let failures = tauri::async_runtime::block_on(
@@ -476,16 +508,21 @@ pub fn run() {
             if let Err(err) = desktop_pet::initialize(&app.handle()) {
                 eprintln!("Failed to initialize desktop pet: {err}");
             }
-            crate::automation::spawn_scheduler(app.handle().clone());
-            crate::scheduled_tasks::spawn_scheduler(app.handle().clone());
-            crate::bots::tidy_up::spawn_scheduler(app.handle().clone());
-            if let Some(queue) = app.try_state::<chat::orchestration_queue::OrchestrationQueue>() {
-                queue.resume(app.handle());
-                app.state::<app_mcp::KivioServer>().resume_developer(app.handle());
+            if !reusing_local_daemon {
+                crate::automation::spawn_scheduler(app.handle().clone());
+                crate::scheduled_tasks::spawn_scheduler(app.handle().clone());
+                crate::bots::tidy_up::spawn_scheduler(app.handle().clone());
+                if let Some(queue) =
+                    app.try_state::<chat::orchestration_queue::OrchestrationQueue>()
+                {
+                    queue.resume(app.handle());
+                    app.state::<app_mcp::KivioServer>()
+                        .resume_developer(app.handle());
+                }
+                crate::bots::peer::spawn_delivery_worker(app.handle().clone());
+                crate::im::start_all(app.handle());
+                crate::remote_web::install(app.handle());
             }
-            crate::bots::peer::spawn_delivery_worker(app.handle().clone());
-            crate::im::start_all(app.handle());
-            crate::remote_web::install(app.handle());
             if let Err(err) = setup_tray(&app.handle()) {
                 eprintln!("Failed to setup tray: {err}");
             }
@@ -557,27 +594,13 @@ pub fn run() {
             // enables/tests a server. Tray startup must not launch tool processes.
 
             // 手动启动默认打开聊天窗口；自启 / 「启动后最小化到托盘」则只留托盘常驻。
+            // Remote Web / Kivio Link 已彻底消除隐藏 WebView 依赖，无需预建 #remote-standby 窗口。
             if !skip_chat_on_launch {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     if let Err(err) = open_chat_window(&app_handle) {
                         eprintln!("Failed to open chat on launch: {err}");
-                    }
-                });
-            } else if app
-                .try_state::<std::sync::Arc<remote_web::RemoteWebGateway>>()
-                .is_some_and(|gateway| gateway.should_auto_start())
-            {
-                // 远程网页网关自启时预建隐藏的 chat 窗口（#remote-standby 不触发前端自动 show），
-                // 确保无前台窗口时远端 RPC 正常派发且不破坏「启动后最小化到托盘」。
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    if let Err(err) =
-                        windows::ensure_chat_window_with_hash(&app_handle, "remote-standby")
-                    {
-                        eprintln!("Failed to prepare hidden chat window for Remote Web: {err}");
                     }
                 });
             }
@@ -1069,6 +1092,21 @@ pub fn run() {
             remote_web::commands::remote_web_reveal_master_token,
             remote_web::commands::remote_web_revoke_session,
             remote_web::commands::remote_web_reset_master_token,
+            kivio_link::commands::kivio_client_store_read,
+            kivio_link::commands::kivio_client_store_write,
+            kivio_link::commands::kivio_primary_local_info,
+            kivio_link::commands::kivio_link_host_snapshot,
+            kivio_link::commands::kivio_link_host_update,
+            kivio_link::commands::kivio_link_approve_device,
+            kivio_link::commands::kivio_link_revoke_device,
+            kivio_link::commands::kivio_ssh_environments_list,
+            kivio_link::commands::kivio_ssh_environment_connect,
+            kivio_link::commands::kivio_ssh_environment_disconnect,
+            kivio_link::commands::kivio_preview_tunnels_list,
+            kivio_link::commands::kivio_preview_tunnel_open,
+            kivio_link::commands::kivio_preview_tunnel_close,
+            kivio_link::commands::host_resources_snapshot,
+            kivio_link::commands::remote_sign_asset_url,
         ];
             handler(invoke)
         })
@@ -1190,4 +1228,289 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+/// Runs `kivio up` in pure headless daemon mode (zero GUI windows, zero tray, zero hotkeys).
+pub fn run_headless_daemon(opts: kivio_link::cli::UpOptions) -> std::process::ExitCode {
+    use std::process::ExitCode;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let _ = ensure_async_runtime();
+    let (data_dir, ownership_guard, remote_cfg) = match kivio_link::cli::prepare_headless_up(&opts) {
+        Ok(prepared) => prepared,
+        Err((code, err)) => {
+            eprintln!("Error: {err}");
+            return code;
+        }
+    };
+    app_data::set_app_data_dir_override(data_dir.clone());
+
+    #[cfg(target_os = "macos")]
+    path_env::enrich_path_macos();
+    #[cfg(target_os = "windows")]
+    path_env::enrich_path_windows();
+    path_env::ensure_utf8_locale();
+
+    let mut context = app_context();
+    context.config_mut().app.app_directories_override =
+        Some(tauri::utils::config::AppDirectoriesOverride::Root(data_dir.clone()));
+
+    static EXIT_STATUS: AtomicU8 = AtomicU8::new(0);
+    EXIT_STATUS.store(0, Ordering::Release);
+
+    let mut guard_slot = Some(ownership_guard);
+    let opts_for_setup = opts.clone();
+
+    let built = tauri::Builder::default()
+        .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(tauri_plugin_shell::init())
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            let _ = app
+                .handle()
+                .set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let app_data_dir = app.path().app_data_dir()?;
+            backup::recover_at_startup(&app_data_dir).map_err(std::io::Error::other)?;
+            extensions::resume(app.handle().clone());
+            chat::gc::sweep_conversation_side_artifacts(app.handle());
+
+            {
+                let sweeper = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                        let Some(state) = sweeper.try_state::<AppState>() else {
+                            continue;
+                        };
+                        state.external_live_sessions().sweep_default_idle();
+                    }
+                });
+            }
+
+            let settings = load_settings(app.handle());
+            network_proxy::install(&settings.network_proxy);
+            external_agents::overrides::sync_from_settings(&settings);
+            let _ = chat::storage::sync_builtin_assistants(app.handle());
+
+            let usage_dir = usage::usage_dir(app.handle())
+                .unwrap_or_else(|_| app_data_dir.join("usage"));
+            let offline_models =
+                offline_models::OfflineModelManager::new(app.handle(), shared_http_client());
+            app.manage(AppState::base(
+                settings,
+                usage_dir,
+                shared_http_client(),
+                #[cfg(target_os = "macos")]
+                macos_ocr::MacOcrClient::new(app.handle()),
+                offline_models.clone(),
+                rapidocr::RapidOcrClient::new(offline_models),
+            ));
+            app.manage(chat::repository::ConversationRepository::default());
+            usage::start_price_refresh(app.handle().clone());
+            app.manage(scheduled_tasks::ScheduledTasks::load(
+                app_data_dir.join("scheduled_tasks"),
+            )?);
+            app.manage(bots::Bots::load(app_data_dir.join("bots"))?);
+            app.manage(im::ImGateway::load(app_data_dir.join("im"))?);
+
+            let gateway = std::sync::Arc::new(remote_web::RemoteWebGateway::load(
+                app_data_dir.join("remote_web"),
+            )?);
+            if let Some(guard) = guard_slot.take() {
+                gateway.attach_ownership_guard(guard, "headless");
+            }
+            app.manage(std::sync::Arc::clone(&gateway));
+            app.manage(chat::media_station::MediaStation::default());
+            app.manage(connectors::OAuthFlows::default());
+            app.manage(voice_codex::VoiceCodexService::default());
+            app.manage(app_mcp::KivioServer::default());
+            if let Ok(queue) =
+                chat::orchestration_queue::OrchestrationQueue::load(&app_data_dir.join("orchestration"))
+            {
+                app.manage(queue);
+            }
+
+            {
+                let handle = app.handle().clone();
+                let failures = tauri::async_runtime::block_on(
+                    chat::draft_journal::recover_orphan_drafts(&handle),
+                )
+                .map_err(std::io::Error::other)?;
+                app.manage(failures);
+                tauri::async_runtime::spawn(async move {
+                    let _ = chat::goal::pause_unfinished_after_restart(&handle).await;
+                });
+            }
+
+            app.manage(std::sync::Arc::new(dock::watch::WorkspaceWatchService::new(
+                app.handle().clone(),
+            )));
+            app.manage(std::sync::Arc::new(dock::terminal::TerminalService::new(
+                app.handle().clone(),
+            )));
+
+            crate::chat::sub_agent::delivery::install(app.handle());
+            crate::automation::spawn_scheduler(app.handle().clone());
+            crate::scheduled_tasks::spawn_scheduler(app.handle().clone());
+            crate::bots::tidy_up::spawn_scheduler(app.handle().clone());
+            if let Some(queue) = app.try_state::<chat::orchestration_queue::OrchestrationQueue>() {
+                queue.resume(app.handle());
+                app.state::<app_mcp::KivioServer>()
+                    .resume_developer(app.handle());
+            }
+            crate::bots::peer::spawn_delivery_worker(app.handle().clone());
+            crate::im::start_all(app.handle());
+
+            // Bind headless HTTP/WS listener synchronously before returning from setup so startup failures surface cleanly.
+            let handle = app.handle().clone();
+            let bound = tauri::async_runtime::block_on(
+                gateway.start_with_override_config(&handle, remote_cfg),
+            )
+            .map_err(std::io::Error::other)?;
+
+            let env_id = gateway
+                .kivio_link()
+                .descriptor_service()
+                .environment_id()
+                .to_owned();
+            println!(
+                "Kivio Headless Server v{} running\n  Environment ID: {}\n  Data Dir:       {}\n  HTTP Endpoint:  http://{}\n  WS Endpoint:    ws://{}/ws/v1",
+                env!("CARGO_PKG_VERSION"),
+                env_id,
+                app_data_dir.display(),
+                bound,
+                bound,
+            );
+
+            if opts_for_setup.link
+                || opts_for_setup.cloud_token.is_some()
+                || opts_for_setup.for_email.is_some()
+                || opts_for_setup.label.is_some()
+            {
+                let connector = std::sync::Arc::clone(gateway.kivio_link().connector());
+                let update = kivio_link::tunnel::KivioLinkHostUpdateInput {
+                    enabled: Some(true),
+                    relay_url: opts_for_setup
+                        .relay_url
+                        .or_else(|| std::env::var("KIVIO_LINK_URL").ok()),
+                    label: opts_for_setup.label,
+                    require_connect_device_approval: None,
+                    hold_webhooks_while_offline: None,
+                    notifications_enabled: None,
+                    cloud_token: opts_for_setup
+                        .cloud_token
+                        .or_else(|| std::env::var("KIVIO_LINK_TOKEN").ok()),
+                    for_email: opts_for_setup.for_email,
+                    unlink: None,
+                };
+                tauri::async_runtime::spawn(async move {
+                    match connector.update_host_config(update).await {
+                        Ok(snap) => {
+                            if let Some(pending) = snap.pending_host_request {
+                                println!(
+                                    "Kivio Link waiting for approval ({}): verification code {}",
+                                    pending.email, pending.verification_code
+                                );
+                            } else if snap.linked {
+                                println!("Kivio Link active ({})", snap.relay_url);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Kivio Link setup warning: {err}");
+                        }
+                    }
+                });
+            }
+
+            // Signal handler for clean headless daemon shutdown.
+            let sig_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                #[cfg(unix)]
+                {
+                    let mut sigterm =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .ok();
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = async {
+                            match sigterm.as_mut() {
+                                Some(s) => { s.recv().await; }
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                sig_handle.exit(0);
+            });
+
+            Ok(())
+        })
+        .build(context);
+
+    let app = match built {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("Headless startup failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
+            if code.is_none() {
+                api.prevent_exit();
+                return;
+            }
+            if let Some(c) = code {
+                if c != 0 {
+                    EXIT_STATUS.store((c.clamp(1, 255)) as u8, Ordering::Release);
+                }
+            }
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                let _ = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(Duration::from_secs(3), state.mcp_disconnect_all()).await
+                });
+                let _ = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        state.external_live_sessions().close_all(),
+                    )
+                    .await
+                });
+                tauri::async_runtime::block_on(state.lsp.shutdown());
+                let _ = state.background_commands_handle().kill_all();
+            }
+            let cancelled = crate::automation::cancel_all_runs(app_handle);
+            if cancelled > 0 {
+                let _ = tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        crate::automation::wait_runs_finished(app_handle),
+                    )
+                    .await
+                });
+            }
+            if let Some(mcp_srv) = app_handle.try_state::<app_mcp::KivioServer>() {
+                mcp_srv.shutdown();
+            }
+            crate::plugins::stop_all_previews();
+        }
+        tauri::RunEvent::Exit => {
+            crate::im::shutdown(app_handle);
+            crate::remote_web::shutdown(app_handle);
+        }
+        _ => {}
+    });
+
+    let code = EXIT_STATUS.load(Ordering::Acquire);
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(code)
+    }
 }

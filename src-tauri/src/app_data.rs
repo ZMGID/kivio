@@ -40,6 +40,13 @@ pub fn oauth_service() -> &'static str {
     }
 }
 
+static APP_DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Sets a process-wide application data directory override for headless `kivio up --data-dir`.
+pub fn set_app_data_dir_override(path: PathBuf) {
+    let _ = APP_DATA_DIR_OVERRIDE.set(path);
+}
+
 /// 与 Tauri `app_data_dir` = `dirs::data_dir()/<identifier>` 完全一致:
 ///   Windows: `%APPDATA%\com.zmair.kivio`(Roaming,无 `\data` 子目录)
 ///   macOS:   `~/Library/Application Support/com.zmair.kivio`
@@ -49,6 +56,12 @@ pub fn oauth_service() -> &'static str {
 /// 后者在 Windows 会多追加一层 `\data`,导致读到错误路径。
 /// 无法确定 home/data 目录时返回 `None`。
 pub fn app_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = APP_DATA_DIR_OVERRIDE.get() {
+        return Some(dir.clone());
+    }
+    if let Some(raw) = std::env::var_os("KIVIO_DATA_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(raw));
+    }
     directories::BaseDirs::new().map(|base| base.data_dir().join(APP_IDENTIFIER))
 }
 

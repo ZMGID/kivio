@@ -483,6 +483,12 @@ pub(crate) async fn install_update_and_quit(app: AppHandle, path: String) -> Res
         let _ = Command::new("xattr")
             .args(["-rd", "com.apple.quarantine", &target.to_string_lossy()])
             .status();
+        {
+            use tauri::Manager;
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                let _ = crate::kivio_link::tunnel::write_update_restart_marker(&data_dir);
+            }
+        }
         // open -n 强制开新实例
         let _ = Command::new("open")
             .args(["-n", &target.to_string_lossy()])
@@ -495,6 +501,12 @@ pub(crate) async fn install_update_and_quit(app: AppHandle, path: String) -> Res
 
     #[cfg(target_os = "windows")]
     {
+        {
+            use tauri::Manager;
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                let _ = crate::kivio_link::tunnel::write_update_restart_marker(&data_dir);
+            }
+        }
         install_windows_update(&app, path).await?;
         _install_slot.forget();
         app.exit(0);
