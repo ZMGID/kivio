@@ -1265,12 +1265,39 @@ pub(crate) async fn kivio_peer_settings(
                     }
                     None => handoff_svc.store().label(),
                 };
+                let mut resolved_urls = urls.unwrap_or_default();
+                if resolved_urls.is_empty() {
+                    if let Some(gw) =
+                        app.try_state::<Arc<crate::remote_web::RemoteWebGateway>>()
+                    {
+                        if let Some(ep) = gw.kivio_link().connector().snapshot().endpoint {
+                            if !ep.http_base_url.trim().is_empty() {
+                                resolved_urls.push(ep.http_base_url);
+                            }
+                        }
+                        let snap = gw.snapshot(chrono::Utc::now());
+                        if snap.running {
+                            if snap.config.bind_mode
+                                == crate::remote_web::types::RemoteWebBindMode::Lan
+                            {
+                                for u in snap.network.lan_urls {
+                                    if !resolved_urls.contains(&u) {
+                                        resolved_urls.push(u);
+                                    }
+                                }
+                            }
+                            if !resolved_urls.contains(&snap.network.local_url) {
+                                resolved_urls.push(snap.network.local_url);
+                            }
+                        }
+                    }
+                }
                 let inv = handoff_svc.store().create_invite(
                     access.unwrap_or_default(),
                     thread,
                     anchor_name,
                     repeatable_task,
-                    urls.unwrap_or_default(),
+                    resolved_urls,
                 )?;
                 return Ok(json!({
                     "id": inv.invite_id,

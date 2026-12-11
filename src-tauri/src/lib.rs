@@ -158,6 +158,107 @@ fn ensure_async_runtime() -> &'static tokio::runtime::Runtime {
     &RUNTIME
 }
 
+fn wire_peer_handoff_into_gateway(
+    app: &tauri::AppHandle,
+    gateway: &std::sync::Arc<remote_web::RemoteWebGateway>,
+) {
+    let svc = match peer_handoff::PeerHandoffService::load_for_app(app) {
+        Ok(svc) => svc,
+        Err(error) => {
+            eprintln!("Failed to initialize peer handoff service: {error}");
+            return;
+        }
+    };
+
+    let gw_for_pairing = std::sync::Arc::clone(gateway);
+    svc.set_client_pairing_issuer(std::sync::Arc::new(move |_client_label, scopes| {
+        let now = chrono::Utc::now();
+        let snap = gw_for_pairing.snapshot(now);
+        let base = if snap.config.bind_mode == remote_web::types::RemoteWebBindMode::Lan {
+            snap.network
+                .lan_urls
+                .into_iter()
+                .next()
+                .unwrap_or(snap.network.local_url)
+        } else {
+            snap.network.local_url
+        };
+        let scope_vec = (!scopes.is_empty()).then(|| scopes.to_vec());
+        let issued = gw_for_pairing
+            .kivio_link()
+            .auth()
+            .issue_pairing_credential(&base, None, scope_vec, now)?;
+        Ok(peer_handoff::IssuedClientPairingCredential {
+            credential: issued.code,
+            expires_at: peer_handoff::format_rfc3339_ms(issued.expires_at),
+            pairing_url: Some(issued.pairing_url),
+        })
+    }));
+
+    gateway.set_peer_router(peer_handoff::peer_v1_root_router(std::sync::Arc::clone(&svc)));
+
+    gateway.set_extension_rpc_handler(std::sync::Arc::new(|app, cmd, args| match cmd {
+        "kivio_peer_settings" => {
+            let app_clone = app.clone();
+            let action_val = args
+                .get("action")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| args.clone());
+            Some(Box::pin(async move {
+                let parsed: app_mcp::peers::SettingsAction = serde_json::from_value(action_val)
+                    .map_err(|e| format!("invalid kivio_peer_settings action: {e}"))?;
+                app_mcp::peers::kivio_peer_settings(app_clone, parsed).await
+            }))
+        }
+        "kivio_peer_client_pairing" => {
+            let app_clone = app.clone();
+            let input_val = args
+                .get("input")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| args.clone());
+            Some(Box::pin(async move {
+                let parsed: peer_handoff::PeerClientPairingInput = serde_json::from_value(input_val)
+                    .map_err(|e| format!("invalid kivio_peer_client_pairing input: {e}"))?;
+                let res = peer_handoff::kivio_peer_client_pairing(app_clone, parsed).await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }))
+        }
+        "kivio_peer_thread_relay" => {
+            let app_clone = app.clone();
+            let action_val = args
+                .get("action")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| args.clone());
+            Some(Box::pin(async move {
+                let parsed: peer_handoff::PeerThreadRelayCommandAction =
+                    serde_json::from_value(action_val)
+                        .map_err(|e| format!("invalid kivio_peer_thread_relay action: {e}"))?;
+                peer_handoff::kivio_peer_thread_relay(app_clone, parsed).await
+            }))
+        }
+        "kivio_peer_handoff" => {
+            let app_clone = app.clone();
+            let action_val = args
+                .get("action")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| args.clone());
+            Some(Box::pin(async move {
+                let parsed: peer_handoff::PeerHandoffCommandAction =
+                    serde_json::from_value(action_val)
+                        .map_err(|e| format!("invalid kivio_peer_handoff action: {e}"))?;
+                peer_handoff::kivio_peer_handoff(app_clone, parsed).await
+            }))
+        }
+        _ => None,
+    }));
+
+    app.manage(svc);
+}
+
 /// 应用入口函数
 /// 初始化 Tauri Builder，加载插件，配置窗口事件处理，设置全局状态、热键和托盘
 pub fn run() {
@@ -457,17 +558,12 @@ pub fn run() {
             if let Some(reused) = reused_daemon_bootstrap {
                 gateway.set_reused_daemon(reused);
             }
-            app.manage(gateway);
+            app.manage(std::sync::Arc::clone(&gateway));
             app.manage(chat::media_station::MediaStation::default());
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
             app.manage(app_mcp::KivioServer::default());
-            match peer_handoff::PeerHandoffService::load_for_app(app.handle()) {
-                Ok(svc) => {
-                    app.manage(svc);
-                }
-                Err(error) => eprintln!("Failed to initialize peer handoff service: {error}"),
-            }
+            wire_peer_handoff_into_gateway(app.handle(), &gateway);
             match chat::orchestration_queue::OrchestrationQueue::load(
                 &app.path().app_data_dir()?.join("orchestration"),
             ) {
@@ -1335,6 +1431,7 @@ pub fn run_headless_daemon(opts: kivio_link::cli::UpOptions) -> std::process::Ex
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
             app.manage(app_mcp::KivioServer::default());
+            wire_peer_handoff_into_gateway(app.handle(), &gateway);
             if let Ok(queue) =
                 chat::orchestration_queue::OrchestrationQueue::load(&app_data_dir.join("orchestration"))
             {
