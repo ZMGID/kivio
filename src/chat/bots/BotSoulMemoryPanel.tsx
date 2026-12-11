@@ -383,7 +383,7 @@ function BotMemoryView({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* 顶部三段切换 */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--theme-surface-border)] px-3 py-2">
+      <div className="flex shrink-0 items-center justify-between gap-2 px-3.5 pb-1 pt-2.5">
         <div
           className="kv-bot-segment"
           style={
@@ -427,9 +427,9 @@ function BotMemoryView({
       {(loading || tidying) && <div className="kv-bot-progress shrink-0" aria-hidden="true" />}
 
       {subTab === 'history' ? (
-        <div className="custom-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 py-3">
+        <div className="custom-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 pb-6 pt-2">
           {groupedHistory.length === 0 ? (
-            <div className="flex flex-col items-center justify-center px-4 py-12 text-center">
+            <div className="kv-bot-panel-card flex flex-col items-center justify-center px-5 py-10 text-center">
               <History size={22} strokeWidth={1.6} className="mb-2 text-[var(--text-muted)]" />
               <p className="text-[12.5px] font-medium text-[var(--text)]">
                 {zh ? '暂无记忆变更记录' : 'No memory history yet'}
@@ -443,13 +443,13 @@ function BotMemoryView({
           ) : (
             groupedHistory.map((group) => (
               <div key={group.dayLabel}>
-                <div className="pb-1 text-[11px] font-medium text-[var(--text-muted)]">
-                  {group.dayLabel}
+                <div className="kv-bot-section-head">
+                  <span className="kv-bot-section-title">{group.dayLabel}</span>
                 </div>
 
-                <div className="divide-y divide-[var(--theme-surface-border)]/70">
+                <div className="kv-bot-panel-card kv-bot-panel-divide">
                   {group.entries.map((entry) => (
-                    <div key={entry.id} className="space-y-2 py-2.5 text-[12px]">
+                    <div key={entry.id} className="space-y-2 px-3 py-2.5 text-[12px]">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-1.5">
                           <ActorIcon actorKind={entry.actorKind} />
@@ -520,10 +520,10 @@ function BotMemoryView({
           )}
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col">
-          {/* 顶部扁平状态条（无外框） */}
+        <div className="kv-bot-doc-sheet">
+          {/* 顶部扁平状态条 */}
           {subTab === 'soul' ? (
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--theme-surface-border)]/70 px-3.5 py-2">
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[color-mix(in_srgb,var(--text)_6%,transparent)] px-3.5 py-2">
               <span className="truncate text-[11.5px] text-[var(--text-muted)]">
                 {zh ? '身份、语气与红线，每轮常驻生效' : 'Standing identity, tone, and boundaries'}
               </span>
@@ -537,7 +537,7 @@ function BotMemoryView({
               </Button>
             </div>
           ) : (
-            <div className="shrink-0 border-b border-[var(--theme-surface-border)]/70">
+            <div className="shrink-0 border-b border-[color-mix(in_srgb,var(--text)_6%,transparent)]">
               <div className="flex items-center justify-between gap-2 px-3.5 pb-1.5 pt-2">
                 <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
                   <span className="shrink-0 font-medium tabular-nums text-[var(--text)]">
@@ -576,7 +576,7 @@ function BotMemoryView({
               </div>
 
               {/* 无框单行快速追加栏 */}
-              <div className="flex items-center gap-2 border-t border-[var(--theme-surface-border)]/60 px-3.5 py-1.5">
+              <div className="flex items-center gap-2 border-t border-[color-mix(in_srgb,var(--text)_6%,transparent)] px-3.5 py-1.5">
                 <input
                   type="text"
                   disabled={!doc}
@@ -667,7 +667,7 @@ function BotMemoryView({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--theme-surface-border)] px-3.5 py-2">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[color-mix(in_srgb,var(--text)_6%,transparent)] bg-[color-mix(in_srgb,var(--text)_1.5%,var(--theme-surface))] px-3.5 py-2">
             <div className="flex items-center gap-2 text-[11px] tabular-nums text-[var(--text-muted)]">
               <span>
                 {currentLineCount} {zh ? '行' : 'L'} · {draft.length} {zh ? '字' : 'chars'}

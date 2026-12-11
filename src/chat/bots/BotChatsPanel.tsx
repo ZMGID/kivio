@@ -109,70 +109,98 @@ export function BotChatsPanel({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="flex shrink-0 items-center justify-between gap-2 px-3.5 pb-1.5 pt-3">
-        <span className="text-[12px] font-medium text-[var(--text-muted)]">
-          {zh ? '所属对话' : 'Chats'}
-        </span>
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={creating}
-          onClick={() => void handleCreateTopic()}
-        >
-          <Plus size={13} />
-          <span>{zh ? '新建子话题' : 'New Topic'}</span>
-        </Button>
-      </div>
-
-      <div className="custom-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-3">
+      <div className="custom-scrollbar min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 pb-6 pt-3">
         {/* 主对话固定置顶 */}
-        <button
-          type="button"
-          onClick={() => void handleOpenHome()}
-          className={`kv-bot-ghost-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text)] ${
-            isHomeCurrent ? 'is-selected font-medium' : ''
-          }`}
-        >
-          <House size={14} strokeWidth={1.75} className="shrink-0 text-[var(--text-muted)]" />
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-[13px]">
-              {bot?.name || (zh ? '主对话' : 'Home Chat')}
-            </div>
-            <div className="truncate text-[11px] font-normal text-[var(--text-muted)]">
-              {zh ? '主对话 · 常驻跟进入口' : 'Home Chat'}
-            </div>
+        <section>
+          <div className="kv-bot-section-head">
+            <span className="kv-bot-section-title">
+              {zh ? '所属对话' : 'Chats'}
+            </span>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={creating}
+              onClick={() => void handleCreateTopic()}
+            >
+              <Plus size={12.5} />
+              <span>{zh ? '新建子话题' : 'New Topic'}</span>
+            </Button>
           </div>
-        </button>
+          <div className="kv-bot-panel-card">
+            <button
+              type="button"
+              onClick={() => void handleOpenHome()}
+              className={`kv-bot-panel-row kv-bot-panel-row--interactive ${
+                isHomeCurrent ? 'is-selected font-medium' : ''
+              }`}
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                {bot ? (
+                  <BotAvatar avatar={bot.avatar} color={bot.color} size={24} paused={bot.paused} />
+                ) : (
+                  <span className="kv-bot-icon-tile" aria-hidden="true">
+                    <House size={13.5} strokeWidth={1.75} />
+                  </span>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[13px] text-[var(--text)]">
+                    {bot?.name || (zh ? '主对话' : 'Home Chat')}
+                  </div>
+                  <div className="truncate text-[11px] font-normal text-[var(--text-muted)]">
+                    {zh ? '主对话 · 常驻跟进入口' : 'Home Chat'}
+                  </div>
+                </div>
+              </div>
+              <span className="kv-bot-meta-chip shrink-0">{zh ? '主对话' : 'Home'}</span>
+            </button>
+          </div>
+        </section>
 
-        {history && contacts.length > 0 && <div className="pt-2">
-          <div className="px-2.5 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
-            {zh ? `私聊联系人 (${contacts.length})` : `Private chat contacts (${contacts.length})`}
-          </div>
-          <div className="space-y-0.5">
-            {contacts.map(contact => {
-              const peer = findBotById(bots, contact.botId)
-              const peerLabel = peer?.name ?? contact.name
-              return <button key={contact.botId} type="button"
-                title={zh ? `查看与「${peerLabel}」的私聊记录` : `Open private chat with ${peerLabel}`}
-                className="kv-bot-ghost-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text)]"
-                onClick={event => history.open({ botId, peerBotId: contact.botId, peerName: peerLabel }, event.currentTarget)}>
-                <span className="inline-flex shrink-0 items-center" aria-hidden="true">
-                  {peer ? <BotAvatar avatar={peer.avatar} color={peer.color} size={18} paused={peer.paused} />
-                    : <MessagesSquare size={14} strokeWidth={1.75} className="text-[var(--text-muted)]" />}
-                </span>
-                <span className="min-w-0 flex-1 truncate text-[12.5px]">{peerLabel}</span>
-                {peer && <MessagesSquare size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-faint)]" aria-hidden="true" />}
-              </button>
-            })}
-          </div>
-        </div>}
-
-        {topicChats.length > 0 ? (
-          <div className="pt-2">
-            <div className="px-2.5 pb-1 text-[11px] font-medium text-[var(--text-muted)]">
-              {zh ? `子话题 (${topicChats.length})` : `Topics (${topicChats.length})`}
+        {history && contacts.length > 0 && (
+          <section>
+            <div className="kv-bot-section-head">
+              <span className="kv-bot-section-title">
+                {zh ? `私聊联系人 (${contacts.length})` : `Private chat contacts (${contacts.length})`}
+              </span>
             </div>
-            <div className="space-y-0.5">
+            <div className="kv-bot-panel-card kv-bot-panel-divide">
+              {contacts.map(contact => {
+                const peer = findBotById(bots, contact.botId)
+                const peerLabel = peer?.name ?? contact.name
+                return (
+                  <button
+                    key={contact.botId}
+                    type="button"
+                    title={zh ? `查看与「${peerLabel}」的私聊记录` : `Open private chat with ${peerLabel}`}
+                    className="kv-bot-panel-row kv-bot-panel-row--interactive"
+                    onClick={event => history.open({ botId, peerBotId: contact.botId, peerName: peerLabel }, event.currentTarget)}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <span className="inline-flex shrink-0 items-center" aria-hidden="true">
+                        {peer
+                          ? <BotAvatar avatar={peer.avatar} color={peer.color} size={20} paused={peer.paused} />
+                          : <MessagesSquare size={14} strokeWidth={1.75} className="text-[var(--text-muted)]" />}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[12.5px] text-[var(--text)]">{peerLabel}</span>
+                    </div>
+                    {peer && <MessagesSquare size={13} strokeWidth={1.75} className="shrink-0 text-[var(--text-faint)]" aria-hidden="true" />}
+                  </button>
+                )
+              })}
+            </div>
+          </section>
+        )}
+
+        <section>
+          <div className="kv-bot-section-head">
+            <span className="kv-bot-section-title">
+              {topicChats.length > 0
+                ? zh ? `子话题 (${topicChats.length})` : `Topics (${topicChats.length})`
+                : zh ? '子话题' : 'Topics'}
+            </span>
+          </div>
+          {topicChats.length > 0 ? (
+            <div className="kv-bot-panel-card kv-bot-panel-divide">
               {topicChats.map((conv) => {
                 const selected = currentConversationId === conv.id
                 const title =
@@ -182,28 +210,32 @@ export function BotChatsPanel({
                     key={conv.id}
                     type="button"
                     onClick={() => onOpenConversation?.(conv.id)}
-                    className={`kv-bot-ghost-hover flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[var(--text)] ${
+                    className={`kv-bot-panel-row kv-bot-panel-row--interactive ${
                       selected ? 'is-selected font-medium' : ''
                     }`}
                   >
-                    <MessageSquare
-                      size={13.5}
-                      strokeWidth={1.75}
-                      className="shrink-0 text-[var(--text-muted)]"
-                    />
-                    <span className="min-w-0 flex-1 truncate text-[12.5px]">{title}</span>
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <MessageSquare
+                        size={13.5}
+                        strokeWidth={1.75}
+                        className="shrink-0 text-[var(--text-muted)]"
+                      />
+                      <span className="min-w-0 flex-1 truncate text-[12.5px] text-[var(--text)]">{title}</span>
+                    </div>
                   </button>
                 )
               })}
             </div>
-          </div>
-        ) : (
-          <p className="px-2.5 pt-4 text-[12px] leading-relaxed text-[var(--text-muted)]">
-            {zh
-              ? '需要把某项独立专项拆开聊时，可点击右上角「新建子话题」，它们共享同一份灵魂与长期记忆。'
-              : 'Create topic chats for separate workstreams sharing the same Soul & Memory.'}
-          </p>
-        )}
+          ) : (
+            <div className="kv-bot-panel-card px-3 py-3">
+              <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                {zh
+                  ? '需要把某项专项拆开聊时，可点击右上角「新建子话题」，它们共享同一份灵魂与长期记忆。'
+                  : 'Create topic chats for separate workstreams sharing the same Soul & Memory.'}
+              </p>
+            </div>
+          )}
+        </section>
       </div>
     </div>
   )

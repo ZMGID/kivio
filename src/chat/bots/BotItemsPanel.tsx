@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import {
   AlertCircle,
@@ -1041,61 +1041,66 @@ export function BotItemsPanel({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* 主页顶部数字员工身份头（头像 + 名称简介 + ⚙️ 设置 + ⋯ 更多） */}
+      {/* 主页顶部数字员工身份名片（头像 + 名称简介 + ⚙️ 设置 + ⋯ 更多） */}
       {bot && (
-        <div className="flex shrink-0 items-center gap-3 px-4 pb-2 pt-3.5">
-          <div className="relative shrink-0">
-            <BotAvatar
-              avatar={bot.avatar}
-              color={bot.color}
-              size={38}
-              paused={bot.paused}
-              cutout={!bot.paused}
-            />
-            {!bot.paused && (
-              <span
-                aria-hidden="true"
-                className={`pointer-events-none absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ${
-                  bot.needsYouCount > 0
-                    ? 'bg-amber-500'
-                    : bot.workingCount > 0
-                      ? 'bg-sky-500'
-                      : 'bg-neutral-300 dark:bg-neutral-600'
-                }`}
+        <div className="shrink-0 px-3.5 pb-1.5 pt-3">
+          <div
+            className="kv-bot-profile-card flex items-center gap-3 px-3.5 py-3"
+            style={{ '--bot-accent': bot.color } as CSSProperties}
+          >
+            <div className="relative shrink-0">
+              <BotAvatar
+                avatar={bot.avatar}
+                color={bot.color}
+                size={40}
+                paused={bot.paused}
+                cutout={!bot.paused}
               />
-            )}
-          </div>
-
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-[14.5px] font-semibold leading-5 text-[var(--text)]">
-              {bot.name}
+              {!bot.paused && (
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ${
+                    bot.needsYouCount > 0
+                      ? 'bg-amber-500'
+                      : bot.workingCount > 0
+                        ? 'bg-sky-500'
+                        : 'bg-neutral-300 dark:bg-neutral-600'
+                  }`}
+                />
+              )}
             </div>
-            <div className="mt-0.5 truncate text-[12px] leading-4 text-[var(--text-muted)]">
-              {subtitleText}
-            </div>
-          </div>
 
-          <div className="flex shrink-0 items-center gap-0.5">
-            {onOpenSettings && (
-              <IconButton
-                size="sm"
-                variant="ghost"
-                label={zh ? 'Bot 设置' : 'Bot Settings'}
-                onClick={onOpenSettings}
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[14.5px] font-semibold leading-5 text-[var(--text)]">
+                {bot.name}
+              </div>
+              <div className="mt-0.5 truncate text-[11.5px] leading-4 text-[var(--text-muted)]">
+                {subtitleText}
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-0.5">
+              {onOpenSettings && (
+                <IconButton
+                  size="sm"
+                  variant="ghost"
+                  label={zh ? 'Bot 设置' : 'Bot Settings'}
+                  onClick={onOpenSettings}
+                >
+                  <Settings size={15} strokeWidth={1.75} />
+                </IconButton>
+              )}
+              <button
+                ref={moreBtnRef}
+                type="button"
+                aria-label={zh ? '更多操作' : 'More'}
+                title={zh ? '更多操作' : 'More'}
+                onClick={() => setMenuOpen((v) => !v)}
+                className="kv-icon-btn sm ghost"
               >
-                <Settings size={15} strokeWidth={1.75} />
-              </IconButton>
-            )}
-            <button
-              ref={moreBtnRef}
-              type="button"
-              aria-label={zh ? '更多操作' : 'More'}
-              title={zh ? '更多操作' : 'More'}
-              onClick={() => setMenuOpen((v) => !v)}
-              className="kv-icon-btn sm ghost"
-            >
-              <MoreHorizontal size={15} strokeWidth={1.75} />
-            </button>
+                <MoreHorizontal size={15} strokeWidth={1.75} />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -1190,7 +1195,7 @@ export function BotItemsPanel({
         <div className="kv-bot-progress shrink-0" aria-hidden="true" />
       )}
 
-      <div className="custom-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-3 pt-1">
+      <div className="custom-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto px-3.5 pb-4 pt-1.5">
         {/* 已完结筛选提示芯片 */}
         {showClosed && (
           <div className="mb-2 flex items-center justify-between px-1 text-[11.5px] text-[var(--text-muted)]">
@@ -1217,9 +1222,9 @@ export function BotItemsPanel({
           </div>
         )}
 
-        {/* 平铺新建表单 */}
+        {/* 新建事项表单卡 */}
         <SmoothCollapse open={creating}>
-          <div className="mb-2.5 space-y-2 border-b border-[var(--theme-surface-border)] px-1 pb-3">
+          <div className="kv-bot-panel-card mb-2.5 space-y-2 p-3">
             <p className="text-[12px] font-medium text-[var(--text-muted)]">
               {zh ? '新建交付事项' : 'Create Deliverable Item'}
             </p>
@@ -1287,7 +1292,7 @@ export function BotItemsPanel({
 
         {/* 常规事项列表或极简留白空态 */}
         {otherItems.length > 0 ? (
-          <div className="space-y-0.5">
+          <div className="kv-bot-panel-card kv-bot-panel-divide">
             {otherItems.map((item) => {
               const expanded = expandedNumber === item.number
               const detail = detailCache[item.number]
@@ -1300,7 +1305,7 @@ export function BotItemsPanel({
               return (
                 <div key={item.uid}>
                   <div
-                    className={`kv-bot-ghost-hover group/item flex items-start gap-1 rounded-lg pr-1.5 ${
+                    className={`kv-bot-panel-row--interactive group/item flex items-start gap-1 pr-2 ${
                       expanded ? 'is-selected' : ''
                     }`}
                   >
@@ -1308,7 +1313,7 @@ export function BotItemsPanel({
                       type="button"
                       onClick={() => handleToggleExpand(item.number)}
                       aria-expanded={expanded}
-                      className="flex min-w-0 flex-1 items-start gap-2 px-2 py-2 text-left"
+                      className="flex min-w-0 flex-1 items-start gap-2 px-3 py-2.5 text-left"
                     >
                       <ItemStatusGlyph status={item.status} className="mt-[3px]" />
                       <div className="min-w-0 flex-1">
@@ -1378,7 +1383,7 @@ export function BotItemsPanel({
                   </div>
 
                   <SmoothCollapse open={expanded}>
-                    <div className="ml-[15px] space-y-2.5 border-l border-[var(--theme-surface-border)] pb-2.5 pl-3 pr-1 pt-2 text-[12px]">
+                    <div className="ml-[18px] space-y-2.5 border-l border-[color-mix(in_srgb,var(--text)_8%,transparent)] pb-3 pl-3 pr-3 pt-1.5 text-[12px]">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
                           <span className="text-[11.5px] text-[var(--text-muted)]">
@@ -1554,7 +1559,7 @@ export function BotItemsPanel({
             </button>
 
             <SmoothCollapse open={automationsOpen}>
-              <div className="space-y-1 pl-4 pr-1 pt-1 text-[12px]">
+              <div className="kv-bot-panel-card kv-bot-panel-divide mt-1.5 text-[12px]">
                 {botScheduledTasks.map((task) => {
                   const RowIcon = task.schedule.kind === 'webhook'
                     ? Link2
@@ -1575,10 +1580,10 @@ export function BotItemsPanel({
                       onClick={() => {
                         window.location.hash = `#chat/schedules/${encodeURIComponent(task.id)}`
                       }}
-                      className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
+                      className="kv-bot-panel-row kv-bot-panel-row--interactive"
                     >
-                      <span className="flex min-w-0 items-center gap-1.5">
-                        <RowIcon size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+                      <span className="flex min-w-0 items-center gap-2">
+                        <RowIcon size={13} className="shrink-0 text-[var(--text-muted)]" />
                         <span className="truncate text-[var(--text)]">{task.name}</span>
                       </span>
                       <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
@@ -1596,10 +1601,10 @@ export function BotItemsPanel({
                     onClick={() => {
                       window.location.hash = `#chat/automations/${encodeURIComponent(auto.id)}`
                     }}
-                    className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
+                    className="kv-bot-panel-row kv-bot-panel-row--interactive"
                   >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <Workflow size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Workflow size={13} className="shrink-0 text-[var(--text-muted)]" />
                       <span className="truncate text-[var(--text)]">{auto.name}</span>
                     </span>
                     <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
@@ -1615,10 +1620,10 @@ export function BotItemsPanel({
                 <button
                   type="button"
                   onClick={() => onOpenSettings?.()}
-                  className="kv-bot-ghost-hover flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left"
+                  className="kv-bot-panel-row kv-bot-panel-row--interactive"
                 >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <Sparkles size={12.5} className="shrink-0 text-[var(--text-muted)]" />
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Sparkles size={13} className="shrink-0 text-[var(--text-muted)]" />
                     <span className="truncate text-[var(--text)]">
                       {zh ? '夜间记忆整理' : 'Tidy memory'}
                     </span>

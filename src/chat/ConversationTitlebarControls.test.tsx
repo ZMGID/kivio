@@ -1,6 +1,9 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ConversationTitlebarControls } from './ConversationTitlebarControls'
+import { ChatDockTabContext } from './dock/dockPreview'
+import { setBotsSnapshotLocal } from './bots/botsStore'
+import type { BotSummary } from '../api/botContracts'
 import { chatApi } from './api'
 
 vi.mock('./api', () => ({ chatApi: { getBranches: vi.fn() } }))
@@ -13,9 +16,44 @@ vi.mock('./AgentModelPicker', () => ({
 vi.mock('./PermissionPicker', () => ({
   PermissionPicker: () => <div data-testid="permission" />,
 }))
+vi.mock('./ExternalCliAccount', () => ({
+  ExternalCliAccount: () => <div data-testid="external-cli-account" />,
+}))
 vi.mock('./dock/WorkspaceActionsMenu', () => ({
   WorkspaceActionsMenu: () => <div data-testid="workspace-panel" />,
 }))
+
+const sampleBot: BotSummary = {
+  id: 'bot_xiaod',
+  slug: 'xiaod',
+  name: '小D',
+  avatar: { kind: 'mascot', id: 'otter' },
+  color: '#1d8f65',
+  homePath: '/tmp/bots/xiaod',
+  skillsPath: '/tmp/bots/xiaod/skills',
+  homeConversationId: 'conv_xiaod',
+  runtime: {
+    followDefault: true,
+    agentRuntime: { kind: 'builtin' },
+  },
+  inheritGlobalL1: true,
+  paused: false,
+  firstRun: false,
+  tidyUp: { enabled: false, every: 'night', consecutiveFailures: 0 },
+  itemsStaleDays: 7,
+  itemsSeenEventId: 0,
+  sortOrder: 0,
+  needsYouCount: 2,
+  workingCount: 0,
+  waitingCount: 0,
+  unseenItemActivity: false,
+  createdAt: 0,
+  updatedAt: 0,
+}
+
+afterEach(() => {
+  setBotsSnapshotLocal({ bots: [] })
+})
 const base = {
   conversation: { id: 'c1' },
   runtimeLocked: false,
@@ -99,5 +137,48 @@ describe('ConversationTitlebarControls', () => {
     )
     expect(container.querySelector('.lucide-list-checks')).toBeNull()
     expect(queryByRole('button', { name: '历史分支' })).toBeNull()
+  })
+
+  it('replaces the model and permission pickers with a clean frameless Bot identity on the left', () => {
+    setBotsSnapshotLocal({ bots: [sampleBot] })
+    const showDockTab = vi.fn()
+    const { container, queryByTestId } = render(
+      <ChatDockTabContext.Provider value={showDockTab}>
+        <ConversationTitlebarControls
+          {...base}
+          conversation={{ id: 'conv_xiaod', bot_id: 'bot_xiaod' }}
+          activeAgentRuntime={{ kind: 'external', externalAgentId: 'claude' }}
+          usesExternalRuntime
+        />
+      </ChatDockTabContext.Provider>,
+    )
+
+    expect(queryByTestId('agent-model-picker')).toBeNull()
+    expect(queryByTestId('permission')).toBeNull()
+    expect(queryByTestId('external-cli-account')).toBeNull()
+
+    const botTrigger = container.querySelector('[data-bot-titlebar-pill]')
+    const workspacePanel = screen.getByTestId('workspace-panel')
+    expect(botTrigger).toBeTruthy()
+    expect(botTrigger?.textContent).toBe('小D')
+    expect(Boolean(botTrigger && (botTrigger.compareDocumentPosition(workspacePanel) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true)
+    expect(screen.queryByRole('button', { name: '记忆与灵魂' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Bot 设置' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '小D，打开数字员工面板' }))
+    expect(showDockTab).toHaveBeenCalledWith('bot_items')
+  })
+
+  it('never flashes model or permission pickers while a Bot conversation snapshot is still loading', () => {
+    const { queryByTestId } = render(
+      <ConversationTitlebarControls
+        {...base}
+        conversation={{ id: 'conv_topic', bot_id: 'bot_loading' }}
+        activeAgentRuntime={{ kind: 'builtin' }}
+        usesExternalRuntime={false}
+      />,
+    )
+    expect(queryByTestId('agent-model-picker')).toBeNull()
+    expect(queryByTestId('permission')).toBeNull()
   })
 })

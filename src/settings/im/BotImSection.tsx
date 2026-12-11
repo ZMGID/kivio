@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { MessageSquareMore, Pencil, Plus, Settings2 } from 'lucide-react'
+import { Pencil, Plus, Settings2 } from 'lucide-react'
 import { api } from '../../api/tauri'
 import {
   IM_PLATFORMS,
@@ -71,16 +71,15 @@ export function BotImSection({ botId, lang }: { botId: string; lang: Lang }) {
   }
 
   return (
-    <section className="space-y-2.5 py-3.5">
-      <div className="flex items-center justify-between gap-2">
+    <section>
+      <div className="mb-1.5 flex min-h-[24px] items-center justify-between gap-2 px-0.5">
         <div className="flex min-w-0 items-center gap-1.5">
-          <MessageSquareMore size={13} className="shrink-0 text-[var(--text-muted)]" />
-          <span className="text-[12px] font-medium text-[var(--text)]">
-            {zh ? '外部消息渠道（IM）' : 'External IM Channels'}
+          <span className="text-[11.5px] font-medium tracking-[0.01em] text-[var(--text-muted)]">
+            {zh ? '外部消息渠道' : 'External IM Channels'}
           </span>
           {channels.length > 0 && (
-            <span className="shrink-0 text-[11px] tabular-nums text-[var(--text-muted)]">
-              · {zh ? `${channels.length} 个` : `${channels.length}`}
+            <span className="inline-flex shrink-0 items-center rounded-full bg-[color-mix(in_srgb,var(--text)_6%,transparent)] px-1.5 py-0.5 text-[10.5px] font-medium leading-none tabular-nums text-[var(--text-muted)]">
+              {zh ? `${channels.length} 个` : `${channels.length}`}
             </span>
           )}
           {pendingPairingsCount > 0 && (
@@ -91,7 +90,7 @@ export function BotImSection({ botId, lang }: { botId: string; lang: Lang }) {
             </Button>
           )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           <Button size="sm" variant="ghost" onClick={() => openAddPlatform('feishu')}>
             <Plus size={12} />
             <span>{zh ? '添加' : 'Add'}</span>
@@ -102,35 +101,38 @@ export function BotImSection({ botId, lang }: { botId: string; lang: Lang }) {
             onClick={openImSettings}
           >
             <Settings2 size={12} />
-            <span>{zh ? '去设置管理' : 'Settings'}</span>
+            <span>{zh ? '管理' : 'Manage'}</span>
           </Button>
         </div>
       </div>
 
-      <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-        {zh
-          ? '此 Bot 支持接入 13 大平台，可同时连接多个渠道。'
-          : 'All 13 platforms can connect to this Bot.'}
-      </p>
-
       {channels.length === 0 && loading ? (
-        <p role="status" className="text-[11px] text-[var(--text-muted)]">
-          {zh ? '正在加载消息渠道…' : 'Loading IM channels…'}
-        </p>
+        <div className="kv-im-bot-list px-3 py-3">
+          <p role="status" className="text-[11.5px] text-[var(--text-muted)]">
+            {zh ? '正在加载消息渠道…' : 'Loading IM channels…'}
+          </p>
+        </div>
       ) : channels.length === 0 ? (
-        <div className="kv-im-mini-add-row pt-0.5">
-          {IM_PLATFORMS.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              className="kv-im-mini-add-chip"
-              data-im-platform={p.id}
-              onClick={() => openAddPlatform(p.id)}
-            >
-              <ImPlatformGlyph platform={p.id} size={15} />
-              <span>+ {zh ? p.shortTag : p.enShortTag ?? p.enName.split(' ')[0]}</span>
-            </button>
-          ))}
+        <div className="kv-im-bot-list space-y-2.5 p-3">
+          <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+            {zh
+              ? '此 Bot 支持接入 13 大平台，可同时连接多个渠道。'
+              : 'All 13 platforms can connect to this Bot simultaneously.'}
+          </p>
+          <div className="kv-im-mini-add-row">
+            {IM_PLATFORMS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className="kv-im-mini-add-chip"
+                data-im-platform={p.id}
+                onClick={() => openAddPlatform(p.id)}
+              >
+                <ImPlatformGlyph platform={p.id} size={15} />
+                <span>+ {zh ? p.shortTag : p.enShortTag ?? p.enName.split(' ')[0]}</span>
+              </button>
+            ))}
+          </div>
         </div>
       ) : (
         <div className="kv-im-bot-list divide-y divide-[var(--theme-surface-border)]/70">

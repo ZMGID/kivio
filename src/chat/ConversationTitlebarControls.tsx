@@ -1,6 +1,6 @@
 import type { ExternalModelChange } from './externalModelEffort'
 import { memo, useContext } from 'react'
-import { Brain, ExternalLink, ListTodo, Settings2 } from 'lucide-react'
+import { ExternalLink } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { i18n, type Lang } from '../components/i18n'
 import { AgentModelPicker } from './AgentModelPicker'
@@ -8,12 +8,12 @@ import { PermissionPicker } from './PermissionPicker'
 import { ExternalCliAccount } from './ExternalCliAccount'
 import type { CliAccountConversation } from './useChatCliAccountScope'
 import { SidebarToggleIcon } from './SidebarToggleIcon'
-import { usesNativeTitlebar } from './platform'
+import { chatTitlebarPillButtonClass, usesNativeTitlebar } from './platform'
 import { WorkspaceActionsMenu, type WorkspaceEnvironment } from './dock/WorkspaceActionsMenu'
 import { ConversationHistoryBranches, type HistoryBranchActions } from './ConversationHistoryBranches'
 import { ChatDockTabContext } from './dock/dockPreview'
 import { BotAvatar } from './bots/BotAvatar'
-import { findBotById, useBotsSnapshot } from './bots/botsStore'
+import { resolveBotByRef, useBotsSnapshot } from './bots/botsStore'
 import type { WorkspaceUsageSource } from './dock/WorkspaceUsageSection'
 import type { AgentRuntimeConfig, Conversation, ConversationContextState, DetectedExternalAgent, ThinkingLevel } from './types'
 
@@ -98,91 +98,97 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
   const botId = conversation?.bot_id ?? conversation?.botId ?? null
   const showDockTab = useContext(ChatDockTabContext)
   const { bots } = useBotsSnapshot()
-  const bot = findBotById(bots, botId)
+  const bot = resolveBotByRef(bots, { id: botId, homeConversationId: conversationId })
+  const isBotConversation = Boolean(botId || bot)
   const zh = uiLang === 'zh'
   const showWorkspace = !usesChatRuntime
   return (
     <fieldset className="contents" disabled={readOnly}>
       <div key={conversationId} className="flex min-w-0 items-center gap-1">
-        <div className="min-w-0 max-w-full shrink" data-tauri-drag-region="false">
-          <AgentModelPicker
-            agentRuntime={activeAgentRuntime}
-            conversationId={conversationId}
-            locked={runtimeLocked}
-            busy={busy}
-            readOnly={readOnly}
-            hideChatRuntime={Boolean(botId)}
-            providerId={activeProviderId}
-            model={activeModel}
-            thinkingLevel={thinkingLevel}
-            onRuntimeChange={onRuntimeChange}
-            onModelChange={onModelChange}
-            onExternalModelChange={onExternalModelChange}
-            onThinkingLevelChange={onThinkingLevelChange}
-          />
-        </div>
-        <div className="shrink-0" data-tauri-drag-region="false">
-          <PermissionPicker
-            agentRuntime={activeAgentRuntime}
-            externalAgent={externalAgent}
-            approvalPolicy={approvalPolicy}
-            onApprovalPolicyChange={onApprovalPolicyChange}
-            onSandboxChange={onSandboxChange}
-            sandboxLocked={busy}
-          />
-        </div>
-        {usesExternalRuntime && (
-          <div className="shrink-0" data-tauri-drag-region="false">
-            <ExternalCliAccount agent={externalAgent} conversation={conversation} draftProjectId={draftProjectId} />
-          </div>
+        {isBotConversation ? (
+          bot && (
+            showDockTab ? (
+              <button
+                type="button"
+                data-bot-titlebar-pill
+                onClick={() => showDockTab('bot_items')}
+                title={
+                  bot.soulSummary
+                    ? `${bot.name} — ${bot.soulSummary}`
+                    : zh
+                      ? `${bot.name} · 打开数字员工面板`
+                      : `${bot.name} · Open Bot panel`
+                }
+                aria-label={zh ? `${bot.name}，打开数字员工面板` : `${bot.name}, open Bot panel`}
+                className={`${chatTitlebarPillButtonClass} max-w-full min-w-0 gap-2 px-2 text-[var(--text)]`}
+                data-tauri-drag-region="false"
+              >
+                <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
+                <span className="max-w-[200px] truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--text)]">
+                  {bot.name}
+                </span>
+                {bot.paused && (
+                  <span className="shrink-0 text-[11px] font-normal text-[var(--text-muted)]">
+                    {zh ? '已暂停' : 'Paused'}
+                  </span>
+                )}
+              </button>
+            ) : (
+              <div
+                data-bot-titlebar-pill
+                className="inline-flex h-8 min-w-0 max-w-full shrink items-center gap-2 px-2 text-[var(--text)]"
+                data-tauri-drag-region="false"
+              >
+                <BotAvatar avatar={bot.avatar} color={bot.color} size={22} paused={bot.paused} />
+                <span className="max-w-[200px] truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--text)]">
+                  {bot.name}
+                </span>
+                {bot.paused && (
+                  <span className="shrink-0 text-[11px] font-normal text-[var(--text-muted)]">
+                    {zh ? '已暂停' : 'Paused'}
+                  </span>
+                )}
+              </div>
+            )
+          )
+        ) : (
+          <>
+            <div className="min-w-0 max-w-full shrink" data-tauri-drag-region="false">
+              <AgentModelPicker
+                agentRuntime={activeAgentRuntime}
+                conversationId={conversationId}
+                locked={runtimeLocked}
+                busy={busy}
+                readOnly={readOnly}
+                providerId={activeProviderId}
+                model={activeModel}
+                thinkingLevel={thinkingLevel}
+                onRuntimeChange={onRuntimeChange}
+                onModelChange={onModelChange}
+                onExternalModelChange={onExternalModelChange}
+                onThinkingLevelChange={onThinkingLevelChange}
+              />
+            </div>
+            <div className="shrink-0" data-tauri-drag-region="false">
+              <PermissionPicker
+                agentRuntime={activeAgentRuntime}
+                externalAgent={externalAgent}
+                approvalPolicy={approvalPolicy}
+                onApprovalPolicyChange={onApprovalPolicyChange}
+                onSandboxChange={onSandboxChange}
+                sandboxLocked={busy}
+              />
+            </div>
+            {usesExternalRuntime && (
+              <div className="shrink-0" data-tauri-drag-region="false">
+                <ExternalCliAccount agent={externalAgent} conversation={conversation} draftProjectId={draftProjectId} />
+              </div>
+            )}
+          </>
         )}
       </div>
       <div className="min-w-5 flex-1" data-tauri-drag-region />
       <div className="flex min-w-0 shrink items-center justify-end gap-1">
-        {bot && showDockTab && (
-          <div
-            className="flex shrink-0 items-center gap-0.5 rounded-full border border-[var(--theme-surface-border)] bg-[var(--theme-surface)]/95 py-0.5 pl-1 pr-1 shadow-2xs transition-colors hover:border-[var(--border-strong,var(--theme-surface-border))]"
-            data-tauri-drag-region="false"
-          >
-            <button
-              type="button"
-              onClick={() => showDockTab('bot_items')}
-              title={zh ? '打开事项看板' : 'Open Items Board'}
-              className="flex items-center gap-1.5 rounded-full py-0.5 pl-0.5 pr-2 text-[12px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--bg-hover)]"
-            >
-              <BotAvatar avatar={bot.avatar} color={bot.color} size={20} paused={bot.paused} roundedFull />
-              <span className="max-w-[104px] truncate">{bot.name}</span>
-              {bot.needsYouCount > 0 ? (
-                <span className="kv-bot-pop rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums text-amber-700 dark:text-amber-300">
-                  {bot.needsYouCount}
-                </span>
-              ) : bot.workingCount > 0 ? (
-                <span className="kv-bot-pop rounded-full bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-sky-700 dark:text-sky-300">
-                  {bot.workingCount}
-                </span>
-              ) : (
-                <ListTodo size={12.5} className="text-[var(--text-muted)]" />
-              )}
-            </button>
-            <span className="h-3.5 w-px bg-[var(--theme-surface-border)]" aria-hidden="true" />
-            <IconButton
-              size="xs"
-              variant="ghost"
-              label={zh ? '记忆与灵魂' : 'Soul & Memory'}
-              onClick={() => showDockTab('bot_memory')}
-            >
-              <Brain size={13} strokeWidth={1.75} />
-            </IconButton>
-            <IconButton
-              size="xs"
-              variant="ghost"
-              label={zh ? 'Bot 设置' : 'Bot Settings'}
-              onClick={() => showDockTab('bot_settings')}
-            >
-              <Settings2 size={13} strokeWidth={1.75} />
-            </IconButton>
-          </div>
-        )}
         {conversationId && (
           <div className="shrink-0" data-tauri-drag-region="false">
             <IconButton
