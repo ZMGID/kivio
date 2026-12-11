@@ -296,6 +296,7 @@ impl ScheduledTasks {
         })?;
         let _runs = self.lock_runs();
         self.store.delete_runs(id);
+        self.wake.notify_one();
         Ok(removed)
     }
 
@@ -575,8 +576,10 @@ impl ScheduledTasks {
             finished_at: Some(now),
         };
         let saved = self.persist_run(&run).ok()?;
-        latest.last_run_status = Some(RunStatus::Skipped);
-        let _ = self.store.save_tasks(&tasks);
+        if latest.last_run_status != Some(RunStatus::Skipped) {
+            latest.last_run_status = Some(RunStatus::Skipped);
+            let _ = self.store.save_tasks(&tasks);
+        }
         Some(saved)
     }
 

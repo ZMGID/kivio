@@ -200,17 +200,30 @@ pub(crate) async fn synthesis_step(
         }
     }
 
-    if let Some(reasoning) = stream.reasoning.as_deref() {
-        state
-            .segment_builder
-            .append_text_from_template(&response_reasoning_segment, reasoning.trim());
-    }
     let response = sanitize_assistant_text_response(&stream.text);
     if response.trim().is_empty() {
         let is_length = stream
             .finish_reason
             .as_ref()
             .is_some_and(|reason| reason.kind == crate::model::FinishKind::Length);
+        if is_length {
+            let reasoning_chars = stream
+                .reasoning
+                .as_deref()
+                .map_or(0, |reasoning| reasoning.chars().count() as u32);
+            if reasoning_chars > 0 {
+                env.host.discard_attempt(
+                    0,
+                    reasoning_chars,
+                    vec![response_reasoning_segment.id, response_segment.id],
+                    Vec::new(),
+                );
+            }
+        } else if let Some(reasoning) = stream.reasoning.as_deref() {
+            state
+                .segment_builder
+                .append_text_from_template(&response_reasoning_segment, reasoning.trim());
+        }
         if state.tool_records.is_empty() {
             if is_length {
                 return Err(AgentFailure::model(
@@ -233,10 +246,16 @@ pub(crate) async fn synthesis_step(
             env,
             state,
             response_segment,
-            stream.reasoning,
+            (!is_length).then_some(stream.reasoning).flatten(),
             FallbackReason::EmptySynthesis,
             session,
         )));
+    }
+
+    if let Some(reasoning) = stream.reasoning.as_deref() {
+        state
+            .segment_builder
+            .append_text_from_template(&response_reasoning_segment, reasoning.trim());
     }
 
     state

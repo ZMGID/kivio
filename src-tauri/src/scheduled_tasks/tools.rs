@@ -2,6 +2,8 @@
 //! talking in. Tasks created here are always bound to that conversation, and
 //! the tools only see/modify that conversation's tasks.
 
+use std::path::{Component, Path, PathBuf};
+
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -211,6 +213,228 @@ enum ScheduleAccess {
     McpWrite,
 }
 
+#[derive(Clone)]
+struct ToolBoundary {
+    base_cwd: PathBuf,
+    allowed_watch_roots: Vec<PathBuf>,
+    allow_precheck: bool,
+}
+
+impl ToolBoundary {
+    #[cfg(test)]
+    fn from_app_settings<R: Runtime>(app: &AppHandle<R>, allow_precheck: bool) -> Self {
+        let configured = app
+            .state::<AppState>()
+            .settings_read()
+            .chat_tools
+            .native_tools
+            .working_directory
+            .clone();
+        let root = crate::native_tools::default_working_directory(&configured)
+            .ok()
+            .or_else(|| {
+                let trimmed = configured.trim();
+                (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        Self {
+            base_cwd: root.clone(),
+            allowed_watch_roots: vec![root],
+            allow_precheck,
+        }
+    }
+
+    fn for_conversation(
+        app: &AppHandle,
+        conversation_id: &str,
+        enforce_unrestricted_precheck: bool,
+    ) -> Self {
+        let configured = app
+            .state::<AppState>()
+            .settings_read()
+            .chat_tools
+            .native_tools
+            .working_directory
+            .clone();
+        let approval_policy = app
+            .state::<AppState>()
+            .settings_read()
+            .chat_tools
+            .approval_policy
+            .clone();
+        fn push_root(roots: &mut Vec<PathBuf>, path: PathBuf) {
+            if !path.as_os_str().is_empty() && !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+        let mut allowed_watch_roots = Vec::new();
+        let mut allow_precheck = !enforce_unrestricted_precheck;
+        if let Ok(conv) = crate::chat::storage::load_conversation(app, conversation_id) {
+            if enforce_unrestricted_precheck {
+                allow_precheck = if conv.agent_runtime.is_external() {
+                    conv.agent_runtime
+                        .external_agent_id
+                        .as_deref()
+                        .and_then(crate::external_agents::registry::get_agent_def)
+                        .is_some_and(|def| {
+                            def.delegation
+                                .authority(conv.agent_runtime.external_sandbox.as_deref())
+                                == crate::external_agents::delegation::Authority::Unrestricted
+                        })
+                } else {
+                    crate::external_agents::delegation::Authority::builtin(&approval_policy)
+                        == crate::external_agents::delegation::Authority::Unrestricted
+                };
+            }
+            if let Some(worktree) = conv.worktree.as_ref() {
+                push_root(&mut allowed_watch_roots, PathBuf::from(&worktree.path));
+            }
+            if let Some(bot_id) = conv.bot_id.as_deref() {
+                if let Ok(home) = crate::bots::resolve_bot_home(app, bot_id) {
+                    push_root(&mut allowed_watch_roots, home);
+                }
+            }
+            if let Ok(Some(project)) =
+                crate::chat::storage::resolve_conversation_project(app, &conv)
+            {
+                if let Some(root) = project.root_path.as_deref() {
+                    push_root(&mut allowed_watch_roots, PathBuf::from(root));
+                }
+            }
+            if let Some(folder) = conv.folder.as_deref() {
+                push_root(&mut allowed_watch_roots, PathBuf::from(folder));
+            }
+            if let Some(cwd) = conv.external_cwd.as_deref() {
+                push_root(&mut allowed_watch_roots, PathBuf::from(cwd));
+            }
+            for extra in &conv.additional_directories {
+                push_root(&mut allowed_watch_roots, PathBuf::from(&extra.path));
+            }
+        }
+        if allowed_watch_roots.is_empty() {
+            if let Ok(ordinary) =
+                crate::native_tools::ordinary_workspace_directory(&configured, conversation_id)
+            {
+                push_root(&mut allowed_watch_roots, ordinary);
+            } else if let Ok(default_dir) =
+                crate::native_tools::default_working_directory(&configured)
+            {
+                push_root(&mut allowed_watch_roots, default_dir);
+            }
+        }
+        let base_cwd = allowed_watch_roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| super::resolve_precheck_cwd(app, conversation_id));
+        Self {
+            base_cwd,
+            allowed_watch_roots,
+            allow_precheck,
+        }
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_) | Component::ParentDir)
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn normalize_path_for_boundary(path: &Path) -> PathBuf {
+    let lexical = lexical_normalize(path);
+    let mut ancestor = lexical.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(ancestor) {
+            let mut resolved = canon;
+            for segment in tail.into_iter().rev() {
+                resolved.push(segment);
+            }
+            return resolved;
+        }
+        let Some(name) = ancestor.file_name() else {
+            return lexical;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            return lexical;
+        };
+        ancestor = parent;
+    }
+}
+
+fn path_within_root(target: &Path, root: &Path) -> bool {
+    let target_components: Vec<_> = target.components().collect();
+    let root_components: Vec<_> = root.components().collect();
+    if root_components.is_empty() || target_components.len() < root_components.len() {
+        return false;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        root_components
+            .iter()
+            .zip(target_components.iter())
+            .all(|(r, t)| {
+                r.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&t.as_os_str().to_string_lossy())
+            })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        target_components.starts_with(&root_components)
+    }
+}
+
+fn validate_tool_file_watch_path(boundary: &ToolBoundary, raw_path: &str) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("fileWatch 需要 path".into());
+    }
+    let resolved = super::watch::resolve_watch_path(&boundary.base_cwd, trimmed);
+    let normalized_target = normalize_path_for_boundary(&resolved);
+    let within_allowed = boundary.allowed_watch_roots.iter().any(|root| {
+        let normalized_root = normalize_path_for_boundary(root);
+        path_within_root(&normalized_target, &normalized_root)
+    });
+    if !within_allowed {
+        return Err(
+            "文件监听路径超出当前对话允许的工作区目录；如需监听工作区外或系统级路径，请在定时任务界面中手动配置。"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_tool_precheck(
+    boundary: &ToolBoundary,
+    precheck: Option<&PrecheckArgs>,
+) -> Result<(), String> {
+    let has_command = precheck.is_some_and(|spec| !spec.command.trim().is_empty());
+    if has_command && !boundary.allow_precheck {
+        return Err(
+            "当前会话处于受限审批模式，禁止通过 AI 工具自动配置 Shell 预检命令（precheck）；请在定时任务界面中手动配置，或切换到完全自动授权模式。"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub fn handle_conversation_tool_call<'a>(
     app: &'a AppHandle,
     ctx: &'a NativeToolContext,
@@ -223,9 +447,17 @@ pub fn handle_conversation_tool_call<'a>(
         } else {
             ScheduleAccess::NativeWrite
         };
-        let dispatched = dispatch(app, &ctx.conversation_id, access, arguments, |task| {
-            start_run(app, task, RunTrigger::Manual, None)
-        });
+        // Built-in `tool_runtime` gates non-empty `precheck.command` via explicit tool approval
+        // whenever `approval_policy != "auto"`.
+        let boundary = ToolBoundary::for_conversation(app, &ctx.conversation_id, false);
+        let dispatched = dispatch(
+            app,
+            &ctx.conversation_id,
+            access,
+            &boundary,
+            arguments,
+            |task| start_run(app, task, RunTrigger::Manual, None),
+        );
         Ok(match dispatched {
             Ok(value) => result(value, false),
             Err(message) => result(json!({ "error": message }), true),
@@ -247,7 +479,8 @@ pub(crate) fn call_mcp(
     read_only: bool,
     arguments: Value,
 ) -> Result<Value, String> {
-    dispatch_mcp(app, conversation_id, read_only, arguments, |task| {
+    let boundary = ToolBoundary::for_conversation(app, conversation_id, true);
+    dispatch_mcp(app, conversation_id, read_only, &boundary, arguments, |task| {
         start_run(app, task, RunTrigger::Manual, None)
     })
 }
@@ -256,6 +489,7 @@ fn dispatch_mcp<R: Runtime>(
     app: &AppHandle<R>,
     conversation_id: &str,
     read_only: bool,
+    boundary: &ToolBoundary,
     arguments: Value,
     start: impl FnOnce(ScheduledTask) -> Result<TaskRun, String>,
 ) -> Result<Value, String> {
@@ -267,13 +501,14 @@ fn dispatch_mcp<R: Runtime>(
     } else {
         ScheduleAccess::McpWrite
     };
-    dispatch(app, conversation_id, access, arguments, start)
+    dispatch(app, conversation_id, access, boundary, arguments, start)
 }
 
 fn dispatch<R: Runtime>(
     app: &AppHandle<R>,
     conversation_id: &str,
     access: ScheduleAccess,
+    boundary: &ToolBoundary,
     arguments: Value,
     start: impl FnOnce(ScheduledTask) -> Result<TaskRun, String>,
 ) -> Result<Value, String> {
@@ -304,9 +539,13 @@ fn dispatch<R: Runtime>(
         }
         ScheduleAction::Create(args) => {
             validate_automation_prompt(&args.prompt)?;
+            validate_tool_precheck(boundary, args.precheck.as_ref())?;
             let now = now_secs();
             let schedule = schedule_from(args.schedule, args.delay_minutes, now)?
                 .ok_or("需要提供 schedule 或 delay_minutes")?;
+            if let ScheduleRule::FileWatch { ref path, .. } = schedule {
+                validate_tool_file_watch_path(boundary, path)?;
+            }
             let task = svc.save(
                 ScheduledTaskInput {
                     id: None,
@@ -332,8 +571,12 @@ fn dispatch<R: Runtime>(
                 .ok()
                 .filter(|task| task.conversation_id == conversation_id)
                 .ok_or(TASK_NOT_BOUND)?;
+            validate_tool_precheck(boundary, args.precheck.as_ref())?;
             let now = now_secs();
             let schedule = schedule_from(args.schedule, args.delay_minutes, now)?;
+            if let Some(ScheduleRule::FileWatch { ref path, .. }) = schedule {
+                validate_tool_file_watch_path(boundary, path)?;
+            }
             let enabled = args.enabled.unwrap_or(task.enabled);
             let prompt = args.prompt.as_deref().unwrap_or(&task.prompt);
             if enabled || args.prompt.is_some() {
@@ -540,7 +783,8 @@ mod tests {
         read_only: bool,
         arguments: Value,
     ) -> Result<Value, String> {
-        dispatch_mcp(app, conversation_id, read_only, arguments, |task| {
+        let boundary = ToolBoundary::from_app_settings(app, true);
+        dispatch_mcp(app, conversation_id, read_only, &boundary, arguments, |task| {
             let (run, _) = service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
             Ok(run)
         })
@@ -755,11 +999,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = test_app(dir.path(), true);
         let app = app.handle();
+        let boundary = ToolBoundary::from_app_settings(app, true);
         let call_native = |arguments: Value| {
             dispatch(
                 app,
                 "caller",
                 ScheduleAccess::NativeWrite,
+                &boundary,
                 arguments,
                 |task| {
                     let (run, _) =
@@ -875,5 +1121,92 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn tool_file_watch_rejects_out_of_workspace_paths_and_allows_workspace_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let inbox = workspace.join("inbox");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let app = test_app(dir.path(), true);
+        let app = app.handle();
+        let boundary = ToolBoundary {
+            base_cwd: workspace.clone(),
+            allowed_watch_roots: vec![workspace.clone()],
+            allow_precheck: false,
+        };
+
+        // Relative path inside workspace succeeds.
+        let ok = dispatch_mcp(
+            app,
+            "caller",
+            false,
+            &boundary,
+            json!({
+                "action": "create",
+                "prompt": "处理新文件",
+                "schedule": { "kind": "fileWatch", "path": "inbox", "patterns": ["*.csv"] }
+            }),
+            |task| {
+                let (run, _) = service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                Ok(run)
+            },
+        );
+        assert!(ok.is_ok(), "workspace inbox should be allowed: {ok:?}");
+
+        // Out-of-workspace paths (`..`, absolute outside, `/`, `~`) must be rejected.
+        for bad_path in [
+            "../outside",
+            outside.to_str().unwrap(),
+            "/",
+            "~",
+            "~/.ssh",
+        ] {
+            let err = dispatch_mcp(
+                app,
+                "caller",
+                false,
+                &boundary,
+                json!({
+                    "action": "create",
+                    "prompt": "处理新文件",
+                    "schedule": { "kind": "fileWatch", "path": bad_path }
+                }),
+                |task| {
+                    let (run, _) =
+                        service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                    Ok(run)
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("工作区"),
+                "expected workspace boundary error for {bad_path}, got: {err}"
+            );
+        }
+
+        // Restricted boundary rejects precheck shell command on create.
+        let precheck_err = dispatch_mcp(
+            app,
+            "caller",
+            false,
+            &boundary,
+            json!({
+                "action": "create",
+                "prompt": "检查队列",
+                "schedule": { "kind": "interval", "minutes": 5 },
+                "precheck": { "command": "test -f ready.flag" }
+            }),
+            |task| {
+                let (run, _) = service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                Ok(run)
+            },
+        )
+        .unwrap_err();
+        assert!(precheck_err.contains("precheck"));
     }
 }

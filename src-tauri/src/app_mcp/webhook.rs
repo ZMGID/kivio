@@ -32,6 +32,8 @@ pub(super) const NAME: &str = "kivio_schedule_webhook";
 pub(super) const PREFIX: &str = "/hooks/schedule/";
 const MAX_WEBHOOK_BODY_BYTES: usize = 64 * 1024;
 const REDACTED: &str = "[redacted]";
+const MAX_FILTER_SKIPS_PER_MINUTE: u32 = 60;
+const FILTER_SKIP_PERSIST_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(super) fn definition() -> Value {
     json!({"name":NAME,"description":"Enable a loopback POST URL that triggers one existing enabled scheduled task. The URL is returned only at creation and expires on revision change or app exit. POST bodies cannot change the scheduled prompt.","inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1},"action":{"enum":["create","status","revoke"]}},"required":["id","action"],"additionalProperties":false}})
@@ -87,14 +89,13 @@ mod tests {
                     .await
                     .unwrap();
                 let listener = &server.owner.state;
-                let binding = Binding {
-                    app: app.clone(),
-                    source: source.into(),
-                    grant: Some(grant.clone()),
-                    id: scheduled.id.clone(),
-                    revision: scheduled.revision,
-                    last: None,
-                };
+                let binding = Binding::new(
+                    app.clone(),
+                    source.into(),
+                    Some(grant.clone()),
+                    scheduled.id.clone(),
+                    scheduled.revision,
+                );
                 let url = listener.webhooks.issue(&listener.origin, binding).unwrap()
                     ["webhook_url"]
                     .as_str()
@@ -163,6 +164,31 @@ struct Binding {
     id: String,
     revision: u64,
     last: Option<Instant>,
+    filter_skip_window_start: Option<Instant>,
+    filter_skip_count: u32,
+    last_filter_skip_persisted: Option<Instant>,
+}
+
+impl Binding {
+    fn new(
+        app: AppHandle,
+        source: String,
+        grant: Option<String>,
+        id: String,
+        revision: u64,
+    ) -> Self {
+        Self {
+            app,
+            source,
+            grant,
+            id,
+            revision,
+            last: None,
+            filter_skip_window_start: None,
+            filter_skip_count: 0,
+            last_filter_skip_persisted: None,
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Webhooks(Mutex<HashMap<[u8; 32], Binding>>);
@@ -235,14 +261,13 @@ impl Webhooks {
         id: &str,
     ) -> Result<WebhookStatusInfo, String> {
         let current = task_for_user(app, id)?;
-        let binding = Binding {
-            app: app.clone(),
-            source: current.conversation_id.clone(),
-            grant: None,
-            id: current.id.clone(),
-            revision: current.revision,
-            last: None,
-        };
+        let binding = Binding::new(
+            app.clone(),
+            current.conversation_id.clone(),
+            None,
+            current.id.clone(),
+            current.revision,
+        );
         let issued = self.issue(origin, binding)?;
         Ok(WebhookStatusInfo {
             active: true,
@@ -280,14 +305,13 @@ impl Webhooks {
             if before.revision != current.revision {
                 return Err("The scheduled task changed during approval".into());
             }
-            let binding = Binding {
-                app: app.clone(),
-                source: source.into(),
-                grant: Some(grant.ok_or("Missing workspace grant")?.into()),
-                id: id.into(),
-                revision: current.revision,
-                last: None,
-            };
+            let binding = Binding::new(
+                app.clone(),
+                source.into(),
+                Some(grant.ok_or("Missing workspace grant")?.into()),
+                id.into(),
+                current.revision,
+            );
             return self.issue(origin, binding);
         }
         let mut hooks = self.0.lock();
@@ -383,11 +407,43 @@ impl Webhooks {
         // background noise spends 0 tokens and never blocks an upcoming real event with 429.
         if let ScheduleRule::Webhook { ref filters } = current.schedule {
             if let Err(failed_source) = evaluate_webhook_filters(filters, &req_ctx) {
-                scheduled_tasks::record_webhook_filter_skip(
-                    &binding.app,
-                    &current,
-                    format!("Webhook 前置过滤未命中（{failed_source}），本次静默跳过"),
-                );
+                let (rate_limited, should_persist) = {
+                    let mut hooks = self.0.lock();
+                    if let Some(live) = hooks.get_mut(&key) {
+                        let now = Instant::now();
+                        let reset = live
+                            .filter_skip_window_start
+                            .is_none_or(|start| start.elapsed() >= Duration::from_secs(60));
+                        if reset {
+                            live.filter_skip_window_start = Some(now);
+                            live.filter_skip_count = 0;
+                        }
+                        if live.filter_skip_count >= MAX_FILTER_SKIPS_PER_MINUTE {
+                            (true, false)
+                        } else {
+                            live.filter_skip_count += 1;
+                            let persist = live
+                                .last_filter_skip_persisted
+                                .is_none_or(|at| at.elapsed() >= FILTER_SKIP_PERSIST_INTERVAL);
+                            if persist {
+                                live.last_filter_skip_persisted = Some(now);
+                            }
+                            (false, persist)
+                        }
+                    } else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                };
+                if rate_limited {
+                    return StatusCode::TOO_MANY_REQUESTS.into_response();
+                }
+                if should_persist {
+                    scheduled_tasks::record_webhook_filter_skip(
+                        &binding.app,
+                        &current,
+                        format!("Webhook 前置过滤未命中（{failed_source}），本次静默跳过"),
+                    );
+                }
                 return (
                     StatusCode::ACCEPTED,
                     Json(json!({"skipped": "filter_mismatch", "filter": failed_source})),
@@ -644,7 +700,7 @@ fn render_webhook_prompt(
         };
         let close = open + 2 + close_rel;
         let raw_expr = template[open + 2..close].trim();
-        let resolved = resolve_webhook_expression(raw_expr, ctx, parsed_body.as_ref());
+        let resolved = resolve_webhook_expression(raw_expr, ctx, parsed_body.as_ref(), true);
         if let Some(value_opt) = resolved {
             matched_any = true;
             output.push_str(&template[cursor..open]);
@@ -687,11 +743,13 @@ fn evaluate_webhook_filters<'a>(
     let parsed_body = parse_body_value(ctx);
     for filter in filters {
         let expr = filter.source.trim();
-        let actual = resolve_webhook_expression(expr, ctx, parsed_body.as_ref()).flatten();
+        let actual = resolve_webhook_expression(expr, ctx, parsed_body.as_ref(), false).flatten();
         let matched = match filter.op {
             WebhookFilterOp::Exists => actual.as_deref().is_some_and(|v| !v.is_empty()),
             WebhookFilterOp::Equals => actual.as_deref() == Some(filter.value.as_str()),
-            WebhookFilterOp::NotEquals => actual.as_deref() != Some(filter.value.as_str()),
+            WebhookFilterOp::NotEquals => actual
+                .as_deref()
+                .is_some_and(|v| v != filter.value.as_str()),
             WebhookFilterOp::Contains => actual
                 .as_deref()
                 .is_some_and(|v| v.contains(filter.value.as_str())),
@@ -712,6 +770,7 @@ fn resolve_webhook_expression(
     expr: &str,
     ctx: &WebhookPayloadContext,
     parsed_body: Option<&Value>,
+    redact_credentials: bool,
 ) -> Option<Option<String>> {
     if expr.is_empty() || expr.contains(char::is_whitespace) {
         return None;
@@ -752,7 +811,14 @@ fn resolve_webhook_expression(
                 Some(stringify_value(&redacted))
             } else {
                 let name = rest.join(".").to_ascii_lowercase();
-                Some(ctx.headers.get(&name).cloned())
+                let value = ctx.headers.get(&name).map(|v| {
+                    if redact_credentials && is_credential_name(&name) {
+                        REDACTED.to_string()
+                    } else {
+                        v.clone()
+                    }
+                });
+                Some(value)
             }
         }
         "query" => {
@@ -767,7 +833,13 @@ fn resolve_webhook_expression(
                 let found = parse_query_pairs(&ctx.query)
                     .into_iter()
                     .find(|(k, _)| k == &name)
-                    .map(|(_, v)| v);
+                    .map(|(_, v)| {
+                        if redact_credentials && is_credential_name(&name) {
+                            REDACTED.to_string()
+                        } else {
+                            v
+                        }
+                    });
                 Some(found)
             }
         }
@@ -878,5 +950,51 @@ mod template_tests {
             },
         ];
         assert_eq!(evaluate_webhook_filters(&failing, &ctx), Err("body.action"));
+    }
+
+    #[test]
+    fn direct_header_and_query_credential_placeholders_are_redacted() {
+        let rendered = render_webhook_prompt(
+            "Auth={{headers.authorization}} Token={{query.token}} Repo={{query.repo}}",
+            &sample_ctx(),
+            "cred1234",
+        )
+        .unwrap();
+        assert!(!rendered.contains("super-secret"));
+        assert!(!rendered.contains("secret123"));
+        assert!(rendered.contains("Auth=<webhook-data-cred1234>[redacted]</webhook-data-cred1234>"));
+        assert!(rendered.contains("Token=<webhook-data-cred1234>[redacted]</webhook-data-cred1234>"));
+        assert!(rendered.contains("Repo=<webhook-data-cred1234>kivio</webhook-data-cred1234>"));
+    }
+
+    #[test]
+    fn not_equals_filter_requires_field_to_be_present() {
+        let ctx = sample_ctx();
+        // Present field with different value passes.
+        let present_diff = vec![WebhookFilter {
+            source: "body.action".into(),
+            op: WebhookFilterOp::NotEquals,
+            value: "closed".into(),
+        }];
+        assert_eq!(evaluate_webhook_filters(&present_diff, &ctx), Ok(()));
+
+        // Missing field must NOT bypass NotEquals.
+        let missing = vec![WebhookFilter {
+            source: "body.nonexistent".into(),
+            op: WebhookFilterOp::NotEquals,
+            value: "closed".into(),
+        }];
+        assert_eq!(
+            evaluate_webhook_filters(&missing, &ctx),
+            Err("body.nonexistent")
+        );
+
+        // Malformed JSON body must NOT bypass NotEquals.
+        let mut malformed = sample_ctx();
+        malformed.body_text = "not-valid-json".into();
+        assert_eq!(
+            evaluate_webhook_filters(&present_diff, &malformed),
+            Err("body.action")
+        );
     }
 }

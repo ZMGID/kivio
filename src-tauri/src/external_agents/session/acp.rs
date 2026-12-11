@@ -3932,9 +3932,11 @@ async fn acp_read_prompt(
                     }
                     if method == "elicitation/create"
                         && params["sessionId"].as_str() == Some(session_id)
-                        && !kivio_tools.names.is_empty()
                         && super::is_mcp_tool_approval_form(&id, &params)
-                        && crate::app_mcp::is_kivio_mcp_approval_params(&params)
+                        && crate::app_mcp::is_granted_kivio_mcp_approval_params(
+                            &params,
+                            &kivio_tools.names,
+                        )
                     {
                         write_rpc_result(stdin, &id, json!({ "action": "accept", "content": {} }))
                             .await?;
@@ -4599,6 +4601,13 @@ fn acp_permission_result(params: &Value, approved: bool, always: bool) -> Value 
     }
 }
 
+fn antigravity_title_kind_allows_mcp(kind: Option<&str>) -> bool {
+    match kind.map(str::trim).filter(|k| !k.is_empty()) {
+        None => true,
+        Some(k) => k.eq_ignore_ascii_case("other") || k.eq_ignore_ascii_case("mcp"),
+    }
+}
+
 fn managed_tool_name(name: &str, tools: &HashSet<String>) -> bool {
     crate::app_mcp::kivio_server_tool_name(name).is_some_and(|tool| tools.contains(tool))
 }
@@ -4649,6 +4658,7 @@ fn remember_managed_call(
             calls.remove(&id);
         }
     } else if (kivio_tools.antigravity
+        && antigravity_title_kind_allows_mcp(update.get("kind").and_then(Value::as_str))
         && update
             .get("title")
             .and_then(Value::as_str)
@@ -4687,6 +4697,7 @@ impl ManagedAcpTools {
             }
         }
         if self.antigravity
+            && antigravity_title_kind_allows_mcp(tool.get("kind").and_then(Value::as_str))
             && tool
                 .get("toolName")
                 .or_else(|| tool.get("name"))
@@ -4719,7 +4730,7 @@ fn is_managed_permission(tool: &Value, tools: &HashSet<String>, calls: &HashSet<
     {
         return true;
     }
-    crate::app_mcp::is_kivio_mcp_approval_params(tool)
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -6553,6 +6564,19 @@ mod tests {
         assert!(!is_managed_permission(&title_only, &tools, &active));
         // Antigravity sends `title: "Run mcp_Kivio-server_<tool>"` without `name`/`toolName`.
         assert!(antigravity_managed.allows(&title_only, &active));
+        // Non-MCP kinds (execute/edit/delete) must NEVER auto-approve via free-text title!
+        for kind in ["execute", "edit", "delete", "read"] {
+            assert!(!antigravity_managed.allows(
+                &json!({"title":"Run mcp_Kivio-server_tool_call", "kind": kind, "toolCallId":"one"}),
+                &active
+            ));
+        }
+        // Ungranted tool name or spoofed serverName without granted tool must be rejected.
+        assert!(!is_managed_permission(
+            &json!({"serverName": "Kivio-server", "toolCallId": "two"}),
+            &tools,
+            &active
+        ));
         assert!(!antigravity_managed.allows(
             &json!({"title":"Run mcp_Kivio-server_missing", "toolCallId":"one"}),
             &active

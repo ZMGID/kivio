@@ -69,6 +69,7 @@ pub struct BotStore {
     root: PathBuf,
     db: Mutex<Connection>,
     cache: RwLock<BotHotCache>,
+    managed_files_lock: Mutex<()>,
 }
 
 impl BotStore {
@@ -97,6 +98,7 @@ impl BotStore {
             root,
             db: Mutex::new(conn),
             cache: RwLock::new(hot),
+            managed_files_lock: Mutex::new(()),
         };
         // Ensure managed files exist for every registered bot without blocking on errors.
         for bot in store.list_bots() {
@@ -263,7 +265,9 @@ impl BotStore {
         let paths = list_home_skill_paths(&home_dir);
         let mut hasher = Sha256::new();
         for (id, md_path) in &paths {
-            let (mtime_ns, len) = fs::metadata(md_path)
+            let (mtime_ns, len) = fs::symlink_metadata(md_path)
+                .ok()
+                .filter(|meta| meta.is_file())
                 .map(|meta| {
                     let ns = meta
                         .modified()
@@ -300,9 +304,19 @@ impl BotStore {
             .exclusive_skills
             .insert(bot.id.clone(), (fingerprint.clone(), parsed.clone()));
         if had_previous && home_dir.exists() {
-            let _ = sync_managed_home_files(&home_dir, bot);
+            let _ = self.sync_managed_home_files_latest(&bot.id);
         }
         (fingerprint, parsed, had_previous)
+    }
+
+    fn sync_managed_home_files_latest(&self, bot_id: &str) -> Result<(), String> {
+        let _guard = self.managed_files_lock.lock();
+        let latest = self.get_bot(bot_id)?;
+        let home_dir = self.bot_home_dir(&latest);
+        if home_dir.exists() {
+            sync_managed_home_files(&home_dir, &latest)?;
+        }
+        Ok(())
     }
 
     pub fn validate_new_bot_name(&self, raw: &str) -> Result<String, String> {
@@ -558,10 +572,7 @@ impl BotStore {
             Ok(bot)
         })?;
 
-        let home_dir = self.bot_home_dir(&updated);
-        if home_dir.exists() {
-            sync_managed_home_files(&home_dir, &updated)?;
-        }
+        self.sync_managed_home_files_latest(&updated.id)?;
         Ok(updated)
     }
 
@@ -744,7 +755,16 @@ impl BotStore {
         let home = self.bot_home_dir(bot);
         self.verify_home_ownership_cached(&home, &bot.id)?;
         let path = home.join(file_name);
-        let meta = fs::metadata(&path).ok();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("拒绝读取符号链接 {file_name}"));
+                }
+                Some(meta)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("读取 {file_name} 元数据失败: {err}")),
+        };
         let (mtime_ns, len) = meta
             .as_ref()
             .map(|m| {
@@ -1290,7 +1310,7 @@ pub fn list_home_skill_paths(home_dir: &Path) -> Vec<(String, PathBuf)> {
             continue;
         }
         let md = entry.path().join("SKILL.md");
-        if md.is_file() {
+        if fs::symlink_metadata(&md).is_ok_and(|m| m.is_file()) {
             found.push((id, md));
         }
     }
@@ -2206,5 +2226,37 @@ mod tests {
             reopened.get_bot(&bot.id).unwrap().knowledge_base_ids,
             vec!["kb_ops"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bot_home_files_and_exclusive_skills_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside_secret = dir.path().join("outside-secret.txt");
+        fs::write(&outside_secret, "TOP_SECRET_DATA").unwrap();
+
+        let store = BotStore::open(dir.path().join("bots")).unwrap();
+        let (bot, _) = store
+            .create_bot(BotCreateInput {
+                name: "SymlinkGuard".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let home = store.bot_home_dir(&bot);
+
+        // Symlinked SKILL.md must be ignored by `list_home_skill_paths`.
+        let skill_dir = home.join("skills/evil-link");
+        fs::create_dir_all(&skill_dir).unwrap();
+        symlink(&outside_secret, skill_dir.join("SKILL.md")).unwrap();
+        assert!(list_home_skill_paths(&home).is_empty());
+
+        // Symlinked SOUL.md / MEMORY.md must be rejected by `read_cached_entry`.
+        let memory_path = home.join("MEMORY.md");
+        let _ = fs::remove_file(&memory_path);
+        symlink(&outside_secret, &memory_path).unwrap();
+        store.invalidate_file_cache(&bot.id, "MEMORY.md");
+        assert!(store.read_memory_document(&bot.id).is_err());
     }
 }

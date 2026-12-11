@@ -1182,7 +1182,7 @@ fn normalize_imported_transport(server: &CursorMcpServer) -> String {
 }
 
 pub(crate) fn mcp_server_is_runtime_eligible(server: &ChatMcpServer) -> bool {
-    if !server.enabled {
+    if !server.enabled || crate::app_mcp::is_server_name(&server.id) {
         return false;
     }
     // Package ownership must be resolved before the broader catalog-plugin prefix.

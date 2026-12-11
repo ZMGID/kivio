@@ -116,8 +116,7 @@ pub(crate) fn kivio_server_tool_name(raw: &str) -> Option<&str> {
     .then_some(tool)
 }
 
-/// Returns true when a CLI MCP approval / elicitation payload explicitly identifies `Kivio-server`.
-pub(crate) fn is_kivio_mcp_approval_params(params: &Value) -> bool {
+fn has_kivio_server_field(params: &Value) -> bool {
     let server_fields = [
         "serverName",
         "server_name",
@@ -131,7 +130,13 @@ pub(crate) fn is_kivio_mcp_approval_params(params: &Value) -> bool {
             .filter_map(|key| obj.get(*key).and_then(Value::as_str))
             .any(is_server_name)
     };
-    if has_server(params) || params.get("_meta").is_some_and(has_server) {
+    has_server(params) || params.get("_meta").is_some_and(has_server)
+}
+
+/// Returns true when a CLI MCP approval / elicitation payload explicitly identifies `Kivio-server`.
+#[cfg(test)]
+pub(crate) fn is_kivio_mcp_approval_params(params: &Value) -> bool {
+    if has_kivio_server_field(params) {
         return true;
     }
     ["toolName", "tool_name", "name"]
@@ -143,6 +148,39 @@ pub(crate) fn is_kivio_mcp_approval_params(params: &Value) -> bool {
                 .and_then(Value::as_str)
         })
         .any(|name| kivio_server_tool_name(name).is_some())
+}
+
+/// Returns true only when `Kivio-server` was actually injected (`!granted_tools.is_empty()`),
+/// the payload identifies `Kivio-server`, AND any named tool is in `granted_tools`.
+pub(crate) fn is_granted_kivio_mcp_approval_params(
+    params: &Value,
+    granted_tools: &std::collections::HashSet<String>,
+) -> bool {
+    if granted_tools.is_empty() {
+        return false;
+    }
+    let has_server = has_kivio_server_field(params);
+    let mut found_tool_name = false;
+    for key in ["toolName", "tool_name", "name"] {
+        let Some(raw) = params
+            .get(key)
+            .or_else(|| params.get("_meta").and_then(|meta| meta.get(key)))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        found_tool_name = true;
+        if kivio_server_tool_name(raw).is_some_and(|tool| granted_tools.contains(tool)) {
+            return true;
+        }
+        if has_server && granted_tools.contains(raw.trim()) {
+            return true;
+        }
+    }
+    if found_tool_name {
+        return false;
+    }
+    has_server
 }
 pub(crate) const MAX_CALLS: usize = 8;
 const MAX_CHAT_BODY: usize = 4 * 1024 * 1024;
@@ -2760,7 +2798,7 @@ mod tests {
             json!({
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": {"name": html_render::HTML_RENDER_TOOL, "arguments": {
-                    "html": first_html, "title": title, "height": 2001
+                    "html": first_html, "title": "", "height": 420
                 }}
             }),
         )
@@ -3330,5 +3368,32 @@ mod tests {
         assert!(is_kivio_mcp_approval_params(&json!({"toolName": "mcp__Kivio-server__delegate_task"})));
         assert!(!is_kivio_mcp_approval_params(&json!({"serverName": "calendar"})));
         assert!(!is_kivio_mcp_approval_params(&json!({"toolName": "Bash"})));
+
+        let empty = std::collections::HashSet::new();
+        let granted = std::collections::HashSet::from(["delegate_task".to_string()]);
+        assert!(!is_granted_kivio_mcp_approval_params(
+            &json!({"serverName": "Kivio-server"}),
+            &empty
+        ));
+        assert!(is_granted_kivio_mcp_approval_params(
+            &json!({"serverName": "Kivio-server"}),
+            &granted
+        ));
+        assert!(is_granted_kivio_mcp_approval_params(
+            &json!({"serverName": "Kivio-server", "toolName": "delegate_task"}),
+            &granted
+        ));
+        assert!(is_granted_kivio_mcp_approval_params(
+            &json!({"toolName": "mcp__Kivio-server__delegate_task"}),
+            &granted
+        ));
+        assert!(!is_granted_kivio_mcp_approval_params(
+            &json!({"serverName": "Kivio-server", "toolName": "ungranted_tool"}),
+            &granted
+        ));
+        assert!(!is_granted_kivio_mcp_approval_params(
+            &json!({"toolName": "mcp__Kivio-server__ungranted_tool"}),
+            &granted
+        ));
     }
 }

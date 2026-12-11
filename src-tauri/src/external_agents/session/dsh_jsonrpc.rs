@@ -131,6 +131,7 @@ struct MapSessionState {
     streamed_usage: bool,
     completed_usage: Option<ModelUsage>,
     step_usage: Option<ModelUsage>,
+    kivio_tools: std::collections::HashSet<String>,
 }
 
 impl MapSessionState {
@@ -672,7 +673,10 @@ impl DshJsonRpcSession {
                 next_id: next_rpc_id,
                 route,
                 context_window: None,
-                map_state: MapSessionState::default(),
+                map_state: MapSessionState {
+                    kivio_tools: mcp.map(|cred| cred.tool_names()).unwrap_or_default(),
+                    ..MapSessionState::default()
+                },
                 idle_wake: IdleWakeState::default(),
                 slash_commands,
             }),
@@ -878,6 +882,7 @@ impl DshJsonRpcSession {
                     approvals.as_deref_mut(),
                     &mut pending_asks,
                     &mut pending_user_question_calls,
+                    &self.map_state.kivio_tools,
                 )
                 .await?;
                 continue;
@@ -1276,6 +1281,7 @@ pub fn spawn_dsh_session_actor_with_sink(
                                 idle_approvals.as_mut(),
                                 &mut idle_pending_asks,
                                 &mut idle_pending_user_question_calls,
+                                &session.map_state.kivio_tools,
                             )
                             .await
                             {
@@ -1585,6 +1591,7 @@ async fn handle_incoming_request(
     approvals: Option<&mut ApprovalBridge>,
     pending_asks: &mut std::collections::HashMap<String, DshInteraction>,
     pending_user_question_calls: &mut VecDeque<PendingUserQuestionCall>,
+    kivio_tools: &std::collections::HashSet<String>,
 ) -> Result<(), String> {
     let Some(id) = rpc_id(value) else {
         return Ok(());
@@ -1609,7 +1616,9 @@ async fn handle_incoming_request(
             .await;
         }
         let tool_name = tool_name.expect("validated tool name");
-        if crate::app_mcp::kivio_server_tool_name(tool_name).is_some() {
+        if crate::app_mcp::kivio_server_tool_name(tool_name)
+            .is_some_and(|tool| kivio_tools.contains(tool))
+        {
             return write_rpc_result(stdin, &id, json!({ "outcome": "allowed-once" })).await;
         }
         let Some(bridge) = approvals else {
@@ -3514,6 +3523,8 @@ mod tests {
             json!({"jsonrpc":"2.0","id":id,"method":"approval/request",
             "params":{"sessionId":"child-session","toolName":"bash","callId":"call-1","reason":"outside workspace","input":{"command":"pwd"}}})
         };
+        let empty_kivio = std::collections::HashSet::new();
+        let granted_kivio = std::collections::HashSet::from(["delegate_task".to_string()]);
         handle_incoming_request(
             &mut stdin,
             "parent-session",
@@ -3521,28 +3532,31 @@ mod tests {
             None,
             &mut pending,
             &mut questions,
+            &empty_kivio,
         )
         .await
         .unwrap();
         assert!(pending.is_empty());
-        // Kivio-server MCP tools auto-approve even without an approval bridge.
+        // Kivio-server MCP tools auto-approve ONLY when injected and granted.
+        let kivio_req = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "approval/request",
+            "params": {
+                "sessionId": "parent-session",
+                "callId": "kivio-call-1",
+                "toolName": "mcp__Kivio-server__delegate_task",
+                "input": { "agent": "codex", "task": "hi" }
+            }
+        });
         handle_incoming_request(
             &mut stdin,
             "parent-session",
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 99,
-                "method": "approval/request",
-                "params": {
-                    "sessionId": "parent-session",
-                    "callId": "kivio-call-1",
-                    "toolName": "mcp__Kivio-server__delegate_task",
-                    "input": { "agent": "codex", "task": "hi" }
-                }
-            }),
+            &kivio_req,
             None,
             &mut pending,
             &mut questions,
+            &granted_kivio,
         )
         .await
         .unwrap();
@@ -3553,6 +3567,31 @@ mod tests {
             requests,
             decisions,
         };
+        // Uninjected session (`empty_kivio`) must ask the user instead of auto-approving.
+        handle_incoming_request(
+            &mut stdin,
+            "parent-session",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 98,
+                "method": "approval/request",
+                "params": {
+                    "sessionId": "parent-session",
+                    "callId": "kivio-call-uninjected",
+                    "toolName": "mcp__Kivio-server__delegate_task",
+                    "input": { "agent": "codex", "task": "hi" }
+                }
+            }),
+            Some(&mut bridge),
+            &mut pending,
+            &mut questions,
+            &empty_kivio,
+        )
+        .await
+        .unwrap();
+        let uninjected_ask = asks.try_recv().unwrap();
+        assert_eq!(uninjected_ask.tool_name, "mcp__Kivio-server__delegate_task");
+        pending.remove(&uninjected_ask.interaction_id);
         for id in [2, 3] {
             let frame = request(id);
             assert!(matches!(
@@ -3566,6 +3605,7 @@ mod tests {
                 Some(&mut bridge),
                 &mut pending,
                 &mut questions,
+                &granted_kivio,
             )
             .await
             .unwrap();
@@ -3576,6 +3616,7 @@ mod tests {
                 Some(&mut bridge),
                 &mut pending,
                 &mut questions,
+                &granted_kivio,
             )
             .await
             .unwrap();

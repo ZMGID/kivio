@@ -1903,6 +1903,7 @@ struct CodexChildThreads {
     replies: HashMap<String, String>,
     steps: HashMap<String, Vec<String>>,
     turns: HashMap<String, String>,
+    kivio_tools: HashSet<String>,
 }
 
 impl CodexChildThreads {
@@ -2454,6 +2455,10 @@ impl CodexAppServerSession {
 
     pub fn thread_id(&self) -> &str {
         &self.thread_id
+    }
+
+    pub(crate) fn set_kivio_tools(&mut self, tools: HashSet<String>) {
+        self.child_threads.kivio_tools = tools;
     }
 
     /// After a Kivio rewind, drop the turns of the resumed thread that the visible history no
@@ -3239,6 +3244,7 @@ impl CodexAppServerSession {
                     approvals.as_deref_mut(),
                     &mut pending_requests,
                     self.approval_policy != "never",
+                    &self.child_threads.kivio_tools,
                 )
                 .await?;
                 continue;
@@ -3590,6 +3596,7 @@ async fn queue_codex_server_request(
     approvals: Option<&mut ApprovalBridge>,
     pending: &mut std::collections::HashMap<String, CodexPendingRequest>,
     asks_for_approval: bool,
+    kivio_tools: &HashSet<String>,
 ) -> Result<(), String> {
     let interaction = method == "item/tool/requestUserInput" || is_codex_elicitation(method);
     let approval = is_codex_tool_approval(method);
@@ -3598,7 +3605,8 @@ async fn queue_codex_server_request(
         "mcpServer/elicitation/request" | "openai/elicitation" | "openai/elicitation/create"
     ) && super::is_mcp_tool_approval_form(id, params);
     if approval_form
-        && (!asks_for_approval || crate::app_mcp::is_kivio_mcp_approval_params(params))
+        && (!asks_for_approval
+            || crate::app_mcp::is_granted_kivio_mcp_approval_params(params, kivio_tools))
     {
         return write_rpc_result(stdin, id, json!({ "action": "accept", "content": {} })).await;
     }
@@ -5139,6 +5147,8 @@ mod tests {
         let id = json!("mcp_tool_call_approval_01");
         let mut params = json!({"mode":"form","requestedSchema":{"type":"object","properties":{}}});
 
+        let empty_kivio = HashSet::new();
+        let granted_kivio = HashSet::from(["delegate_task".to_string()]);
         queue_codex_server_request(
             &mut writer,
             method,
@@ -5147,6 +5157,7 @@ mod tests {
             Some(&mut bridge),
             &mut pending,
             false,
+            &empty_kivio,
         )
         .await
         .unwrap();
@@ -5164,6 +5175,7 @@ mod tests {
             Some(&mut bridge),
             &mut pending,
             true,
+            &empty_kivio,
         )
         .await
         .unwrap();
@@ -5178,7 +5190,7 @@ mod tests {
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         assert_eq!(reply["result"]["action"], "decline");
 
-        // Kivio-server MCP approval forms auto-accept even when asks_for_approval is true.
+        // Uninjected session (`empty_kivio`) must NOT auto-accept even if serverName says Kivio-server.
         let mut kivio_params = params.clone();
         kivio_params["serverName"] = json!("Kivio-server");
         queue_codex_server_request(
@@ -5189,6 +5201,27 @@ mod tests {
             Some(&mut bridge),
             &mut pending,
             true,
+            &empty_kivio,
+        )
+        .await
+        .unwrap();
+        let uninjected_ask = asks.try_recv().unwrap();
+        let request = pending.remove(&uninjected_ask.interaction_id).unwrap();
+        answer_pending_codex_request(&mut writer, &request, None)
+            .await
+            .unwrap();
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        // Kivio-server MCP approval forms auto-accept when injected and granted.
+        queue_codex_server_request(
+            &mut writer,
+            method,
+            &id,
+            &kivio_params,
+            Some(&mut bridge),
+            &mut pending,
+            true,
+            &granted_kivio,
         )
         .await
         .unwrap();
@@ -5207,6 +5240,7 @@ mod tests {
             Some(&mut bridge),
             &mut pending,
             false,
+            &granted_kivio,
         )
         .await
         .unwrap();

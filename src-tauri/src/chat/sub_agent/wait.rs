@@ -204,6 +204,22 @@ struct CoordinationIo<W, C, P> {
     persist_message: P,
 }
 
+fn format_stalled_waiters_message(blocking: &[String]) -> String {
+    let (verb, pronoun) = if blocking.len() == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    let names = blocking
+        .iter()
+        .map(|id| format!("`{id}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{names} {verb} waiting on you, and nothing will wake you once your turn ends: message {pronoun} first."
+    )
+}
+
 fn stalled_waiters_on_main(
     manager: &super::SubAgentManager,
     root: &str,
@@ -365,6 +381,28 @@ where
                 &[],
             ));
         }
+        if asked.is_empty() {
+            let running_jobs = manager.jobs.running(root, owner);
+            let blocking = stalled_waiters_on_main(
+                manager,
+                root,
+                owner,
+                &running_jobs,
+                &io.service_ids,
+                (io.has_external_wake)(),
+            );
+            if !blocking.is_empty() {
+                drop(hold.take());
+                let job_refs: Vec<_> = running_jobs.iter().collect();
+                let mut body = String::new();
+                write_still_running(&mut body, job_refs.iter().copied());
+                if !body.is_empty() {
+                    body.push_str("\n\n");
+                }
+                body.push_str(&format_stalled_waiters_message(&blocking));
+                return Ok(result(body, &job_refs));
+            }
+        }
         tokio::select! {
             biased;
             _ = &mut cancelled => return Err("cancelled".into()),
@@ -390,17 +428,7 @@ where
                     (io.has_external_wake)(),
                 );
                 let next = if !blocking.is_empty() {
-                    let (verb, pronoun) = if blocking.len() == 1 {
-                        ("is", "it")
-                    } else {
-                        ("are", "them")
-                    };
-                    let names = blocking
-                        .iter()
-                        .map(|id| format!("`{id}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("{names} {verb} waiting on you, and nothing will wake you once your turn ends: message {pronoun} first.")
+                    format_stalled_waiters_message(&blocking)
                 } else if owner == super::MAIN_AGENT_ID {
                     "Nothing else left? End your turn: results and messages start your next one.".into()
                 } else {
@@ -1846,6 +1874,47 @@ mod tests {
             "unexpected elapsed report: {content}"
         );
         assert!(!content.contains("End your turn"));
+        drop(child_hold);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn main_wait_returns_immediately_on_stalled_waiter_deadlock() {
+        let manager = SubAgentManager::default();
+        manager.registry.register(
+            serde_json::from_value(json!({
+                "id":"WorkerA", "root":"root", "parentId":"Main", "generation":0,
+                "displayName":"WorkerA", "agentType":"task", "status":"running", "depth":1,
+                "childConversationId":"subagent-root-WorkerA", "runId":null,
+                "sessionFile":"WorkerA.jsonl", "outputFile":"WorkerA.md", "lastActivity":0,
+                "activity":null, "published":true,
+            }))
+            .unwrap(),
+        );
+        manager
+            .jobs
+            .register("root", "Main", "WorkerA", "implement");
+        let mut waiting = Box::pin(test_coordinated_wait(
+            &manager,
+            pending(),
+            pending(),
+            |_| {},
+        ));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        // As soon as WorkerA blocks on Main, wait must surface the deadlock immediately (0s elapsed).
+        let child_hold = manager.awaits.hold(
+            "root",
+            "WorkerA",
+            vec!["Main".into()],
+            manager.irc.mark(),
+            false,
+        );
+        let std::task::Poll::Ready(output) = futures::poll!(&mut waiting) else {
+            panic!("main wait must surface Main<->Subagent deadlock immediately without waiting 4m");
+        };
+        let content = output.unwrap().content;
+        assert!(content.contains(
+            "`WorkerA` is waiting on you, and nothing will wake you once your turn ends: message it first."
+        ));
         drop(child_hold);
     }
 }

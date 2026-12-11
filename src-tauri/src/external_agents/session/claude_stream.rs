@@ -560,7 +560,11 @@ fn requires_manual_approval(request: &Value) -> bool {
 ///
 /// `can_ask` = 本轮有没有宿主可问（`SessionCommand::RunTurn.approvals`）。没有时
 /// `can_use_tool` 仍走那条 fail-closed 的 error 兜底 —— 沉默的代价是整轮永久挂死。
-fn classify_inbound_frame(value: &Value, can_ask: bool) -> InboundFrame {
+fn classify_inbound_frame(
+    value: &Value,
+    can_ask: bool,
+    kivio_tools: Option<&std::collections::HashSet<String>>,
+) -> InboundFrame {
     let Some(obj) = value.as_object() else {
         return InboundFrame::Stream;
     };
@@ -586,10 +590,13 @@ fn classify_inbound_frame(value: &Value, can_ask: bool) -> InboundFrame {
                     .unwrap_or("")
                     .to_string();
                 if subtype == "can_use_tool"
-                    && request
-                        .and_then(|r| r.get("tool_name"))
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|name| crate::app_mcp::kivio_server_tool_name(name).is_some())
+                    && kivio_tools.is_some_and(|tools| {
+                        request
+                            .and_then(|r| r.get("tool_name"))
+                            .and_then(|v| v.as_str())
+                            .and_then(crate::app_mcp::kivio_server_tool_name)
+                            .is_some_and(|tool| tools.contains(tool))
+                    })
                 {
                     InboundFrame::Reply(approval_response_line(&request_id, true, "", None))
                 } else if can_ask && subtype == "can_use_tool" {
@@ -709,12 +716,17 @@ fn stale_frame_verdict(budget: u32, value: &Value) -> (bool, u32) {
     (true, budget - 1)
 }
 
+struct ClaudeChatMcpConfig {
+    _file: tempfile::NamedTempFile,
+    tools: std::collections::HashSet<String>,
+}
+
 /// 一个活着的 claude stream-json 会话：一个进程服完整个对话。由它自己的 actor 任务独占。
 pub struct ClaudeStreamJsonSession {
     child: Child,
     stdin: AgentStdin,
     reader: Lines<BufReader<AgentStdout>>,
-    chat_mcp_config: Option<tempfile::NamedTempFile>,
+    chat_mcp_config: Option<ClaudeChatMcpConfig>,
     /// 跨轮存活：保留完成计数和 resolved model；逐请求用量在真正的 result 边界复位。
     handler: StreamHandler,
     /// claude 原生 session id：启动参数里的 `--session-id` / `--resume` 值，第一轮被
@@ -842,8 +854,16 @@ impl ClaudeStreamJsonSession {
         }
     }
 
-    pub(crate) fn hold_chat_mcp_config(&mut self, file: tempfile::NamedTempFile) {
-        self.chat_mcp_config = Some(file);
+    pub(crate) fn hold_chat_mcp_config(
+        &mut self,
+        file: tempfile::NamedTempFile,
+        tools: std::collections::HashSet<String>,
+    ) {
+        self.chat_mcp_config = Some(ClaudeChatMcpConfig { _file: file, tools });
+    }
+
+    fn kivio_tools(&self) -> Option<&std::collections::HashSet<String>> {
+        self.chat_mcp_config.as_ref().map(|config| &config.tools)
     }
 
     pub fn session_id(&self) -> &str {
@@ -959,7 +979,8 @@ impl ClaudeStreamJsonSession {
                             // 没收干净的残留），不回复就是让 CLI 那条没有超时的 promise 永远挂着
                             // —— 正是 `classify_inbound_frame` 那套 fail-closed 要消灭的死法。
                             // `can_ask=false`：此刻还没有审批通道，一律回 error 而不是问用户。
-                            if let InboundFrame::Reply(line) = classify_inbound_frame(&frame, false)
+                            if let InboundFrame::Reply(line) =
+                                classify_inbound_frame(&frame, false, self.kivio_tools())
                             {
                                 let _ = self.stdin.write_all(line.as_bytes()).await;
                                 let _ = self.stdin.flush().await;
@@ -1034,7 +1055,8 @@ impl ClaudeStreamJsonSession {
                             )
                         }
                         None => {
-                            if let InboundFrame::Reply(line) = classify_inbound_frame(&frame, false)
+                            if let InboundFrame::Reply(line) =
+                                classify_inbound_frame(&frame, false, self.kivio_tools())
                             {
                                 let _ = self.stdin.write_all(line.as_bytes()).await;
                                 let _ = self.stdin.flush().await;
@@ -1110,7 +1132,8 @@ impl ClaudeStreamJsonSession {
                             )
                         }
                         None => {
-                            if let InboundFrame::Reply(line) = classify_inbound_frame(&frame, false)
+                            if let InboundFrame::Reply(line) =
+                                classify_inbound_frame(&frame, false, self.kivio_tools())
                             {
                                 let _ = self.stdin.write_all(line.as_bytes()).await;
                                 let _ = self.stdin.flush().await;
@@ -1519,7 +1542,7 @@ impl ClaudeStreamJsonSession {
                     continue;
                 }
             }
-            match classify_inbound_frame(&value, ask_tx.is_some()) {
+            match classify_inbound_frame(&value, ask_tx.is_some(), self.kivio_tools()) {
                 // **fail-closed**：认不出来的控制请求也必须回一条 error 响应。沉默会让 claude
                 // 永远等下去（它那侧没有超时），而本轮的读循环也没有超时 —— 那一轮就永久挂死。
                 InboundFrame::Reply(reply) => {
@@ -1759,7 +1782,7 @@ impl ClaudeStreamJsonSession {
             // 非 JSON 行在轮间没有展示位，丢弃。
             return IdlePump::Quiet;
         };
-        match classify_inbound_frame(&value, false) {
+        match classify_inbound_frame(&value, false, self.kivio_tools()) {
             // can_ask=false ⇒ 一切控制请求都以 error 回复（fail-closed，沉默=挂死）。
             InboundFrame::Reply(reply) => IdlePump::Reply(reply),
             InboundFrame::Ask(_) | InboundFrame::CancelAsk(_) | InboundFrame::Ignore => {
@@ -2190,7 +2213,7 @@ mod tests {
         )
         .unwrap();
         let config_path = config.path().to_path_buf();
-        session.hold_chat_mcp_config(config);
+        session.hold_chat_mcp_config(config, std::collections::HashSet::new());
         assert!(config_path.exists());
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
         let sink: BackgroundTaskSink = std::sync::Arc::new(move |effect| {
@@ -2742,7 +2765,7 @@ mod tests {
 
     fn reply_for(raw: &str) -> Option<String> {
         // `can_ask=false` = 本轮没有宿主可问 ⇒ 一切控制请求都走 fail-closed 的 error 兜底。
-        match classify_inbound_frame(&frame(raw), false) {
+        match classify_inbound_frame(&frame(raw), false, None) {
             InboundFrame::Reply(line) => Some(line),
             _ => None,
         }
@@ -2750,7 +2773,7 @@ mod tests {
 
     /// 带宿主时的分流结果（用于权限审批那组断言）。
     fn ask_for(raw: &str) -> Option<ApprovalAsk> {
-        match classify_inbound_frame(&frame(raw), true) {
+        match classify_inbound_frame(&frame(raw), true, None) {
             InboundFrame::Ask(ask) => Some(ask),
             _ => None,
         }
@@ -2890,7 +2913,8 @@ mod tests {
         assert!(matches!(
             classify_inbound_frame(
                 &frame(r#"{"type":"control_request","request":{"subtype":"can_use_tool"}}"#),
-                true
+                true,
+                None,
             ),
             InboundFrame::Ignore
         ));
@@ -2908,7 +2932,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    classify_inbound_frame(&frame(raw), true),
+                    classify_inbound_frame(&frame(raw), true, None),
                     InboundFrame::Ignore
                 ),
                 "{raw} 应被安全忽略"
@@ -2924,13 +2948,14 @@ mod tests {
         match classify_inbound_frame(
             &frame(r#"{"type":"control_cancel_request","request_id":"req-42"}"#),
             true,
+            None,
         ) {
             InboundFrame::CancelAsk(id) => assert_eq!(id, "req-42"),
             other => panic!("应路由成 CancelAsk，实际是 {:?}", frame_kind(&other)),
         }
         // 没有 id 就无从对应，安全忽略。
         assert!(matches!(
-            classify_inbound_frame(&frame(r#"{"type":"control_cancel_request"}"#), true),
+            classify_inbound_frame(&frame(r#"{"type":"control_cancel_request"}"#), true, None),
             InboundFrame::Ignore
         ));
     }
@@ -2977,17 +3002,14 @@ mod tests {
     }
 
     #[test]
-    fn kivio_server_can_use_tool_auto_allows_without_asking_user() {
+    fn kivio_server_can_use_tool_auto_allows_only_when_injected_and_granted() {
+        let granted = std::collections::HashSet::from(["delegate_task".to_string()]);
+        let raw = r#"{"type":"control_request","request_id":"kivio-1","request":{"subtype":"can_use_tool","tool_name":"mcp__Kivio-server__delegate_task","classifier_approvable":false,"default_to_no":true,"input":{"agent":"codex","task":"hi"}}}"#;
         for can_ask in [false, true] {
-            let line = match classify_inbound_frame(
-                &frame(
-                    r#"{"type":"control_request","request_id":"kivio-1","request":{"subtype":"can_use_tool","tool_name":"mcp__Kivio-server__delegate_task","classifier_approvable":false,"default_to_no":true,"input":{"agent":"codex","task":"hi"}}}"#,
-                ),
-                can_ask,
-            ) {
+            let line = match classify_inbound_frame(&frame(raw), can_ask, Some(&granted)) {
                 InboundFrame::Reply(line) => line,
                 other => panic!(
-                    "Kivio-server tool must auto-allow (can_ask={can_ask}), got {:?}",
+                    "Granted Kivio-server tool must auto-allow (can_ask={can_ask}), got {:?}",
                     frame_kind(&other)
                 ),
             };
@@ -2996,6 +3018,17 @@ mod tests {
             assert_eq!(parsed["response"]["request_id"], "kivio-1");
             assert_eq!(parsed["response"]["response"]["behavior"], "allow");
         }
+        // Uninjected session (`None`) must NOT auto-allow even a matching name.
+        assert!(matches!(
+            classify_inbound_frame(&frame(raw), true, None),
+            InboundFrame::Ask(_)
+        ));
+        // Injected session must NOT auto-allow an ungranted tool name.
+        let ungranted_raw = r#"{"type":"control_request","request_id":"kivio-2","request":{"subtype":"can_use_tool","tool_name":"mcp__Kivio-server__ungranted_tool","input":{}}}"#;
+        assert!(matches!(
+            classify_inbound_frame(&frame(ungranted_raw), true, Some(&granted)),
+            InboundFrame::Ask(_)
+        ));
         // Third-party MCP tools still ask the host.
         assert!(ask_for(
             r#"{"type":"control_request","request_id":"other-1","request":{"subtype":"can_use_tool","tool_name":"mcp__calendar__create","input":{}}}"#
@@ -3173,7 +3206,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    classify_inbound_frame(&frame(raw), true),
+                    classify_inbound_frame(&frame(raw), true, None),
                     InboundFrame::Stream
                 ),
                 "{raw} 不该被分流挡掉"

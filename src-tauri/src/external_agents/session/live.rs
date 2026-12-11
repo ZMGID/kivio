@@ -533,6 +533,9 @@ impl SessionControl {
             })),
         }
     }
+    pub(crate) fn instance_id(&self) -> Option<uuid::Uuid> {
+        Some(self.instance_id)
+    }
     pub(crate) fn observe_generation(
         &self,
         generation: u64,

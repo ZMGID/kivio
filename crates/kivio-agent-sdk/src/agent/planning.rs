@@ -500,6 +500,13 @@ fn empty_assistant_response_diagnostic_error(
     )
 }
 
+#[derive(Debug)]
+pub(crate) struct StreamCallError {
+    pub(crate) error: ModelError,
+    pub(crate) usage: Option<crate::model::ModelUsage>,
+    pub(crate) billing_usage: Option<crate::model::ModelUsage>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_model_call<'a>(
     runtime: &dyn super::provider_runtime::ModelRuntime,
@@ -515,7 +522,7 @@ pub(crate) async fn stream_model_call<'a>(
         &'a dyn super::execute::ToolExecutor,
         &'a super::execute::ToolExecutionContext,
     )>,
-) -> Result<GenerateOutput, ModelError> {
+) -> Result<GenerateOutput, StreamCallError> {
     let label = call.metadata.label.clone();
     let mut sink = AgentStreamSink::new(
         host,
@@ -548,7 +555,11 @@ pub(crate) async fn stream_model_call<'a>(
             .unwrap_or_else(|| sink.snapshot().0);
         let text = sanitize_assistant_text_response(&text);
         error.partial_text = (!text.trim().is_empty()).then_some(text);
-        error
+        StreamCallError {
+            error,
+            usage: None,
+            billing_usage: None,
+        }
     })?;
     if !sink.request_was_started() {
         return Ok(output);
@@ -572,9 +583,18 @@ pub(crate) async fn stream_model_call<'a>(
             .is_some_and(|reason| reason.kind == FinishKind::Length)
         {
             sink.discard_attempt();
-            return Err(empty_length_stop_error(&label, &stream_output, 0));
+            let error = empty_length_stop_error(&label, &stream_output, 0);
+            return Err(StreamCallError {
+                error,
+                usage: stream_output.usage,
+                billing_usage: stream_output.billing_usage,
+            });
         }
-        return Err(ModelError::with_kind(message, ModelErrorKind::EmptyResponse));
+        return Err(StreamCallError {
+            error: ModelError::with_kind(message, ModelErrorKind::EmptyResponse),
+            usage: stream_output.usage,
+            billing_usage: stream_output.billing_usage,
+        });
     }
     Ok(stream_output)
 }

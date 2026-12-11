@@ -679,8 +679,12 @@ fn contains_path_prefix_with_boundary(text: &str, prefix: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    for (idx, _) in text.match_indices(trimmed) {
-        let after = &text[idx + trimmed.len()..];
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let (haystack, needle) = (text.to_lowercase(), trimmed.to_lowercase());
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (haystack, needle) = (text, trimmed);
+    for (idx, _) in haystack.match_indices(&needle) {
+        let after = &haystack[idx + needle.len()..];
         let boundary = after.chars().next().is_none_or(|ch| {
             matches!(
                 ch,
@@ -761,9 +765,10 @@ fn check_bot_role_workspace_boundary(
     )
 }
 
-fn resolve_requested_knowledge_base_ids(
-    app: &AppHandle,
+fn resolve_requested_knowledge_base_ids_from_pairs(
+    libraries: &[(&str, &str)],
     requested: Option<&[String]>,
+    allowed_for_bot: Option<&[String]>,
 ) -> Result<Option<Vec<String>>, String> {
     let Some(raw_list) = requested else {
         return Ok(None);
@@ -777,16 +782,28 @@ fn resolve_requested_knowledge_base_ids(
     if cleaned.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let libraries = crate::chat::knowledge_base::load_libraries(app)?;
+    let visible: Vec<&(&str, &str)> = if let Some(allowed) = allowed_for_bot {
+        libraries
+            .iter()
+            .filter(|(id, _)| allowed.iter().any(|allowed_id| allowed_id == id))
+            .collect()
+    } else {
+        libraries.iter().collect()
+    };
     let mut resolved = Vec::with_capacity(cleaned.len());
     for needle in cleaned {
-        let Some(matched) = libraries
+        let Some((matched_id, _)) = visible
             .iter()
-            .find(|lib| lib.id == needle || lib.name.eq_ignore_ascii_case(needle))
+            .find(|(id, name)| *id == needle || name.eq_ignore_ascii_case(needle))
         else {
-            let available: Vec<String> = libraries
+            if allowed_for_bot.is_some() {
+                return Err(format!(
+                    "找不到当前 Bot 已授权的知识库「{needle}」（Bot 只能为新 Bot 挂载自身已挂载的知识库）"
+                ));
+            }
+            let available: Vec<String> = visible
                 .iter()
-                .map(|lib| format!("{} ({})", lib.name, lib.id))
+                .map(|(id, name)| format!("{name} ({id})"))
                 .collect();
             let hint = if available.is_empty() {
                 "当前应用尚未创建任何知识库".to_string()
@@ -795,11 +812,27 @@ fn resolve_requested_knowledge_base_ids(
             };
             return Err(format!("找不到知识库「{needle}」；{hint}"));
         };
-        if !resolved.iter().any(|id| id == &matched.id) {
-            resolved.push(matched.id.clone());
+        if !resolved.iter().any(|id| id == matched_id) {
+            resolved.push((*matched_id).to_string());
         }
     }
     Ok(Some(resolved))
+}
+
+fn resolve_requested_knowledge_base_ids(
+    app: &AppHandle,
+    requested: Option<&[String]>,
+    allowed_for_bot: Option<&[String]>,
+) -> Result<Option<Vec<String>>, String> {
+    if requested.is_none() {
+        return Ok(None);
+    }
+    let libraries = crate::chat::knowledge_base::load_libraries(app)?;
+    let pairs: Vec<(&str, &str)> = libraries
+        .iter()
+        .map(|lib| (lib.id.as_str(), lib.name.as_str()))
+        .collect();
+    resolve_requested_knowledge_base_ids_from_pairs(&pairs, requested, allowed_for_bot)
 }
 
 fn build_bot_created_receipt(summary: &BotSummary, delivery: Option<Value>) -> Value {
@@ -1177,9 +1210,16 @@ pub async fn execute_bot_tool(
                         &bots.store,
                         effective_role.as_deref(),
                     )?;
+                    let caller_bot_allowed_kbs = conv
+                        .bot_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(|_| super::effective_knowledge_base_ids(app, conv));
                     let knowledge_base_ids = resolve_requested_knowledge_base_ids(
                         app,
                         args.knowledge_base_ids.as_deref(),
+                        caller_bot_allowed_kbs.as_deref(),
                     )?;
                     let (summary, _home_conv) = super::create_bot_and_home_chat_with_kickoff(
                         app,
@@ -1540,8 +1580,11 @@ pub async fn execute_voice_bot_tool(app: &AppHandle, arguments: &Value) -> Resul
             };
 
             check_bot_role_workspace_boundary(app, &bots.store, effective_role.as_deref())?;
-            let knowledge_base_ids =
-                resolve_requested_knowledge_base_ids(app, args.knowledge_base_ids.as_deref())?;
+            let knowledge_base_ids = resolve_requested_knowledge_base_ids(
+                app,
+                args.knowledge_base_ids.as_deref(),
+                None,
+            )?;
             let (summary, _home_conv) = super::create_bot_and_home_chat_with_kickoff(
                 app,
                 BotCreateInput {
@@ -1837,5 +1880,35 @@ mod send_argument_tests {
             Some("审查 /Users/demo/Projects/app"),
         )
         .is_ok());
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        assert!(validate_bot_role_not_in_generic_workspace(
+            Some(generic_ws),
+            Some(home_dir),
+            bots_root,
+            Some("把资料放到 /users/demo/kivio/workspace/refs/ 目录"),
+        )
+        .is_err());
+
+        // Bot callers can only mount KBs already authorized on themselves and errors must not leak unmounted KBs.
+        let libs = [("kb_public", "Public Docs"), ("kb_secret", "Secret Finance")];
+        let allowed = vec!["kb_public".to_string()];
+        assert_eq!(
+            resolve_requested_knowledge_base_ids_from_pairs(
+                &libs,
+                Some(&["Public Docs".into()]),
+                Some(&allowed),
+            )
+            .unwrap(),
+            Some(vec!["kb_public".into()])
+        );
+        let err = resolve_requested_knowledge_base_ids_from_pairs(
+            &libs,
+            Some(&["kb_secret".into()]),
+            Some(&allowed),
+        )
+        .unwrap_err();
+        assert!(!err.contains("Secret Finance"));
+        assert!(!err.contains("Public Docs"));
     }
 }

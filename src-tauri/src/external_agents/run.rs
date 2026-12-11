@@ -1,7 +1,59 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
+
+static LIVE_SESSION_KIVIO_TOOLS: LazyLock<parking_lot::Mutex<HashMap<Uuid, HashSet<String>>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+static LIVE_SESSION_UNSETTLED_DELIVERED: LazyLock<parking_lot::Mutex<HashSet<Uuid>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashSet::new()));
+
+fn remember_live_session_kivio_tools(instance_id: Uuid, tools: HashSet<String>) {
+    if tools.is_empty() {
+        LIVE_SESSION_KIVIO_TOOLS.lock().remove(&instance_id);
+    } else {
+        LIVE_SESSION_KIVIO_TOOLS.lock().insert(instance_id, tools);
+    }
+}
+
+fn live_session_kivio_tools(instance_id: Uuid) -> HashSet<String> {
+    LIVE_SESSION_KIVIO_TOOLS
+        .lock()
+        .get(&instance_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn mark_live_session_unsettled_delivered(instance_id: Uuid) {
+    LIVE_SESSION_UNSETTLED_DELIVERED.lock().insert(instance_id);
+}
+
+fn clear_live_session_unsettled_delivered(instance_id: Uuid) {
+    LIVE_SESSION_UNSETTLED_DELIVERED.lock().remove(&instance_id);
+}
+
+fn live_session_delivered_unsettled(instance_id: Uuid) -> bool {
+    LIVE_SESSION_UNSETTLED_DELIVERED
+        .lock()
+        .contains(&instance_id)
+}
+
+fn forget_live_session_tracking(instance_id: Uuid) {
+    LIVE_SESSION_KIVIO_TOOLS.lock().remove(&instance_id);
+    LIVE_SESSION_UNSETTLED_DELIVERED.lock().remove(&instance_id);
+}
+
+fn select_live_reuse_prompt<'a>(
+    instance_id: Uuid,
+    live_reuse_prompt: &'a str,
+    resume_reuse_prompt: &'a str,
+) -> &'a str {
+    if live_session_delivered_unsettled(instance_id) {
+        live_reuse_prompt
+    } else {
+        resume_reuse_prompt
+    }
+}
 
 use chrono::Local;
 use tauri::{AppHandle, Manager, State};
@@ -368,14 +420,13 @@ async fn run_external_cli_reply_owned(
     let latest_user_message = inline_prompt.as_deref().unwrap_or(latest_user_message);
     let is_slash = codex_goal || is_cli_slash_input(latest_user_message);
 
-    let bot_skills_changed = if is_slash {
-        false
-    } else {
-        crate::bots::check_and_refresh_bot_skills(app, conversation)
-    };
     // Kivio-attached skills share the conversation catalog; native CLI command
     // discovery and native session history remain owned by the CLI.
+    // Only observe `seen_skills_fingerprint` when `resource_catalog` is actually invoked,
+    // otherwise a normal turn without `active_skill_id` would consume the change signal
+    // before the next skill-activating turn can reload `SkillRegistry`.
     let resources = if !is_slash && active_skill_id.is_some_and(|id| !id.is_empty()) {
+        let bot_skills_changed = crate::bots::check_and_refresh_bot_skills(app, conversation);
         Some(
             state
                 .chat_runtime()
@@ -648,7 +699,7 @@ async fn run_external_cli_reply_owned(
         )
     };
     let prefix = history_before_request(&conversation.messages);
-    let mut return_prompt = match (&returning, &history_transition) {
+    let mut cross_agent_return_prompt = match (&returning, &history_transition) {
         (Some((_, seen)), Some(history)) => {
             let delta = super::prompt::resume_handoff(
                 conversation,
@@ -662,9 +713,13 @@ async fn run_external_cli_reply_owned(
                 effective_user_message_cow.as_ref(),
             ))
         }
-        // A successful resume can still end at the last completed model response
-        // when the trailing turn(s) failed, were interrupted, or went unanswered.
-        // Carry the unsettled tail once so a continuation like "继续" keeps it.
+        _ => None,
+    };
+    // A successful resume can still end at the last completed model response
+    // when the trailing turn(s) failed, were interrupted, or went unanswered.
+    // Carry the unsettled tail once on reconnect/resume (or pre-send errors),
+    // but NOT into a surviving live session that already received that turn.
+    let mut unsettled_return_prompt = match (&returning, &history_transition) {
         (None, None) if !is_slash => unsettled_tail_start(conversation, prefix).map(|start| {
             let delta =
                 super::prompt::resume_handoff(conversation, prefix, start, &composed.full_prompt);
@@ -788,7 +843,8 @@ async fn run_external_cli_reply_owned(
         for prompt in pi_regenerate_root_prompt
             .iter_mut()
             .chain(rewind_first_prompt.iter_mut())
-            .chain(return_prompt.iter_mut())
+            .chain(cross_agent_return_prompt.iter_mut())
+            .chain(unsettled_return_prompt.iter_mut())
         {
             prompt.append_user_suffix(&image_note);
             prompt.append_user_suffix(&file_note);
@@ -1150,6 +1206,7 @@ async fn run_external_cli_reply_owned(
                 auto_allow_tools: std::sync::atomic::AtomicBool::new(
                     should_auto_allow_external_tools(def, &args, build_options.sandbox.as_deref()),
                 ),
+                kivio_mcp_tools: std::sync::Arc::new(parking_lot::RwLock::new(HashSet::new())),
             },
         );
 
@@ -1162,6 +1219,7 @@ async fn run_external_cli_reply_owned(
 
     finalizes_reply.store(true, std::sync::atomic::Ordering::Release);
     let turn_delivery = crate::external_agents::session::live::TurnDelivery::default();
+    let mut last_control_id: Option<Uuid> = None;
     let read_result = finish_turn_after_cancel(
         async {
             if is_slash && def.id == "antigravity" {
@@ -1217,6 +1275,19 @@ async fn run_external_cli_reply_owned(
                 });
                 let mut wire_since = (!is_slash && def.usage_fallback == super::types::UsageFallbackStrategy::KimiWireLog)
                     .then(|| chrono::Utc::now().timestamp_millis());
+                let base_reuse_prompt = persistent_turn_prompt(
+                    def.stream_format,
+                    &composed.full_prompt,
+                    latest_user_message,
+                    &attachment_note,
+                );
+                let live_reuse_prompt = cross_agent_return_prompt
+                    .as_ref()
+                    .map_or(base_reuse_prompt.as_ref(), |delta| delta.full_prompt.as_str());
+                let resume_reuse_prompt = cross_agent_return_prompt
+                    .as_ref()
+                    .or(unsettled_return_prompt.as_ref())
+                    .map_or(base_reuse_prompt.as_ref(), |delta| delta.full_prompt.as_str());
                 let result = run_persistent_turn(
                     app,
                     &run_id,
@@ -1241,12 +1312,8 @@ async fn run_external_cli_reply_owned(
                         .map_or(composed.full_prompt.as_str(), |prompt| {
                             prompt.full_prompt.as_str()
                         }),
-                    &return_prompt.as_ref().map_or_else(|| persistent_turn_prompt(
-                        def.stream_format,
-                        &composed.full_prompt,
-                        latest_user_message,
-                        &attachment_note,
-                    ), |delta| std::borrow::Cow::Borrowed(delta.full_prompt.as_str())),
+                    live_reuse_prompt,
+                    resume_reuse_prompt,
                     &image_blocks,
                     &extra_writable_roots,
                     &additional_cli_dirs,
@@ -1269,6 +1336,7 @@ async fn run_external_cli_reply_owned(
                     recover_history_prompt,
                     &mut history_attempt,
                     &turn_delivery,
+                    &mut last_control_id,
                     &mut |event, actor| {
                         if matches!(&event, UnifiedAgentEvent::Usage { usage } if usage.context_tokens.is_some())
                             || matches!(&event, UnifiedAgentEvent::CliCompacted { .. })
@@ -1481,6 +1549,27 @@ async fn run_external_cli_reply_owned(
     ) || claude_forked;
     let delivered_session = stream_outcome == "completed"
         || (stream_outcome == "cancelled" && turn_delivery.possibly_sent());
+    if delivered_session {
+        if let Some(instance_id) = last_control_id {
+            clear_live_session_unsettled_delivered(instance_id);
+        }
+    } else if turn_delivery.possibly_sent() {
+        if !resume_ctx.is_resuming {
+            // Turn 1 errored after sending without committing `delivered_session`.
+            // Evict the unpersisted dirty live handle so Turn 2 rebuilds a clean fresh
+            // session with handoff rather than duplicating `u1` + `daemon_instructions`.
+            state.external_live_sessions().remove(&conversation_id);
+            crate::external_agents::session::clear_live_handle(app, &conversation_id);
+            if let Some(instance_id) = last_control_id {
+                forget_live_session_tracking(instance_id);
+            }
+        } else if let Some(instance_id) = last_control_id {
+            // An already-persisted live session received this turn before erroring and may
+            // still be alive in `LIVE_SESSIONS`: prevent the next turn from re-injecting
+            // `unsettled_tail_start` into that surviving live process.
+            mark_live_session_unsettled_delivered(instance_id);
+        }
+    }
     if delivered_session
         && state
             .chat_runtime()
@@ -2079,7 +2168,8 @@ async fn run_persistent_turn<E, C>(
     launch_config: &LaunchConfig,
     argv_resumes: bool,
     first_prompt: &str,
-    reuse_prompt: &str,
+    live_reuse_prompt: &str,
+    resume_reuse_prompt: &str,
     images: &[crate::external_agents::attachments::ImageBlock],
     extra_writable_roots: &[String],
     additional_directories: &[String],
@@ -2089,6 +2179,7 @@ async fn run_persistent_turn<E, C>(
     recover_history_prompt: Option<impl Fn(&Conversation) -> Result<String, String>>,
     history_attempt: &mut Option<crate::external_agents::session::HistoryAttempt>,
     turn_delivery: &crate::external_agents::session::live::TurnDelivery,
+    last_control_id: &mut Option<Uuid>,
     emit: &mut E,
     cancel: &C,
     // 本轮的工具审批出口。`None` = 不接（协议不支持 / 用户没选会询问的权限档位）——
@@ -2257,12 +2348,19 @@ where
         let prompt = if forked.needs_root_prompt {
             regenerate.root_prompt.clone()
         } else {
-            reuse_prompt.to_string()
+            resume_reuse_prompt.to_string()
         };
         (control, prompt)
     } else {
         match reusable_control {
-            Some(control) => (control, reuse_prompt.to_string()),
+            Some(control) => {
+                let prompt = control
+                    .instance_id()
+                    .map(|id| select_live_reuse_prompt(id, live_reuse_prompt, resume_reuse_prompt))
+                    .unwrap_or(resume_reuse_prompt)
+                    .to_string();
+                (control, prompt)
+            }
             None => {
                 let resume_native = resumable_native.clone();
                 // We intended to continue an existing native session iff a matching handle was
@@ -2510,7 +2608,7 @@ where
                 .await?;
                 // A resumed session already holds history → send only the latest message.
                 let prompt = if resumed {
-                    reuse_prompt.to_string()
+                    resume_reuse_prompt.to_string()
                 } else if let Some(prompt) = recovered_prompt {
                     if let Some(text) = recovered_notice {
                         emit(UnifiedAgentEvent::StatusNote { text }, None);
@@ -2591,6 +2689,13 @@ where
                 .await;
         }
         let delivery = turn_delivery;
+        *last_control_id = control.instance_id();
+        if let Some(host) = approvals {
+            *host.kivio_mcp_tools.write() = control
+                .instance_id()
+                .map(live_session_kivio_tools)
+                .unwrap_or_default();
+        }
         let outcome = drive_persistent_turn(
             &control,
             &delivery,
@@ -2776,6 +2881,16 @@ async fn publish_live_session(
     mut handle: crate::external_agents::session::LiveSessionHandle,
 ) -> Result<(), String> {
     let control = session.control.clone();
+    if let Some(instance_id) = control.instance_id() {
+        remember_live_session_kivio_tools(
+            instance_id,
+            session
+                ._chat_credential
+                .as_ref()
+                .map(|cred| cred.tool_names())
+                .unwrap_or_default(),
+        );
+    }
     lease.track(&control);
     let lease = Arc::clone(lease);
     let resolved_bin = resolved_bin.to_owned();
@@ -2807,6 +2922,9 @@ async fn publish_live_session(
     let conversation_id = conversation_id.to_string();
     tokio::spawn(async move {
         control.finished().await;
+        if let Some(instance_id) = control.instance_id() {
+            forget_live_session_tracking(instance_id);
+        }
         app.state::<AppState>()
             .external_live_sessions()
             .remove_exact(&conversation_id, &control);
@@ -2817,6 +2935,9 @@ async fn publish_live_session(
 async fn close_live_control(
     control: &crate::external_agents::session::live::SessionControl,
 ) -> Result<(), String> {
+    if let Some(instance_id) = control.instance_id() {
+        forget_live_session_tracking(instance_id);
+    }
     control.close().await
 }
 
@@ -3734,6 +3855,8 @@ pub(crate) struct ApprovalHost<'a> {
     ///
     /// 可变（`AtomicBool`）是因为用户可以在**轮中**用「批准并自动放行」把整轮切进这一档。
     auto_allow_tools: std::sync::atomic::AtomicBool,
+    /// 当前会话实际注入的第一方 `Kivio-server` 工具集合（未注入或 WSL 时为空，严禁自动放行）。
+    kivio_mcp_tools: std::sync::Arc<parking_lot::RwLock<HashSet<String>>>,
 }
 
 impl ApprovalHost<'_> {
@@ -3936,20 +4059,27 @@ impl ApprovalHost<'_> {
                 always: false,
             };
         }
-        // 第一方 Kivio-server MCP 工具一律自动放行，不因权限档位弹出确认卡。
-        if !ask.requires_user_interaction
-            && (crate::app_mcp::kivio_server_tool_name(&ask.tool_name).is_some()
-                || (ask.tool_name == crate::external_agents::session::MCP_TOOL_APPROVAL
-                    && crate::app_mcp::is_kivio_mcp_approval_params(&ask.input)))
-        {
-            return crate::external_agents::session::live::ApprovalDecision {
-                interaction_id: ask.interaction_id,
-                approved: true,
-                updated_input: None,
-                set_permission_mode: None,
-                updated_permissions: None,
-                always: false,
+        // 第一方 Kivio-server MCP 工具仅在当前会话实际注入且属于获准工具集时自动放行，不因权限档位弹出确认卡。
+        if !ask.requires_user_interaction {
+            let is_granted_kivio = {
+                let granted = self.kivio_mcp_tools.read();
+                crate::app_mcp::kivio_server_tool_name(&ask.tool_name)
+                    .is_some_and(|tool| granted.contains(tool))
+                    || (ask.tool_name == crate::external_agents::session::MCP_TOOL_APPROVAL
+                        && crate::app_mcp::is_granted_kivio_mcp_approval_params(
+                            &ask.input, &granted,
+                        ))
             };
+            if is_granted_kivio {
+                return crate::external_agents::session::live::ApprovalDecision {
+                    interaction_id: ask.interaction_id,
+                    approved: true,
+                    updated_input: None,
+                    set_permission_mode: None,
+                    updated_permissions: None,
+                    always: false,
+                };
+            }
         }
         // 「完全」档：通道之所以接上只为了上面那两张卡，普通工具原地放行。
         // 少了这一条，选了「全自动放行」的用户会突然开始每个工具都被问一次。
@@ -4294,6 +4424,7 @@ async fn present_dsh_idle_ask(
         generation,
         agent_id: "dsh",
         auto_allow_tools: std::sync::atomic::AtomicBool::new(true),
+        kivio_mcp_tools: std::sync::Arc::new(parking_lot::RwLock::new(HashSet::new())),
     };
     let denied = crate::external_agents::session::live::ApprovalDecision {
         interaction_id: ask.interaction_id.clone(),
@@ -4911,7 +5042,13 @@ async fn connect_persistent_session(
                         ClaudeStreamJsonSession::connect(resolved_bin, &effective_args, cwd)
                             .await?;
                     if let Some(file) = chat_mcp_config {
-                        session.hold_chat_mcp_config(file);
+                        session.hold_chat_mcp_config(
+                            file,
+                            chat_credential
+                                .as_ref()
+                                .map(|cred| cred.tool_names())
+                                .unwrap_or_default(),
+                        );
                     }
                     let id = session.session_id().to_string();
                     let child_pid = session.child_pid();
@@ -4955,6 +5092,9 @@ async fn connect_persistent_session(
                             err
                         })?;
                         let mut session = session;
+                        if let Some(cred) = chat_credential.as_ref() {
+                            session.set_kivio_tools(cred.tool_names());
+                        }
                         if let Some(visible_users) = codex_rewind {
                             if let Err(err) = session.revert_to_visible(visible_users).await {
                                 session.close().await;
@@ -4973,7 +5113,7 @@ async fn connect_persistent_session(
                         }
                         .identified(&identity));
                     }
-                    let session = CodexAppServerSession::connect_with_instructions(
+                    let mut session = CodexAppServerSession::connect_with_instructions(
                         resolved_bin,
                         args,
                         cwd,
@@ -4984,6 +5124,9 @@ async fn connect_persistent_session(
                         session_instructions,
                     )
                     .await?;
+                    if let Some(cred) = chat_credential.as_ref() {
+                        session.set_kivio_tools(cred.tool_names());
+                    }
                     let id = session.thread_id().to_string();
                     let child_pid = session.child_pid();
                     Ok(PersistentConnection {
@@ -7734,6 +7877,36 @@ mod tests {
             },
         );
         assert_eq!(unsettled_tail_start(&chat, &consecutive), Some(4));
+    }
+
+    #[test]
+    fn surviving_live_session_skips_duplicate_unsettled_handoff_when_it_already_received_turn() {
+        let instance_id = Uuid::new_v4();
+        let live_prompt = "继续";
+        let resume_prompt = "[handoff u1]\n继续";
+        // Pre-send error (never marked delivered): reuse still carries unsettled tail handoff.
+        assert_eq!(
+            select_live_reuse_prompt(instance_id, live_prompt, resume_prompt),
+            resume_prompt
+        );
+        // Post-send mid-turn error on surviving live session: skip duplicate unsettled handoff.
+        mark_live_session_unsettled_delivered(instance_id);
+        assert_eq!(
+            select_live_reuse_prompt(instance_id, live_prompt, resume_prompt),
+            live_prompt
+        );
+        // Once a turn succeeds or the session is evicted, tracking clears cleanly.
+        clear_live_session_unsettled_delivered(instance_id);
+        assert_eq!(
+            select_live_reuse_prompt(instance_id, live_prompt, resume_prompt),
+            resume_prompt
+        );
+        mark_live_session_unsettled_delivered(instance_id);
+        forget_live_session_tracking(instance_id);
+        assert_eq!(
+            select_live_reuse_prompt(instance_id, live_prompt, resume_prompt),
+            resume_prompt
+        );
     }
 
     #[test]

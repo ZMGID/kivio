@@ -106,12 +106,30 @@ pub(crate) async fn stream_with_truncation_recovery(
         .await;
         let output = match result {
             Ok(output) => output,
-            Err(mut error) if attempted => {
-                error.message = format!("Truncated response recovery failed: {error}");
-                error.kind = ModelErrorKind::TruncationRecoveryFailed;
-                return Err(AgentFailure::model("truncation_recovery", error));
+            Err(failure) => {
+                if failure.usage.is_some() || failure.billing_usage.is_some() {
+                    state.merge_usage_with_billing(
+                        failure.usage,
+                        failure.billing_usage,
+                        env,
+                        true,
+                    );
+                }
+                let mut error = failure.error;
+                if attempted {
+                    if matches!(
+                        error.kind,
+                        ModelErrorKind::OutputTruncated
+                            | ModelErrorKind::EmptyResponse
+                            | ModelErrorKind::TruncationRecoveryFailed
+                    ) {
+                        error.message = format!("Truncated response recovery failed: {error}");
+                        error.kind = ModelErrorKind::TruncationRecoveryFailed;
+                    }
+                    return Err(AgentFailure::model("truncation_recovery", error));
+                }
+                return Err(AgentFailure::model("stream", error));
             }
-            Err(error) => return Err(AgentFailure::model("stream", error)),
         };
         let recoverable = is_recoverable_length(&output, desired_max_output_tokens);
         if !recoverable {

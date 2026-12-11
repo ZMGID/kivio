@@ -375,6 +375,14 @@ fn action_rejection(mut record: AgentToolCall, error: String) -> ToolPreparation
     ToolPreparation::Complete(record, error, Vec::new())
 }
 
+fn schedule_has_precheck_command(arguments: &Value) -> bool {
+    arguments
+        .get("precheck")
+        .and_then(|value| value.get("command"))
+        .and_then(Value::as_str)
+        .is_some_and(|command| !command.trim().is_empty())
+}
+
 fn tool_call_requires_approval(
     settings: &Settings,
     tool: &ChatToolDefinition,
@@ -383,6 +391,12 @@ fn tool_call_requires_approval(
     if !tool.read_only_actions().is_empty() && tool.is_read_only_call(arguments) {
         // schedule list historically bypassed approval; automation reads still honor always_confirm.
         return tool.name != "schedule" && settings.chat_tools.approval_policy == "always_confirm";
+    }
+    if tool.source == "native"
+        && tool.name == crate::scheduled_tasks::tools::TOOL_NAME
+        && schedule_has_precheck_command(arguments)
+    {
+        return settings.chat_tools.approval_policy != "auto";
     }
     tool_requires_approval(settings, tool)
 }
@@ -523,14 +537,6 @@ pub fn tool_requires_approval(settings: &Settings, tool: &ChatToolDefinition) ->
 
 pub(crate) fn tool_requires_approval_for_policy(policy: &str, tool: &ChatToolDefinition) -> bool {
     if builtin_tool_bypasses_approval(tool) {
-        return false;
-    }
-    if tool.source == "mcp"
-        && tool
-            .server_id
-            .as_deref()
-            .is_some_and(crate::app_mcp::is_server_name)
-    {
         return false;
     }
     match policy {

@@ -225,8 +225,9 @@ pub fn check_and_refresh_bot_skills(app: &AppHandle, conversation: &Conversation
 }
 
 /// Resolves the effective knowledge base IDs mounted for a conversation:
-/// - For Bot conversations (`conversation.bot_id` present), starts with the Bot's live
-///   `knowledge_base_ids` and appends any extra IDs attached on the conversation.
+/// - For Bot conversations (`conversation.bot_id` present), the Bot's live `knowledge_base_ids`
+///   is authoritative so unmounting a KB in Bot settings immediately revokes access even if a
+///   legacy `conversation.knowledge_base_ids` was previously saved.
 /// - For non-Bot conversations, returns `conversation.knowledge_base_ids`.
 pub fn effective_knowledge_base_ids(app: &AppHandle, conversation: &Conversation) -> Vec<String> {
     let Some(bot_id) = conversation
@@ -237,17 +238,10 @@ pub fn effective_knowledge_base_ids(app: &AppHandle, conversation: &Conversation
     else {
         return conversation.knowledge_base_ids.clone();
     };
-    let Some(bot) = try_service(app).and_then(|bots| bots.store.get_bot(bot_id).ok()) else {
-        return conversation.knowledge_base_ids.clone();
-    };
-    let mut combined = bot.knowledge_base_ids;
-    for extra in &conversation.knowledge_base_ids {
-        let trimmed = extra.trim();
-        if !trimmed.is_empty() && !combined.iter().any(|existing| existing == trimmed) {
-            combined.push(trimmed.to_string());
-        }
-    }
-    combined
+    try_service(app)
+        .and_then(|bots| bots.store.get_bot(bot_id).ok())
+        .map(|bot| bot.knowledge_base_ids)
+        .unwrap_or_default()
 }
 
 /// Resolves effective knowledge base IDs by conversation ID, supporting both persisted

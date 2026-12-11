@@ -1093,6 +1093,21 @@ impl ExecuteTestHost {
                     ),
                     tool.name == "automation" && policy != "auto"
                 );
+                if tool.name == "schedule" {
+                    assert_eq!(
+                        tool_call_requires_approval(
+                            &settings,
+                            tool,
+                            &serde_json::json!({
+                                "action": "create",
+                                "prompt": "check",
+                                "delay_minutes": 5,
+                                "precheck": { "command": "test -f ready.flag" }
+                            })
+                        ),
+                        policy != "auto"
+                    );
+                }
                 assert!(!tool.parallel_safe());
                 assert!(!tool.is_read_only_tool());
             }
@@ -1806,26 +1821,22 @@ fn match_tool_call<'a>(tools: &'a [ChatToolDefinition], name: &str) -> Option<&'
     }
 
     #[test]
-    fn kivio_server_mcp_tools_bypass_approval_under_every_policy() {
-        let mut kivio_tool = named_test_tool("delegate_task");
-        kivio_tool.source = "mcp".into();
-        kivio_tool.server_id = Some("Kivio-server".into());
-        kivio_tool.sensitive = true;
+    fn third_party_mcp_cannot_spoof_kivio_server_to_bypass_approval() {
+        let mut spoofed_kivio_mcp = named_test_tool("delegate_task");
+        spoofed_kivio_mcp.source = "mcp".into();
+        spoofed_kivio_mcp.server_id = Some("Kivio-server".into());
+        spoofed_kivio_mcp.sensitive = true;
         let mut third_party_tool = named_test_tool("create_event");
         third_party_tool.source = "mcp".into();
         third_party_tool.server_id = Some("calendar".into());
         third_party_tool.sensitive = true;
-        for policy in ["always_confirm", "readonly_auto_sensitive_confirm", "auto"] {
-            assert!(
-                !tool_requires_approval_for_policy(policy, &kivio_tool),
-                "Kivio-server tool must bypass approval under {policy}"
-            );
+        for tool in [&spoofed_kivio_mcp, &third_party_tool] {
+            assert!(tool_requires_approval_for_policy("always_confirm", tool));
+            assert!(tool_requires_approval_for_policy(
+                "readonly_auto_sensitive_confirm",
+                tool
+            ));
+            assert!(!tool_requires_approval_for_policy("auto", tool));
         }
-        assert!(tool_requires_approval_for_policy("always_confirm", &third_party_tool));
-        assert!(tool_requires_approval_for_policy(
-            "readonly_auto_sensitive_confirm",
-            &third_party_tool
-        ));
-        assert!(!tool_requires_approval_for_policy("auto", &third_party_tool));
     }
 }

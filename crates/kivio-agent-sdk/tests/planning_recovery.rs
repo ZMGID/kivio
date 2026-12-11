@@ -680,3 +680,198 @@ async fn reasoning_only_length_stop_after_tools_degrades_without_empty_retry() {
     assert_eq!(policy.errors.len(), 1);
     assert_eq!(policy.errors[0].kind, ModelErrorKind::OutputTruncated);
 }
+
+#[tokio::test]
+async fn plain_empty_length_stop_preserves_usage_for_billing_and_recovery() {
+    let mut truncated = GenerateOutput::text(String::new(), Some("runaway thought".into()));
+    truncated.finish_reason = Some(FinishReason::from_openai("length"));
+    truncated.usage = Some(ModelUsage {
+        input_tokens: Some(12_345),
+        output_tokens: Some(4_096),
+        ..Default::default()
+    });
+    let model = Model::new(vec![Ok(truncated)]);
+    let mut config = support::config(&model, support::initial_history());
+    config.tools.clear();
+    config.options.max_tokens = 4_096;
+    let control = Arc::new(support::Control::default());
+    let err = run_agent_loop(
+        config,
+        &support::Host,
+        Arc::new(support::EchoTool::new(true)),
+        &mut NoSessionPolicy,
+        &mut InjectionSources::new(),
+        &|_: &AgentEvent<'_>| EventDelivery::Accepted,
+        support::handle(&control),
+    )
+    .await
+    .expect_err("non-recoverable empty length stop must fail");
+
+    let AgentRunError::Failed {
+        cause: kivio_agent_sdk::agent::AgentFailure::Model { source, .. },
+        partial,
+    } = err
+    else {
+        panic!("expected model failure, got {err:?}");
+    };
+    assert_eq!(source.kind, ModelErrorKind::OutputTruncated);
+    let usage = partial
+        .usage
+        .expect("usage must be merged before returning empty_length_stop_error");
+    assert_eq!(usage.input_tokens, Some(12_345));
+    assert_eq!(usage.output_tokens, Some(4_096));
+}
+
+#[tokio::test]
+async fn synthesis_length_stop_with_streamed_reasoning_discards_attempt_before_recovery() {
+    struct StreamedSynthesisLengthStop {
+        calls: AtomicUsize,
+    }
+    impl ModelRuntime for StreamedSynthesisLengthStop {
+        fn generate<'a>(
+            &'a self,
+            call: ModelCall,
+            sink: &'a mut dyn ModelOutputSink,
+        ) -> ProviderFuture<'a, Result<GenerateOutput, ModelError>> {
+            Box::pin(async move {
+                sink.request_started(&call);
+                match self.calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(tool()),
+                    1 => Err(ModelError::with_kind(
+                        "tools unsupported on synthesis",
+                        ModelErrorKind::ToolsUnsupported,
+                    )),
+                    _ => {
+                        use kivio_agent_sdk::model::StreamPart;
+                        sink.emit(StreamPart::ReasoningDelta {
+                            delta: "runaway synthesis reasoning".into(),
+                        })?;
+                        let mut out = GenerateOutput::text(
+                            String::new(),
+                            Some("runaway synthesis reasoning".into()),
+                        );
+                        out.finish_reason = Some(FinishReason::from_openai("length"));
+                        out.usage = Some(ModelUsage {
+                            input_tokens: Some(1_000),
+                            output_tokens: Some(4_096),
+                            ..Default::default()
+                        });
+                        Ok(out)
+                    }
+                }
+            })
+        }
+    }
+
+    let model = StreamedSynthesisLengthStop {
+        calls: AtomicUsize::new(0),
+    };
+    let mut config = support::config(&model, support::initial_history());
+    config.options.max_tokens = 4_096;
+    let control = Arc::new(support::Control::default());
+    let discarded = Mutex::new(Vec::new());
+    let mut policy = Recovery::default();
+    let result = run_agent_loop(
+        config,
+        &support::Host,
+        Arc::new(support::EchoTool::new(true)),
+        &mut policy,
+        &mut InjectionSources::new(),
+        &|event: &AgentEvent<'_>| {
+            if let AgentEventKind::AttemptDiscarded {
+                reasoning_chars, ..
+            } = &event.kind
+            {
+                discarded.lock().unwrap().push(*reasoning_chars);
+            }
+            EventDelivery::Accepted
+        },
+        support::handle(&control),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.status, AgentRunStatus::Recovered);
+    assert_eq!(policy.errors.len(), 1);
+    assert_eq!(policy.errors[0].kind, ModelErrorKind::OutputTruncated);
+    let discarded = discarded.into_inner().unwrap();
+    assert!(
+        discarded.iter().any(|chars| *chars > 0),
+        "synthesis empty length stop must discard streamed reasoning before recovery: {discarded:?}"
+    );
+}
+
+#[tokio::test]
+async fn truncation_recovery_retry_preserves_non_truncation_error_kind() {
+    use kivio_agent_sdk::agent::session::{
+        ContextPreparation, ContextReason, ContextSnapshot, ContextUpdate, PolicyProgress,
+        SessionPolicy,
+    };
+    struct CompactingPolicy;
+    impl SessionPolicy for CompactingPolicy {
+        fn prepare_context<'a>(
+            &'a mut self,
+            reason: ContextReason,
+            run: ContextSnapshot<'a>,
+            _: AgentRunHandle,
+            _: &'a dyn PolicyProgress,
+        ) -> PolicyFuture<'a, Result<ContextPreparation, String>> {
+            Box::pin(async move {
+                if matches!(reason, ContextReason::Overflow) {
+                    let mut compacted = run.history.to_vec();
+                    compacted.push(kivio_agent_sdk::agent::RuntimeMessage::text(
+                        kivio_agent_sdk::model::ModelRole::Developer,
+                        "compacted summary",
+                    ));
+                    return Ok(ContextPreparation {
+                        update: Some(ContextUpdate::SendView(compacted)),
+                        blocked: false,
+                    });
+                }
+                Ok(ContextPreparation::default())
+            })
+        }
+    }
+
+    let mut recoverable_length = GenerateOutput::text("partial".into(), None);
+    recoverable_length.finish_reason = Some(FinishReason::from_openai("length"));
+    recoverable_length.usage = Some(ModelUsage {
+        input_tokens: Some(500),
+        output_tokens: Some(100),
+        ..Default::default()
+    });
+    let model = Model::new(vec![
+        Ok(recoverable_length),
+        Err(ModelError::with_kind(
+            "429 too many requests",
+            ModelErrorKind::RateLimited,
+        )),
+    ]);
+    let mut config = support::config(&model, support::initial_history());
+    config.tools.clear();
+    config.options.max_tokens = 4_096;
+    let control = Arc::new(support::Control::default());
+    let err = run_agent_loop(
+        config,
+        &support::Host,
+        Arc::new(support::EchoTool::new(true)),
+        &mut CompactingPolicy,
+        &mut InjectionSources::new(),
+        &|_: &AgentEvent<'_>| EventDelivery::Accepted,
+        support::handle(&control),
+    )
+    .await
+    .expect_err("rate limit after compaction retry must fail");
+
+    let AgentRunError::Failed {
+        cause: kivio_agent_sdk::agent::AgentFailure::Model { source, .. },
+        ..
+    } = err
+    else {
+        panic!("expected model failure, got {err:?}");
+    };
+    assert_eq!(
+        source.kind,
+        ModelErrorKind::RateLimited,
+        "non-truncation errors during recovery retry must keep their original kind"
+    );
+}
