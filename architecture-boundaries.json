@@ -32,6 +32,14 @@
       ]
     },
     {
+      "name": "environment-runtime",
+      "role": "feature",
+      "purpose": "Multi-environment connection runtime, state synchronization, and diagnostics",
+      "paths": [
+        "src/environment-runtime/**"
+      ]
+    },
+    {
       "name": "lens",
       "role": "feature",
       "purpose": "Lens capture, request, and history lifecycle",

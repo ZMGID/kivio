@@ -85,6 +85,16 @@ export async function logoutRemote(): Promise<void> {
 type BridgeOptions = {
   onStatusChange: (status: RemoteConnectionStatus) => void
   onRevoked: () => void
+  /** Optional custom HTTP base URL (e.g. cross-origin Kivio Link tunnel or LAN DPoP host). */
+  httpBaseUrl?: string
+  /** Optional custom WS base URL (defaults to `httpBaseUrl` converted to `ws:`/`wss:`). */
+  wsBaseUrl?: string
+  /** Optional request authorizer (e.g. ES256 DPoP headers) replacing same-origin cookie auth. */
+  authorizeHeaders?: (url: string, method: string) => Promise<Record<string, string>>
+  /** Optional WS URL builder (e.g. `?ticket=...&dpop=...` for ES256 DPoP sessions). */
+  buildSocketUrl?: (signal: AbortSignal) => Promise<string>
+  /** Optional signed asset URL resolver (`/api/v1/assets/:token/:filename`). */
+  resolveAssetUrl?: (path: string) => string | null
 }
 
 type Callback = (value: unknown) => void
@@ -269,8 +279,47 @@ function pickBrowserFiles(multiple: boolean, accept?: string): Promise<File[]> {
   })
 }
 
-export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOptions): () => void {
+export function installRemoteTauriBridge({
+  onStatusChange,
+  onRevoked,
+  httpBaseUrl,
+  wsBaseUrl,
+  authorizeHeaders,
+  buildSocketUrl,
+  resolveAssetUrl,
+}: BridgeOptions): () => void {
   const lifetime = new AbortController()
+  const signedAssets = new Map<string, { url: string; expiresAt: number }>()
+
+  function endpointUrl(subPath: string): string {
+    if (!httpBaseUrl) return `${API}${subPath}`
+    const parsed = new URL(httpBaseUrl, window.location.href)
+    const base = parsed.pathname.replace(/\/+$/, '')
+    parsed.pathname = `${base}${API}${subPath}`
+    parsed.search = ''
+    parsed.hash = ''
+    return parsed.toString()
+  }
+
+  async function bridgePost(subPath: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+    if (!httpBaseUrl && !authorizeHeaders) {
+      return remotePost(subPath, body, signal)
+    }
+    const url = endpointUrl(subPath)
+    const headers = new Headers({ 'X-Remote-Client': '1' })
+    if (body !== undefined) headers.set('Content-Type', 'application/json')
+    if (authorizeHeaders) {
+      const extra = await authorizeHeaders(url, 'POST')
+      for (const [k, v] of Object.entries(extra)) headers.set(k, v)
+    }
+    return fetch(url, {
+      method: 'POST',
+      headers,
+      ...(authorizeHeaders ? {} : { credentials: 'same-origin' }),
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
+    })
+  }
   const callbacks = new Map<number, { callback: Callback; once: boolean }>()
   const listeners = new Map<string, Set<number>>()
   let callbackId = 0
@@ -359,13 +408,28 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
     if (lifetime.signal.aborted || connecting) return
     connecting = true
     try {
-      const ticket = asRecord(await responseValue(await remotePost('/auth/ws-ticket', undefined, lifetime.signal))).ticket
-      if (lifetime.signal.aborted) return
-      if (typeof ticket !== 'string') throw new Error('Missing Remote Web ticket')
-      const url = new URL('/ws/v1', window.location.href)
-      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-      url.searchParams.set('ticket', ticket)
-      const connection = new WebSocket(url)
+      let socketTarget: URL | string
+      if (buildSocketUrl) {
+        socketTarget = await buildSocketUrl(lifetime.signal)
+        if (lifetime.signal.aborted) return
+      } else {
+        const ticket = asRecord(await responseValue(await bridgePost('/auth/ws-ticket', undefined, lifetime.signal))).ticket
+        if (lifetime.signal.aborted) return
+        if (typeof ticket !== 'string') throw new Error('Missing Remote Web ticket')
+        if (wsBaseUrl || httpBaseUrl) {
+          const parsed = new URL(wsBaseUrl ?? httpBaseUrl!, window.location.href)
+          parsed.protocol = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 'wss:' : 'ws:'
+          parsed.pathname = `${parsed.pathname.replace(/\/+$/, '')}/ws/v1`
+          parsed.searchParams.set('ticket', ticket)
+          socketTarget = parsed
+        } else {
+          const url = new URL('/ws/v1', window.location.href)
+          url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+          url.searchParams.set('ticket', ticket)
+          socketTarget = url
+        }
+      }
+      const connection = new WebSocket(socketTarget)
       socket = connection
       connectStartedAt = Date.now()
       let acknowledged = true
@@ -625,7 +689,7 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
       }
     }
     try {
-      return await responseValue(await remotePost('/rpc', { cmd, args }, lifetime.signal))
+      return await responseValue(await bridgePost('/rpc', { cmd, args }, lifetime.signal))
     } catch (error) {
       if (error instanceof RemoteHttpError) {
         if (error.status === 401) revoke()
@@ -681,9 +745,30 @@ export function installRemoteTauriBridge({ onStatusChange, onRevoked }: BridgeOp
         callbacks.set(id, { callback, once })
         return id
       },
-      convertFileSrc: (path: string, protocol?: string) => protocol === 'kivio-preview'
-        ? previewUrl(path)
-        : `${API}/asset?path=${encodeURIComponent(path)}`,
+      convertFileSrc: (path: string, protocol?: string) => {
+        if (protocol === 'kivio-preview') {
+          return httpBaseUrl ? `${endpointUrl('/preview')}?path=${encodeURIComponent(path)}` : previewUrl(path)
+        }
+        const customSigned = resolveAssetUrl?.(path)
+        if (customSigned) return customSigned
+        const cachedSigned = signedAssets.get(path)
+        if (cachedSigned && cachedSigned.expiresAt > Date.now() + 30_000) {
+          return cachedSigned.url
+        }
+        if (httpBaseUrl || authorizeHeaders) {
+          // Asynchronously prefetch HMAC-signed 30-min bucketed asset URL for cross-origin / DPoP routes
+          void invoke('remote_sign_asset_url', { path })
+            .then((raw) => {
+              const rec = asRecord(raw)
+              if (typeof rec.url === 'string' && typeof rec.expiresAt === 'number') {
+                signedAssets.set(path, { url: rec.url, expiresAt: rec.expiresAt })
+              }
+            })
+            .catch(() => {})
+          return `${endpointUrl('/asset')}?path=${encodeURIComponent(path)}`
+        }
+        return `${API}/asset?path=${encodeURIComponent(path)}`
+      },
     },
   })
   Object.defineProperty(window, '__TAURI_EVENT_PLUGIN_INTERNALS__', {

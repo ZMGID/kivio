@@ -61,6 +61,9 @@ import { useMessageActions } from './hooks/useMessageActions'
 import { ChatTitlebarActions } from './ChatTitlebarActions'
 import { ModelSelector } from './ModelSelector'
 import { ConversationTitlebarControls } from './ConversationTitlebarControls'
+import { PeerThreadViewerDrawer } from './PeerThreadViewerDrawer'
+import { openPeerThreadViewer, parsePeerDelegatedThreadId } from './peerThreadViewerStore'
+import { ThreadHandoffModal } from './ThreadHandoffModal'
 import {
   captureConversationNavigation,
   completeConversationTransition,
@@ -2526,6 +2529,12 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     conversation?: ConversationListItem | ConversationSearchHit,
     scope?: ConversationSelectionScope,
   ) => {
+    const peerTarget = parsePeerDelegatedThreadId(id)
+    if (peerTarget) {
+      closeMobileDrawer()
+      openPeerThreadViewer(peerTarget)
+      return
+    }
     closeMobileDrawer()
     const focusMessageId =
       conversation && 'match_message_id' in conversation
@@ -2562,6 +2571,11 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [closeMobileDrawer, handleSelectConversation, markConversationRead, occupyConversationInMain, popoutOwner, runAfterLeavingEditors, warmConversationCache])
 
   const handleTimelineOpenConversation = useCallback((id: string, focusMessageId?: string) => {
+    const peerTarget = parsePeerDelegatedThreadId(id)
+    if (peerTarget) {
+      openPeerThreadViewer(peerTarget)
+      return
+    }
     if (!focusMessageId) {
       handleSidebarSelectConversation(id)
       return
@@ -2731,6 +2745,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     }
   }, [navigation, popoutOwner])
 
+  const [handoffConversationId, setHandoffConversationId] = useState<string | null>(null)
+
   // 会话页顶栏控件。非 mac 渲染进全宽标题栏带（单行 chrome），mac 仍留在主区 52px 顶栏。
   const conversationTitlebarControls = useMemo(() => (
     <ConversationTitlebarControls
@@ -2762,6 +2778,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       onSandboxChange={handleExternalSandboxChange}
       busy={isCurrentConversationBusy() || streamCoarse.streaming || streamCoarse.streamFrozen || streamCoarse.cancelling}
       onOpenPopout={(conversationId) => { void handleOpenConversationPopout(conversationId) }}
+      onOpenHandoff={setHandoffConversationId}
       onToggleDock={handleToggleDock}
       workdir={dock.workspaceWorkdir}
       workspaceReadOnly={dock.workspaceReadOnly}
@@ -3439,6 +3456,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
             messageListProps={messageListProps}
             hookWarning={hookWarning}
             currentConversationId={currentConversation?.id ?? null}
+            currentConversation={currentConversation}
+            onReloadConversation={(id) => { void reloadConversation(id) }}
             onDismissHookWarning={handleDismissHookWarning}
             importedHistoryStale={importedHistoryStale}
             pendingSlot={resuming ? null : pendingSlot}
@@ -3545,6 +3564,25 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       onAction={updateExperience.handleHighlightAction}
     />
     <AppDialogHost />
+    <PeerThreadViewerDrawer
+      lang={uiLang}
+      onConnectedToInteract={(_envId, threadId) => {
+        void handleSelectConversation(threadId)
+      }}
+    />
+    <ThreadHandoffModal
+      open={Boolean(handoffConversationId)}
+      conversationId={handoffConversationId}
+      conversationTitle={currentConversation?.title}
+      lang={uiLang}
+      onClose={() => setHandoffConversationId(null)}
+      onHandoffCompleted={() => {
+        if (handoffConversationId) {
+          void reloadConversation(handoffConversationId)
+        }
+        refreshSidebar()
+      }}
+    />
     </LangContext.Provider>
   )
 }

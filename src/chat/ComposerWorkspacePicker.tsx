@@ -9,6 +9,7 @@ import { dockApi } from './dock/api'
 import { useGitBadge } from './dock/useGitBadge'
 import { WorkspacePickerMenu } from './dock/WorkspacePanelParts'
 import { ProjectIcon } from './ProjectIcon'
+import { ComposerEnvironmentPicker, ProjectEnvironmentBadge } from './MultiMachineEnvironmentBadge'
 import type { ChatProject } from './types'
 
 export interface ComposerWorkspaceSelection {
@@ -57,6 +58,7 @@ function ProjectChoices({ project, onSelect, onCreate }: {
           title={path || p.name} onClick={() => onSelect(p)} className={row + (selected ? ' bg-[var(--theme-surface-hover)]' : '')}>
           <ProjectIcon name={p.name} color={p.color} />
           <span className="min-w-0 flex-1 truncate">{p.name}</span>
+          <ProjectEnvironmentBadge project={p} projects={projects ?? undefined} />
           {path && <span dir="rtl" className="max-w-[46%] truncate text-left text-[11px] text-[var(--text-muted)]"><bdi dir="ltr">{path}</bdi></span>}
           {selected && <Check size={14} />}
         </button>
@@ -106,6 +108,7 @@ export function ComposerWorkspacePicker({ project, worktree, disabled, onBranchB
     }
   }
   return <div className="ml-1 flex max-w-full items-center rounded-full bg-[var(--theme-surface-muted)] px-1">
+    <ComposerEnvironmentPicker project={project} disabled={disabled} />
     <div ref={projectAnchor} className="min-w-0">
       <Button size="sm" variant="ghost" disabled={disabled} aria-haspopup="menu" aria-expanded={menu === 'projects'}
         title={project ? (root || project.name) : t.chatChooseProject} onClick={() => setMenu(menu === 'projects' ? null : 'projects')}>

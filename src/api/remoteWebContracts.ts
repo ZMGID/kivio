@@ -38,6 +38,31 @@ export interface RemoteWebPairingInfo {
   expiresAt: number
   pairingUrl: string
   qrSvg: string
+  boundToSessionKey?: boolean
+}
+
+export interface RemoteConnectDeviceClientMeta {
+  label?: string
+  ipAddress?: string
+  userAgent?: string
+  deviceType?: string
+  os?: string
+  browser?: string
+}
+
+export interface RemotePendingDeviceApproval {
+  proofKeyThumbprint: string
+  verificationCode: string
+  requestedAt?: number
+  expiresAt?: number
+  client?: RemoteConnectDeviceClientMeta
+}
+
+export interface RemoteApprovedConnectDevice {
+  proofKeyThumbprint: string
+  verificationCode: string
+  approvedAt: number
+  client?: RemoteConnectDeviceClientMeta
 }
 
 export interface RemoteWebSnapshot {
@@ -49,6 +74,10 @@ export interface RemoteWebSnapshot {
   masterTokenMasked: string
   sessions: RemoteWebDeviceSession[]
   network: RemoteWebNetworkInfo
+  environmentId?: string
+  requireConnectDeviceApproval?: boolean
+  pendingDeviceApprovals?: RemotePendingDeviceApproval[]
+  approvedConnectDevices?: RemoteApprovedConnectDevice[]
 }
 
 export function remoteWebSnapshot() {
@@ -59,8 +88,11 @@ export function remoteWebUpdateConfig(config: RemoteWebConfig) {
   return invoke<RemoteWebSnapshot>('remote_web_update_config', { config })
 }
 
-export function remoteWebCreatePairing(preferredBaseUrl?: string) {
-  return invoke<RemoteWebPairingInfo>('remote_web_create_pairing', { preferredBaseUrl })
+export function remoteWebCreatePairing(preferredBaseUrl?: string, options?: { bindToSessionKey?: boolean }) {
+  return invoke<RemoteWebPairingInfo>('remote_web_create_pairing', {
+    preferredBaseUrl,
+    ...(options?.bindToSessionKey ? { bindToSessionKey: true } : {}),
+  })
 }
 
 export function remoteWebRevealMasterToken() {

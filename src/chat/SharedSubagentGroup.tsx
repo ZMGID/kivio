@@ -1,11 +1,12 @@
 import { useEffect, useId, useState } from 'react'
-import { ChevronDown, ChevronRight, List } from 'lucide-react'
+import { ChevronDown, ChevronRight, List, Radio } from 'lucide-react'
 import { subagentProgress } from '../api/subagents'
 import { AgentIcon } from '../components/AgentIcon'
-import { IconButton } from '../components/Button'
+import { Button, IconButton } from '../components/Button'
 import { useLang } from '../components/i18n'
 import { SubagentDialog } from './AgentHub'
 import { AgentOutput, AgentProgress, AgentStatus } from './AgentProgress'
+import { openPeerThreadViewer, parsePeerDelegatedThreadId } from './peerThreadViewerStore'
 import { formatWorkDuration } from './segments'
 import { timeLabel } from './mediaFormat'
 import { useWorkDisclosure } from './workDisclosure'
@@ -34,6 +35,7 @@ export type SharedSubagentMember = {
   note?: string
   onOpen?: () => void
   openLabel?: string
+  peerThreadId?: string
 }
 
 const statusCounts: Record<MemberState, string> = {
@@ -207,6 +209,23 @@ export function SharedSubagentGroup({ members, live = false, disclosureId, flat 
             <SubagentProvider provider={opened.provider} />
             <AgentStatus state={opened.state} label={opened.statusLabel} />
             {subagentProgress(opened.progress)?.durationMs == null && <Elapsed duration={elapsed[members.indexOf(opened)]} />}
+            {(() => {
+              const peerTarget = parsePeerDelegatedThreadId(opened.peerThreadId ?? opened.id)
+              if (!peerTarget) return null
+              return (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => {
+                    setOpenId(null)
+                    openPeerThreadViewer({ ...peerTarget, title: opened.name })
+                  }}
+                >
+                  <Radio size={13} aria-hidden="true" />
+                  <span>{zh ? '查看远端实时流' : 'Watch live stream'}</span>
+                </Button>
+              )
+            })()}
           </div>
           {opened.model && <p className="break-words text-xs text-[var(--text-muted)]">{opened.model}</p>}
           {opened.task && <div><span className="text-xs text-[var(--text-muted)]">{zh ? '任务' : 'Task'}</span><AgentOutput content={opened.task} /></div>}
