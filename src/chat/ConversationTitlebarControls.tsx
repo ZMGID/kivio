@@ -1,6 +1,6 @@
 import type { ExternalModelChange } from './externalModelEffort'
 import { memo, useContext } from 'react'
-import { Bot, ExternalLink } from 'lucide-react'
+import { ArrowRightLeft, Bot, ExternalLink } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { i18n, type Lang } from '../components/i18n'
 import { AgentModelPicker } from './AgentModelPicker'
@@ -22,7 +22,7 @@ export interface ConversationTitlebarControlsProps {
   readOnly?: boolean
   activeAgentRuntime: AgentRuntimeConfig
   externalAgent?: DetectedExternalAgent
-  conversation: (CliAccountConversation & Partial<Pick<Conversation, 'title' | 'messages' | 'bot_id' | 'botId'>>) | null
+  conversation: (CliAccountConversation & Partial<Pick<Conversation, 'title' | 'messages' | 'bot_id' | 'botId' | 'moved_to' | 'movedTo'>>) | null
   draftProjectId?: string | null
   /** 有消息、或主窗已被弹出占住：锁死 kind / agent。 */
   runtimeLocked: boolean
@@ -43,6 +43,7 @@ export interface ConversationTitlebarControlsProps {
   /** 当前会话有运行中的回合：锁住 CLI 沙盒档位。 */
   busy: boolean
   onOpenPopout: (conversationId: string) => void
+  onOpenHandoff?: (conversationId: string) => void
   onToggleDock: () => void
   /** 会话工作目录；无项目对话也可能有（Git 仍只给项目对话）。 */
   workdir: string
@@ -82,6 +83,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
   onSandboxChange,
   busy,
   onOpenPopout,
+  onOpenHandoff,
   onToggleDock,
   workdir,
   workspaceReadOnly,
@@ -203,6 +205,18 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
       </div>
       <div className="min-w-5 flex-1" data-tauri-drag-region />
       <div className="flex min-w-0 shrink items-center justify-end gap-1">
+        {conversationId && !isRemoteWebSession() && !(conversation?.moved_to ?? conversation?.movedTo) && onOpenHandoff && (
+          <div className="shrink-0" data-tauri-drag-region="false">
+            <IconButton
+              label={zh ? '在另一台设备上继续' : 'Continue on another machine'}
+              size="sm"
+              variant="ghost"
+              onClick={() => onOpenHandoff(conversationId)}
+            >
+              <ArrowRightLeft size={15} strokeWidth={1.75} />
+            </IconButton>
+          </div>
+        )}
         {conversationId && !isRemoteWebSession() && (
           <div className="shrink-0" data-tauri-drag-region="false">
             <IconButton

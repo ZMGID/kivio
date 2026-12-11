@@ -317,6 +317,36 @@ export interface ChatProject {
   color?: string | null
   root_path?: string | null
   rootPath?: string | null
+  environment_id?: string | null
+  environmentId?: string | null
+  repository_identity?: {
+    canonicalKey: string
+    rootPath?: string | null
+    displayName?: string | null
+    name?: string | null
+    owner?: string | null
+    remoteName?: string | null
+    remoteUrl?: string | null
+    origin?: {
+      canonicalKey: string
+      remoteUrl?: string | null
+      displayName?: string | null
+    } | null
+  } | null
+  repositoryIdentity?: {
+    canonicalKey: string
+    rootPath?: string | null
+    displayName?: string | null
+    name?: string | null
+    owner?: string | null
+    remoteName?: string | null
+    remoteUrl?: string | null
+    origin?: {
+      canonicalKey: string
+      remoteUrl?: string | null
+      displayName?: string | null
+    } | null
+  } | null
   created_at: number
   updated_at: number
   createdAt?: number
@@ -673,6 +703,38 @@ export interface Conversation {
   /** 对话分支来源（方案 B）：本对话由某对话某消息处分叉而来。 */
   forked_from?: ForkOrigin | null
   forkedFrom?: ForkOrigin | null
+  environment_id?: string | null
+  environmentId?: string | null
+  link_origin?: ConversationLinkOrigin | null
+  linkOrigin?: ConversationLinkOrigin | null
+  moved_to?: ConversationMovedTo | null
+  movedTo?: ConversationMovedTo | null
+  moved_from?: ConversationMovedFrom | null
+  movedFrom?: ConversationMovedFrom | null
+}
+
+export interface ConversationLinkOrigin {
+  linkId: string
+  environmentId?: string | null
+  label: string
+  access: string
+  fenced: boolean
+}
+
+export interface ConversationMovedTo {
+  handoffId: string
+  movedToEnvironmentId: string
+  movedToLabel: string
+  movedToThreadId: string
+  movedAt: number | string
+}
+
+export interface ConversationMovedFrom {
+  handoffId: string
+  sourceEnvironmentId: string
+  sourceLabel: string
+  sourceThreadId: string
+  movedAt: number | string
 }
 
 /** 对话分支来源快照（方案 B）。 */
@@ -732,6 +794,14 @@ export interface ConversationListItem {
   forked_from?: ForkOrigin | null
   forkedFrom?: ForkOrigin | null
   worktree?: ConversationWorktree | null
+  environment_id?: string | null
+  environmentId?: string | null
+  link_origin?: ConversationLinkOrigin | null
+  linkOrigin?: ConversationLinkOrigin | null
+  moved_to?: ConversationMovedTo | null
+  movedTo?: ConversationMovedTo | null
+  moved_from?: ConversationMovedFrom | null
+  movedFrom?: ConversationMovedFrom | null
 }
 
 /** 全局搜索命中：列表项 + 首个匹配位置（后端 flatten 序列化）。 */

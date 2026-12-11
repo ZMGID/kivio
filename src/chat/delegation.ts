@@ -396,5 +396,6 @@ export function asRemoteSubagentMember(receipt: PeerReceipt, zh: boolean): Share
     statusLabel: isPeerStatus(status) ? peerStatuses[status]
       : delegationStatusLabel(status, false, true),
     error: receipt.error,
+    peerThreadId: receipt.threadId,
   }
 }

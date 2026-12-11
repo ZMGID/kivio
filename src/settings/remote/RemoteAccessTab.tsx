@@ -20,6 +20,7 @@ import { confirmDialog } from '../../components/dialogQueue'
 import type { Lang } from '../../components/i18n'
 import { SettingRow, SettingsGroup } from '../components'
 import { Input, Select, Toggle } from '../public/controls'
+import { KivioLinkEnvironmentsSection } from './KivioLinkEnvironmentsSection'
 
 function StatusBadge({ active, children }: { active: boolean; children: string }) {
   return (
@@ -639,6 +640,9 @@ export function RemoteAccessTab({ lang }: { lang: Lang }) {
           </div>
         </SettingRow>
       </SettingsGroup>
+
+      {/* 7. Kivio Link 云穿透、多环境路由管理、设备审批、负载均衡与四跳诊断 */}
+      <KivioLinkEnvironmentsSection lang={lang} />
     </div>
   )
 }

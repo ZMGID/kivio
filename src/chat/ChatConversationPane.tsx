@@ -22,6 +22,9 @@ import type { Lang } from '../components/i18n'
 import { i18n } from '../components/i18n'
 import { VoiceComposerOrb } from './voice/VoiceTrigger'
 import { isRemoteWebSession } from '../api/remoteBridge'
+import { supportsNativeVoiceHelper, useEnvironmentRuntimeSnapshot } from '../environment-runtime/public/index'
+import { ConversationHandoffBanner } from './ThreadHandoffModal'
+import type { Conversation } from './types'
 import { scheduleIdleTask } from './idleTask'
 
 let warmedTimeline: typeof import('./MessageList').MessageList | undefined
@@ -120,6 +123,8 @@ export interface ChatConversationPaneProps {
   messageListProps: MessageListProps
   hookWarning: ChatHookPayload | null
   currentConversationId: string | null
+  currentConversation?: Pick<Conversation, 'id' | 'title' | 'moved_to' | 'movedTo' | 'link_origin' | 'linkOrigin'> | null
+  onReloadConversation?: (conversationId: string) => void
   onDismissHookWarning: () => void
   importedHistoryStale: boolean
   pendingSlot: ReactNode
@@ -161,6 +166,8 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   messageListProps,
   hookWarning,
   currentConversationId,
+  currentConversation = null,
+  onReloadConversation,
   onDismissHookWarning,
   importedHistoryStale,
   pendingSlot,
@@ -184,6 +191,17 @@ export const ChatConversationPane = memo(function ChatConversationPane({
   const awaitingConversation = transition.loading && transition.targetConversationId !== currentConversationId
   const { streaming, streamFrozen } = useStreamCoarse()
   const stopBackgroundWait = useBackgroundTaskWait(streaming || streamFrozen || awaitingConversation ? null : currentConversationId, lang)
+  const runtimeSnapshot = useEnvironmentRuntimeSnapshot()
+  const activeEntry = runtimeSnapshot.entries.find(
+    (entry) => entry.target.environmentId === runtimeSnapshot.activeEnvironmentId,
+  )
+  const canUseNativeVoiceHelper =
+    !isRemoteWebSession() &&
+    supportsNativeVoiceHelper(activeEntry?.target)
+  const isMovedReadOnly = Boolean(currentConversation?.moved_to ?? currentConversation?.movedTo)
+  const effectiveInputBarProps = isMovedReadOnly
+    ? { ...inputBarProps, disabled: true }
+    : inputBarProps
   return (
     <div className="chat-motion-pane-in chat-main-pane relative flex min-w-0 flex-1 flex-col">
       {usesNativeTitlebar && (
@@ -220,6 +238,16 @@ export const ChatConversationPane = memo(function ChatConversationPane({
       <BotDirectHistorySurface>
         <DelegationOrigin conversationId={awaitingConversation ? null : currentConversationId} lang={lang}
           onOpenConversation={messageListProps.onOpenConversation} />
+        <ConversationHandoffBanner
+          conversation={awaitingConversation ? null : currentConversation}
+          lang={lang}
+          onJumpToRemoteThread={(_envId, threadId) => {
+            messageListProps.onOpenConversation?.(threadId)
+          }}
+          onConversationAdopted={(id) => {
+            onReloadConversation?.(id)
+          }}
+        />
         {showEmptyHero ? (
           <div data-momo-region className="chat-content-inset chat-empty-hero custom-scrollbar flex flex-1 flex-col items-center px-6 pb-10">
             <div className="chat-empty-hero-stack relative z-10 w-full max-w-4xl">
@@ -289,10 +317,10 @@ export const ChatConversationPane = memo(function ChatConversationPane({
 
             {pendingSlot}
 
-            {!isRemoteWebSession() && (
+            {canUseNativeVoiceHelper && (
               <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
             )}
-            <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
+            <InputBar {...effectiveInputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
           </>
         )}
         {awaitingConversation && <ConversationLoadingState />}

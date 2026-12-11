@@ -42,6 +42,8 @@ import { i18n, useT, type I18n, type Lang } from '../components/i18n'
 import { conversationMarkdownFilename } from './conversationExport'
 import { displayConversationTitle, isPlaceholderTitle, isProvisionalTitle } from './conversationTitle'
 import { ProjectIcon } from './ProjectIcon'
+import { ProjectEnvironmentBadge } from './MultiMachineEnvironmentBadge'
+import { setListScrolling } from '../environment-runtime/public/index'
 import { confirmDialog } from '../components/dialogQueue'
 import { SidebarBotsSection } from './bots/SidebarBotsSection'
 import { useBotsSnapshot } from './bots/botsStore'
@@ -1661,6 +1663,10 @@ export const Sidebar = memo(function Sidebar({
 
             <div
               ref={groupScrollRef}
+              onScroll={() => {
+                setListScrolling(true)
+                window.setTimeout(() => setListScrolling(false), 160)
+              }}
               className="kv-sidebar-groups custom-scrollbar kv-scrollbar-autohide relative min-h-0 flex-1 overflow-y-auto"
               data-tauri-drag-region="false"
             >
@@ -1733,6 +1739,7 @@ export const Sidebar = memo(function Sidebar({
                               className="shrink-0 text-neutral-500"
                             />
                             <span className="min-w-0 truncate">{project.name}</span>
+                            <ProjectEnvironmentBadge project={project} projects={visibleProjects} />
                           </button>
                           <IconButton
                             size="sm"
