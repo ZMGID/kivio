@@ -1,3 +1,8 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags};
+
 use super::super::types::{AccountProbe, AccountProtocol, CapabilitySupport, RewindStrategy};
 use super::super::types::{
     PromptInputFormat, RuntimeAgentDef, RuntimeBuildOptions, RuntimeContext, SlashStrategy,
@@ -5,6 +10,226 @@ use super::super::types::{
 };
 
 pub(crate) const MISSING_RESUME_TARGET: &str = "Antigravity native conversation not found";
+
+const ERROR_STEP_TYPE: i64 = 17;
+const MAX_ERROR_STEP_PAYLOAD_BYTES: i64 = 16_384;
+
+/// Snapshot of an Antigravity conversation SQLite trajectory taken before a turn starts.
+/// Used to diagnose turns that end cleanly on the ACP wire (`end_turn` / `refusal`) even though
+/// the final trajectory step was an upstream `ERROR_MESSAGE` (e.g. `QUOTA_EXHAUSTED`,
+/// `VALIDATION_REQUIRED`, stream idle timeout, or invalid thinking signature).
+pub(crate) struct AntigravityOutcomeWatcher {
+    candidates: Vec<PathBuf>,
+    start_idx: i64,
+}
+
+impl AntigravityOutcomeWatcher {
+    pub(crate) fn start(session_id: &str) -> Self {
+        let mut roots = Vec::new();
+        if let Some(gemini_home) = std::env::var_os("GEMINI_HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            roots.push(gemini_home.join("antigravity-cli"));
+            roots.push(gemini_home.join("antigravity-acp"));
+            roots.push(gemini_home);
+        } else if let Some(base) = directories::BaseDirs::new() {
+            let gemini = base.home_dir().join(".gemini");
+            roots.push(gemini.join("antigravity-cli"));
+            roots.push(gemini.join("antigravity-acp"));
+            roots.push(gemini);
+        }
+        Self::start_in_roots(roots, session_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_in(config_dir: PathBuf, session_id: &str) -> Self {
+        let fallback = config_dir.join("antigravity-acp");
+        Self::start_in_roots(vec![config_dir, fallback], session_id)
+    }
+
+    fn start_in_roots(roots: Vec<PathBuf>, session_id: &str) -> Self {
+        if !is_safe_session_id(session_id) {
+            return Self {
+                candidates: Vec::new(),
+                start_idx: -1,
+            };
+        }
+        let file_name = format!("{session_id}.db");
+        let candidates: Vec<PathBuf> = roots
+            .into_iter()
+            .map(|root| root.join("conversations").join(&file_name))
+            .collect();
+        let start_idx = candidates
+            .iter()
+            .find(|path| is_regular_non_symlink(path))
+            .and_then(|path| read_max_step_idx(path))
+            .unwrap_or(-1);
+        Self {
+            candidates,
+            start_idx,
+        }
+    }
+
+    /// Inspect the terminal step recorded after this turn started. Only flags an error when the
+    /// highest-`idx` step itself is `ERROR_MESSAGE` (`step_type = 17`), so mid-turn transient
+    /// retries that later recovered with a planner/tool step are never false-positived.
+    pub(crate) fn diagnose_terminal_error(&self) -> Option<String> {
+        let path = self
+            .candidates
+            .iter()
+            .find(|path| is_regular_non_symlink(path))?;
+        let payload = read_terminal_error_step_after(path, self.start_idx)?;
+        extract_antigravity_trajectory_error(&payload)
+    }
+}
+
+fn is_safe_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn open_readonly_trajectory(path: &Path) -> Option<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(100));
+    Some(conn)
+}
+
+fn read_max_step_idx(path: &Path) -> Option<i64> {
+    if !is_regular_non_symlink(path) {
+        return None;
+    }
+    let conn = open_readonly_trajectory(path)?;
+    conn.query_row("SELECT COALESCE(MAX(idx), -1) FROM steps", [], |row| {
+        row.get(0)
+    })
+    .ok()
+}
+
+fn read_terminal_error_step_after(path: &Path, after_idx: i64) -> Option<Vec<u8>> {
+    let conn = open_readonly_trajectory(path)?;
+    let (idx, step_type, payload): (i64, i64, Option<Vec<u8>>) = conn
+        .query_row(
+            "SELECT idx, step_type, \
+             CASE WHEN step_type = ?1 AND length(step_payload) <= ?2 THEN step_payload ELSE NULL END \
+             FROM steps ORDER BY idx DESC LIMIT 1",
+            rusqlite::params![ERROR_STEP_TYPE, MAX_ERROR_STEP_PAYLOAD_BYTES],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .ok()?;
+    if idx > after_idx && step_type == ERROR_STEP_TYPE {
+        payload
+    } else {
+        None
+    }
+}
+
+/// Extract an actionable diagnostic line from a raw Antigravity `ERROR_MESSAGE` protobuf payload.
+pub(crate) fn extract_antigravity_trajectory_error(payload: &[u8]) -> Option<String> {
+    let text: String = String::from_utf8_lossy(payload)
+        .chars()
+        .map(|ch| {
+            if ch == '\n' || ch == '\r' || ch == '\t' || !ch.is_control() {
+                ch
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    for marker in [
+        "VALIDATION_REQUIRED",
+        "QUOTA_EXHAUSTED",
+        "RESOURCE_EXHAUSTED",
+        "Invalid `signature` in `thinking` block",
+        "thinking.signature: Field required",
+        "API error (",
+        "request failed: stream idle timeout",
+        "stream reading error:",
+        "There was a network issue connecting to the server",
+        "Authentication expired",
+        "Your AI credits balance is too low",
+        "Error 429,",
+        "Error 403,",
+        "Error 500,",
+        "Error 502,",
+        "Error 503,",
+    ] {
+        if let Some(pos) = normalized.find(marker) {
+            // Pull a slightly wider window before structured reason markers so status/URL/reset hints stay attached.
+            let start = if matches!(
+                marker,
+                "VALIDATION_REQUIRED" | "QUOTA_EXHAUSTED" | "RESOURCE_EXHAUSTED"
+            ) {
+                let back = pos.saturating_sub(120);
+                normalized[..pos]
+                    .rfind("API error (")
+                    .or_else(|| normalized[..pos].rfind("Error "))
+                    .or_else(|| {
+                        let mut b = back;
+                        while b < pos && !normalized.is_char_boundary(b) {
+                            b += 1;
+                        }
+                        Some(b)
+                    })
+                    .unwrap_or(pos)
+            } else {
+                pos
+            };
+            let snippet: String = normalized[start..].chars().take(480).collect();
+            return Some(snippet.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Parse Antigravity ACP server version (`1.5.25`, `v1.5.25`, `agy_acp_server_1.5.25`).
+pub(crate) fn parse_antigravity_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("agy_acp_server_")
+        .trim_start_matches('v');
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch_digits: String = parts
+        .next()
+        .unwrap_or("0")
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    let patch = if patch_digits.is_empty() {
+        0
+    } else {
+        patch_digits.parse::<u32>().ok()?
+    };
+    Some((major, minor, patch))
+}
+
+/// `agy acp` >= 1.5.0 accepts a new `session/prompt` mid-turn as native steering without cancelling subagents.
+pub(crate) fn antigravity_supports_prompt_steer(init_result: &serde_json::Value) -> bool {
+    init_result
+        .pointer("/agentInfo/version")
+        .and_then(serde_json::Value::as_str)
+        .and_then(parse_antigravity_version)
+        .is_some_and(|version| version >= (1, 5, 0))
+}
 
 // agy can echo its background-task envelope as assistant text, with or without the role line.
 const TASK_NOTICE_BODY_START: &str = concat!(
@@ -256,7 +481,7 @@ pub const ANTIGRAVITY_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     stream_format: StreamFormat::AntigravityAcp,
     resumes_session_via_cli: true,
     image_input: CapabilitySupport::Native,
-    steering: CapabilitySupport::Unavailable,
+    steering: CapabilitySupport::Native,
     follow_up: CapabilitySupport::Fallback,
     rewind: RewindStrategy::Replay,
     account: Some(AccountProbe {
@@ -352,5 +577,98 @@ mod tests {
             antigravity_launch_sandbox(Some("accept-edits")),
             Some("acp-mode")
         );
+    }
+
+    #[test]
+    fn antigravity_version_gates_native_prompt_steering() {
+        assert_eq!(parse_antigravity_version("1.5.25"), Some((1, 5, 25)));
+        assert_eq!(
+            parse_antigravity_version("agy_acp_server_1.5.0-beta.1"),
+            Some((1, 5, 0))
+        );
+        assert!(!antigravity_supports_prompt_steer(
+            &serde_json::json!({ "agentInfo": { "version": "1.4.9" } })
+        ));
+        assert!(antigravity_supports_prompt_steer(
+            &serde_json::json!({ "agentInfo": { "version": "1.5.0" } })
+        ));
+        assert!(antigravity_supports_prompt_steer(
+            &serde_json::json!({ "agentInfo": { "version": "agy_acp_server_1.5.25" } })
+        ));
+    }
+
+    #[test]
+    fn antigravity_outcome_watcher_diagnoses_silent_trajectory_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let conv_dir = dir.path().join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let sid = "session-outcome-1";
+        let db_path = conv_dir.join(format!("{sid}.db"));
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 17, 3, ?1)",
+            [b"old API error (attempt 1): stream reading error: unexpected EOF".as_slice()],
+        )
+        .unwrap();
+
+        let watcher = AntigravityOutcomeWatcher::start_in(dir.path().to_path_buf(), sid);
+        assert_eq!(watcher.diagnose_terminal_error(), None);
+
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 17, 3, ?1)",
+            [b"\x08\x11Error 429, Message: Quota exhausted. Resets in 4m42s., Status: RESOURCE_EXHAUSTED reason:QUOTA_EXHAUSTED".as_slice()],
+        )
+        .unwrap();
+        let diag = watcher.diagnose_terminal_error().expect("quota error");
+        assert!(diag.contains("QUOTA_EXHAUSTED"));
+        let classified = crate::external_agents::errors::classify(&diag, None, "", "antigravity");
+        assert_eq!(
+            classified.kind,
+            crate::external_agents::errors::ExternalAgentErrorKind::Quota
+        );
+        assert!(classified.user_message.contains("4m42s 后"));
+
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 17, 3, ?1)",
+            [b"Error 403, Message: Verification required VALIDATION_REQUIRED validation_url: https://accounts.google.com/verify/123".as_slice()],
+        )
+        .unwrap();
+        let val = watcher.diagnose_terminal_error().expect("validation error");
+        let val_classified =
+            crate::external_agents::errors::classify(&val, None, "", "antigravity");
+        assert_eq!(
+            val_classified.kind,
+            crate::external_agents::errors::ExternalAgentErrorKind::Auth
+        );
+        assert!(val_classified
+            .user_message
+            .contains("https://accounts.google.com/verify/123"));
+
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 17, 3, ?1)",
+            [b"messages.2.content.0: Invalid `signature` in `thinking` block".as_slice()],
+        )
+        .unwrap();
+        let sig = watcher.diagnose_terminal_error().expect("signature error");
+        let sig_classified =
+            crate::external_agents::errors::classify(&sig, None, "", "antigravity");
+        assert!(sig_classified.user_message.contains("思考块签名已失效"));
+
+        // A later non-error step (e.g. PLANNER_RESPONSE = 15) means the retry recovered; must not false-positive.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 15, 2, ?1)",
+            [b"Recovered answer".as_slice()],
+        )
+        .unwrap();
+        assert_eq!(watcher.diagnose_terminal_error(), None);
+
+        // Reject path traversal IDs.
+        let bad = AntigravityOutcomeWatcher::start_in(dir.path().to_path_buf(), "../escape");
+        assert_eq!(bad.diagnose_terminal_error(), None);
     }
 }

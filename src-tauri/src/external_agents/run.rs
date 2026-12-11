@@ -6109,7 +6109,27 @@ fn update_existing_acp_tool(
             .pointer("/rawOutput/exit_code")
             .or_else(|| input.pointer("/rawOutput/exitCode"))
             .and_then(serde_json::Value::as_i64);
-        if raw_metadata.is_some() || raw_exit_code.is_some() {
+        let raw_image_path = input
+            .pointer("/rawOutput/imagePath")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty() && path.len() <= 2048);
+        let raw_conversation_id = input
+            .pointer("/rawOutput/conversation_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.len() <= 128);
+        let raw_model = input
+            .pointer("/rawOutput/model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty() && model.len() <= 128);
+        if raw_metadata.is_some()
+            || raw_exit_code.is_some()
+            || raw_image_path.is_some()
+            || raw_conversation_id.is_some()
+            || raw_model.is_some()
+        {
             let target = payload
                 .entry("rawOutput".to_string())
                 .or_insert_with(|| serde_json::json!({}));
@@ -6122,6 +6142,18 @@ fn update_existing_acp_tool(
                 }
                 if let Some(code) = raw_exit_code {
                     obj.insert("exit_code".to_string(), serde_json::json!(code));
+                }
+                if let Some(image_path) = raw_image_path {
+                    obj.insert("imagePath".to_string(), serde_json::json!(image_path));
+                }
+                if let Some(conversation_id) = raw_conversation_id {
+                    obj.insert(
+                        "conversation_id".to_string(),
+                        serde_json::json!(conversation_id),
+                    );
+                }
+                if let Some(model) = raw_model {
+                    obj.insert("model".to_string(), serde_json::json!(model));
                 }
             }
             changed = true;
@@ -6409,25 +6441,25 @@ fn apply_external_tool_result(
     } else {
         ToolCallStatus::Success
     };
-    let preview_cap = if record
+    let is_execute = record
         .structured_content
         .as_ref()
         .and_then(|value| value.get("kind"))
         .and_then(serde_json::Value::as_str)
-        == Some("execute")
-    {
-        2400
-    } else {
-        800
-    };
+        == Some("execute");
     record.result_preview = if record
         .structured_content
         .as_ref()
         .is_some_and(has_private_question)
     {
         None
+    } else if is_execute {
+        Some(truncate_command_output_preserving_tail(
+            result_content,
+            2400,
+        ))
     } else {
-        Some(truncate_for_preview(result_content, preview_cap))
+        Some(truncate_for_preview(result_content, 800))
     };
     record.completed_at = Some(now);
 }
@@ -6908,6 +6940,38 @@ fn truncate_for_preview(value: &str, max_chars: usize) -> String {
     out
 }
 
+/// Preserve Antigravity/CLI command metadata headers (exit code, duration, log file path) at the
+/// start and keep the tail of long stdout/stderr where CI and test failures actually appear.
+fn truncate_command_output_preserving_tail(value: &str, max_chars: usize) -> String {
+    let total_chars = value.chars().count();
+    if total_chars <= max_chars {
+        return value.to_string();
+    }
+    const MARKER: &str = "[Earlier output truncated]\n";
+    let body_marker = value
+        .find("Command output:\n")
+        .map(|pos| pos + "Command output:\n".len())
+        .or_else(|| {
+            value
+                .find("Log output:\n")
+                .map(|pos| pos + "Log output:\n".len())
+        });
+    let (header, body) = match body_marker {
+        Some(split) if value[..split].chars().count() <= 600 => (&value[..split], &value[split..]),
+        _ => ("", value),
+    };
+    let header_chars = header.chars().count();
+    let marker_chars = MARKER.chars().count();
+    let tail_budget = max_chars.saturating_sub(header_chars + marker_chars);
+    if tail_budget == 0 {
+        return truncate_for_preview(value, max_chars);
+    }
+    let body_chars: Vec<char> = body.chars().collect();
+    let start = body_chars.len().saturating_sub(tail_budget);
+    let tail: String = body_chars[start..].iter().collect();
+    format!("{header}{MARKER}{tail}")
+}
+
 #[cfg(all(test, windows))]
 #[path = "run_regression_tests.rs"]
 pub(crate) mod regression_tests;
@@ -7046,7 +7110,13 @@ mod tests {
         );
         let update = serde_json::json!({
             "sessionUpdate": "tool_call_update",
-            "rawOutput": {"exit_code": 1, "output": "huge output omitted from structured_content"}
+            "rawOutput": {
+                "exit_code": 1,
+                "imagePath": "/tmp/ci-failure.png",
+                "conversation_id": "child-conv-7",
+                "model": "gemini-4-neon",
+                "output": "huge output omitted from structured_content"
+            }
         });
         assert!(update_existing_acp_tool(
             &mut record,
@@ -7055,13 +7125,20 @@ mod tests {
         ));
         let payload = record.structured_content.as_ref().unwrap();
         assert_eq!(payload["rawOutput"]["exit_code"], 1);
+        assert_eq!(payload["rawOutput"]["imagePath"], "/tmp/ci-failure.png");
+        assert_eq!(payload["rawOutput"]["conversation_id"], "child-conv-7");
+        assert_eq!(payload["rawOutput"]["model"], "gemini-4-neon");
         assert!(payload["rawOutput"].get("output").is_none());
 
-        let long_output = format!("{}final-job-line", "job-line\n".repeat(150));
+        let long_output = format!(
+            "Duration: 42s\nCommand exited with code 1.\n\nCommand output:\n{}final-ci-failure-line",
+            "early-log-line-0123456789\n".repeat(160)
+        );
         apply_external_tool_result(&mut record, &long_output, true, 5);
         assert_eq!(record.status, ToolCallStatus::Error);
         let preview = record.result_preview.as_deref().unwrap();
-        assert!(preview.contains("final-job-line"));
+        assert!(preview.starts_with("Duration: 42s\nCommand exited with code 1.\n\nCommand output:\n[Earlier output truncated]\n"));
+        assert!(preview.ends_with("final-ci-failure-line"));
     }
 
     fn render_test_record(name: &str, input: serde_json::Value) -> ToolCallRecord {

@@ -2279,5 +2279,134 @@ describe('ToolCallBlock', () => {
         unlisten()
       }
     })
+
+    it('adapts Antigravity Swarm tools and command cwd, imagePath, and tail-truncated output', async () => {
+      const user = userEvent.setup()
+      const openedPaths: string[] = []
+      const unlisten = onDockPreviewRequest((path) => {
+        openedPaths.push(path)
+        return true
+      })
+      try {
+        const swarmCases = [
+          {
+            title: 'Run swarm',
+            rawInput: { action: 'add', name: 'reviewer', tasks: ['a', 'b'], model: 'gemini-4-neon' },
+            label: 'Add swarm worker',
+            target: '@reviewer-1..2 · gemini-4-neon',
+          },
+          {
+            title: 'Run post_message',
+            rawInput: { channel: '#ci', message: 'All Rust tests green' },
+            label: 'Post to swarm board',
+            target: '#ci · All Rust tests green',
+          },
+          {
+            title: 'Run read_board',
+            rawInput: { status: true },
+            label: 'Read swarm board',
+            target: 'status',
+          },
+          {
+            title: 'Run swarm_wait',
+            rawInput: { channel: '#ci' },
+            label: 'Wait for swarm board',
+            target: '#ci',
+          },
+        ]
+        for (const item of swarmCases) {
+          const frame = { sessionUpdate: 'tool_call', title: item.title, kind: 'other', rawInput: item.rawInput }
+          const { unmount } = render(
+            <ToolCallBlock
+              toolCall={buildToolCall({
+                toolName: item.title,
+                source: 'external_cli',
+                arguments: frame,
+                structured_content: frame,
+              })}
+            />,
+          )
+          expect(screen.getByText(item.label, { exact: true })).toBeVisible()
+          expect(screen.getByText(item.target)).toBeVisible()
+          unmount()
+        }
+
+        const cmdFrame = {
+          sessionUpdate: 'tool_call',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'cargo test',
+          rawInput: {
+            CommandLine: 'cargo test',
+            WorkingDirectory: '/repo/src-tauri',
+            toolSummary: 'Run Rust suite',
+          },
+          rawOutput: {
+            exit_code: 1,
+            imagePath: '/tmp/screenshot.png',
+          },
+        }
+        render(
+          <LangContext.Provider value="zh">
+            <ToolCallBlock
+              defaultOpen
+              toolCall={buildToolCall({
+                toolName: cmdFrame.title,
+                source: 'external_cli',
+                status: 'error',
+                arguments: cmdFrame,
+                structured_content: cmdFrame,
+                result_preview: 'Duration: 12s\nCommand exited with code 1.\n\nCommand output:\n[Earlier output truncated]\nFAILED test_auth',
+              })}
+            />
+          </LangContext.Provider>,
+        )
+        expect(screen.getByText('/repo/src-tauri')).toBeVisible()
+        expect(screen.getByText('已省略前段输出')).toBeVisible()
+        expect(screen.getByText('FAILED test_auth')).toBeVisible()
+        await user.click(screen.getByRole('button', { name: '查看输出图片' }))
+        expect(openedPaths).toEqual(['/tmp/screenshot.png'])
+      } finally {
+        unlisten()
+      }
+    })
+
+    it('does not misclassify Markdown bullet lists in gh pr view as pending CI checks', () => {
+      const prFrame = {
+        sessionUpdate: 'tool_call',
+        name: 'run_command',
+        kind: 'execute',
+        title: 'gh pr view 42',
+        rawInput: {
+          CommandLine: 'gh pr view 42',
+          toolSummary: 'Inspect PR 42',
+        },
+        rawOutput: { exit_code: 0 },
+      }
+      render(
+        <LangContext.Provider value="zh">
+          <ToolCallBlock
+            defaultOpen
+            toolCall={buildToolCall({
+              toolName: prFrame.title,
+              source: 'external_cli',
+              status: 'success',
+              arguments: prFrame,
+              structured_content: prFrame,
+              result_preview: [
+                'Command exited with code 0.',
+                '',
+                'Command output:',
+                'title:\tFix login crash',
+                '* Fix login crash on empty token',
+                '* Update unit tests',
+              ].join('\n'),
+            })}
+          />
+        </LangContext.Provider>,
+      )
+      expect(screen.queryByText(/项待完成/)).not.toBeInTheDocument()
+      expect(screen.getByText(/Fix login crash on empty token/)).toBeVisible()
+    })
   })
 })

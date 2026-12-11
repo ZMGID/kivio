@@ -295,7 +295,12 @@ function toolGlyph(toolCall: ToolCallRecord): ResolvedToolGlyph | undefined {
       return { Icon: ToolGoalIcon }
     case 'yield':
     case 'send_message':
+    case 'post_message':
       return { Icon: ToolSendIcon }
+    case 'read_board':
+      return { Icon: ToolReadIcon }
+    case 'swarm_wait':
+      return { Icon: ScheduleIcon }
     case 'memory':
     case 'memory_read':
     case 'memory_search':
@@ -530,7 +535,15 @@ function commandCheckLabel(t: I18n, status: CommandCheckStatus): string {
 
 function AntigravityCommandResult({ view }: { view: AntigravityCommandResultView }) {
   const t = useT()
-  const hasMeta = Boolean(view.backgroundTask || view.exitCode !== undefined || view.duration || view.truncated || view.outputFilePath)
+  const hasMeta = Boolean(
+    view.backgroundTask
+    || view.exitCode !== undefined
+    || view.duration
+    || view.truncated
+    || view.earlierTruncated
+    || view.outputFilePath
+    || view.imagePath,
+  )
   const exitTone = view.exitCode === undefined
     ? ''
     : view.exitCode === 0
@@ -538,6 +551,11 @@ function AntigravityCommandResult({ view }: { view: AntigravityCommandResultView
       : 'text-danger font-medium'
   return (
     <div className="min-w-0 space-y-1.5">
+      {view.cwd && (
+        <div className="truncate font-mono text-[11px] text-muted-foreground" title={view.cwd}>
+          {view.cwd}
+        </div>
+      )}
       {hasMeta && (
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground">
           {view.backgroundTask && (
@@ -551,6 +569,7 @@ function AntigravityCommandResult({ view }: { view: AntigravityCommandResultView
             </span>
           )}
           {view.duration && <span className="tabular-nums">{view.duration}</span>}
+          {view.earlierTruncated && <span>{t.toolCardEarlierTruncated}</span>}
           {view.truncated && <span>{t.toolCardOutputTruncated}</span>}
           {view.outputFilePath && (
             <Button
@@ -560,6 +579,16 @@ function AntigravityCommandResult({ view }: { view: AntigravityCommandResultView
               onClick={() => requestDockPreview(view.outputFilePath!)}
             >
               {view.backgroundTask ? t.toolCardOpenTaskLog : t.toolCardOpenFullOutput}
+            </Button>
+          )}
+          {view.imagePath && (
+            <Button
+              variant="ghost"
+              size="sm"
+              title={view.imagePath}
+              onClick={() => requestDockPreview(view.imagePath!)}
+            >
+              {t.toolCardOpenOutputImage}
             </Button>
           )}
         </div>
@@ -1284,7 +1313,23 @@ function getToolName(t: I18n, toolCall: ToolCallRecord): string {
   if (raw === 'define_subagent') return 'Define subagent'
   if (raw === 'manage_subagents') return 'Manage subagents'
   if (raw === 'run_workflow') return 'Run workflow'
-  if (raw === 'swarm') return 'Swarm'
+  if (raw === 'swarm') {
+    const action = firstString(parsedArguments(toolCall)?.action).toLowerCase()
+    switch (action) {
+      case 'add': return 'Add swarm worker'
+      case 'kill': return 'Stop swarm worker'
+      case 'status': return 'Check swarm status'
+      case 'models': return 'List swarm models'
+      case 'model': return 'Switch swarm model'
+      case 'title': return 'Set swarm title'
+      case 'channel': return 'Swarm channel'
+      case 'join': return 'Join swarm'
+      default: return 'Swarm'
+    }
+  }
+  if (raw === 'post_message') return 'Post to swarm board'
+  if (raw === 'read_board') return 'Read swarm board'
+  if (raw === 'swarm_wait') return 'Wait for swarm board'
   if (raw === 'search_marketplace') return 'Search marketplace'
   if (raw === 'list_plugin_accounts') return 'Plugin accounts'
   if (raw === 'request_access') return 'Request access'
@@ -1668,8 +1713,39 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
       }
       case 'run_workflow':
         return compactText(firstString(args?.Description, args?.description, args?.ScriptPath), 140)
-      case 'swarm':
-        return compactText([firstString(args?.action), firstString(args?.name, args?.title)].filter(Boolean).join(' · '), 120)
+      case 'swarm': {
+        const action = firstString(args?.action).toLowerCase()
+        const handle = firstString(args?.name).replace(/^@/, '')
+        const channel = firstString(args?.channel).replace(/^#/, '')
+        const rawOutput = objectValue(objectValue(toolCall.structured_content ?? toolCall.structuredContent)?.rawOutput)
+        const model = firstString(rawOutput?.model, args?.model)
+        if (action === 'add') {
+          const taskCount = Array.isArray(args?.tasks) ? args.tasks.length : 0
+          const count = Math.max(taskCount, numberValue(args?.n))
+          const who = count > 1
+            ? (handle ? `@${handle}-1..${count}` : `${count} workers`)
+            : (handle ? `@${handle}` : '')
+          return compactText([who, model].filter(Boolean).join(' · '), 120)
+        }
+        if (action === 'kill') return handle ? `@${handle}` : ''
+        if (action === 'model') return compactText([handle ? `@${handle}` : '', model].filter(Boolean).join(' → '), 120)
+        if (action === 'title') return compactText(firstString(args?.title), 120)
+        if (action === 'channel') return compactText([firstString(args?.op), channel ? `#${channel}` : ''].filter(Boolean).join(' · '), 120)
+        if (action === 'join') return compactText(firstString(args?.swarm), 120)
+        return compactText([firstString(args?.action), handle ? `@${handle}` : firstString(args?.title)].filter(Boolean).join(' · '), 120)
+      }
+      case 'post_message': {
+        const channel = firstString(args?.channel).replace(/^#/, '')
+        const tag = channel && channel !== 'main' ? `#${channel}` : ''
+        return compactText([tag, firstString(args?.message, args?.content, args?.body)].filter(Boolean).join(' · '), 120)
+      }
+      case 'read_board': {
+        if (args?.status === true) return 'status'
+        const channel = firstString(args?.channel).replace(/^#/, '')
+        return channel && channel !== 'main' && channel !== '*' ? `#${channel}` : ''
+      }
+      case 'swarm_wait':
+        return compactText(firstString(args?.channel, args?.reason), 120)
       case 'request_access':
       case 'get_access':
         return compactText(firstString(path, args?.reason), 140)

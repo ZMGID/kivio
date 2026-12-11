@@ -530,9 +530,47 @@ test('renders Antigravity native CI commands, background tasks, and truncated lo
         'Check PR #999',
         'gh pr view 999',
         'error',
-        'Command exited with code 1.\n\nCommand output:\nno pull requests found for branch "main"',
+        'Duration: 4s\nCommand exited with code 1.\n\nCommand output:\n[Earlier output truncated]\nno pull requests found for branch "main"',
         1,
       ),
+      {
+        id: 'swarm-add',
+        name: 'Run swarm',
+        status: 'success',
+        source: 'external_cli',
+        arguments: JSON.stringify({
+          sessionUpdate: 'tool_call',
+          title: 'Run swarm',
+          kind: 'other',
+          rawInput: { action: 'add', name: 'ci-watcher', tasks: ['macos', 'win'], model: 'gemini-4-neon' },
+        }),
+        structured_content: {
+          sessionUpdate: 'tool_call',
+          title: 'Run swarm',
+          kind: 'other',
+          rawInput: { action: 'add', name: 'ci-watcher', tasks: ['macos', 'win'], model: 'gemini-4-neon' },
+        },
+        result_preview: 'Started',
+      },
+      {
+        id: 'swarm-post',
+        name: 'Run post_message',
+        status: 'success',
+        source: 'external_cli',
+        arguments: JSON.stringify({
+          sessionUpdate: 'tool_call',
+          title: 'Run post_message',
+          kind: 'other',
+          rawInput: { channel: '#ci', message: 'macOS build passed' },
+        }),
+        structured_content: {
+          sessionUpdate: 'tool_call',
+          title: 'Run post_message',
+          kind: 'other',
+          rawInput: { channel: '#ci', message: 'macOS build passed' },
+        },
+        result_preview: 'Posted',
+      },
     ]
     chatTimeline.showConversation({
       id: 'agy-native-ci',
@@ -571,14 +609,19 @@ test('renders Antigravity native CI commands, background tasks, and truncated lo
   expect(await activity.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
   await page.screenshot({ path: testInfo.outputPath('antigravity-native-ci-output.png'), animations: 'disabled' })
 
+  await activity.getByRole('button', { name: /Check CI run 48740289610 jobs status/ }).click()
   await activity.getByRole('button', { name: /Watch main CI run 48740289610/ }).click()
   await expect(activity.getByText('后台任务 · task-400')).toBeVisible()
   await expect(activity.getByRole('button', { name: '查看任务日志' })).toBeVisible()
 
   await activity.getByRole('button', { name: /Check PR #999/ }).click()
   await expect(activity.getByText('退出码 1')).toBeVisible()
+  await expect(activity.getByText('已省略前段输出')).toBeVisible()
   await expect(activity.getByText('no pull requests found for branch "main"')).toBeVisible()
+  await expect(activity.getByRole('button', { name: /Add swarm worker @ci-watcher-1\.\.2 · gemini-4-neon/ })).toBeVisible()
+  await expect(activity.getByRole('button', { name: /Post to swarm board #ci · macOS build passed/ })).toBeVisible()
   expect(await activity.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  await activity.evaluate(el => { el.scrollTop = el.scrollHeight })
   await page.screenshot({ path: testInfo.outputPath('antigravity-native-bg-and-error.png'), animations: 'disabled' })
 })
 

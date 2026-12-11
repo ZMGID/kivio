@@ -223,6 +223,54 @@ describe('StreamStatusLine', () => {
     expect(screen.queryByText(/retry 2\/10/)).toBeNull()
   })
 
+  it('shows running Antigravity background command summary and swarm board wait status', () => {
+    patchSnapshot({
+      streaming: true,
+      startedAt: Date.now(),
+      toolCalls: [
+        {
+          id: 'bg-ci',
+          name: 'gh run watch 42',
+          status: 'running',
+          source: 'external_cli',
+          structured_content: {
+            sessionUpdate: 'tool_call',
+            kind: 'execute',
+            rawInput: {
+              CommandLine: 'gh run watch 42',
+              toolSummary: 'Watch main CI run 42',
+              IsDaemon: false,
+            },
+          },
+        },
+      ],
+    })
+    const { rerender } = render(<StreamStatusLine active lang="zh" />)
+    expect(screen.getByText(/等待后台命令完成 · Watch main CI run 42/)).toBeTruthy()
+
+    patchSnapshot({
+      toolCalls: [
+        {
+          id: 'sw-1',
+          name: 'Run swarm_wait',
+          status: 'running',
+          source: 'external_cli',
+          structured_content: {
+            sessionUpdate: 'tool_call',
+            title: 'Run swarm_wait',
+            kind: 'other',
+            rawInput: { channel: '#ci' },
+          },
+        },
+      ],
+    })
+    rerender(<StreamStatusLine active lang="zh" />)
+    act(() => { vi.advanceTimersByTime(250) })
+    expect(screen.getByText(/等待协作看板更新/)).toBeTruthy()
+    expect(screen.getByTestId('blob').dataset.mood).toBe('wait')
+    expect(screen.queryByText(/1 running/)).toBeNull()
+  })
+
   it('生成结束且没翻车：进「搞定」窗口，到点回闲置', () => {
     patchSnapshot({ streaming: true, startedAt: Date.now(), content: '答' })
     const { rerender } = render(<StreamStatusLine active lang="en" />)

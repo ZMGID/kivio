@@ -258,7 +258,7 @@ mod tests {
             ("dsh", Native, Native, Native, Fallback, Native, Unavailable),
             (
                 "antigravity",
-                Unavailable,
+                Native,
                 Fallback,
                 Native,
                 Fallback,

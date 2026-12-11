@@ -1232,17 +1232,28 @@ pub(super) struct ToolApprovalSummary {
 
 pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolApprovalSummary {
     let parsed = serde_json::from_str::<Value>(&record.arguments).ok();
+    let nested_input = parsed
+        .as_ref()
+        .and_then(|value| value.get("rawInput").or_else(|| value.get("args")));
     let field = |names: &[&str]| -> Option<String> {
         names.iter().find_map(|name| {
             parsed
                 .as_ref()
                 .and_then(|value| value.get(*name))
+                .or_else(|| nested_input.and_then(|value| value.get(*name)))
                 .and_then(|value| value.as_str())
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
         })
     };
+    let approval_warning = parsed
+        .as_ref()
+        .and_then(|value| value.get("_kivioApprovalWarning"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     if record.server_id.as_deref() == Some(crate::app_mcp::SERVER_NAME) {
         match record.name.as_str() {
             "kivio_feedback" => {
@@ -1273,7 +1284,26 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     // 自己的原名**（claude 的 `Bash` / `Write` / `Edit` / `Read` 是 PascalCase）。不归一化
     // 的话外部 CLI 的审批卡永远落进 `_` 分支、只剩一坨截断的 JSON（与 spec 第 23 条前端
     // 工具卡踩过的是同一个坑）。字段名同理：claude 用 `file_path`，我们用 `path`。
-    match record.name.to_ascii_lowercase().as_str() {
+    let acp_kind = parsed
+        .as_ref()
+        .and_then(|value| value.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lowered_name = record.name.to_ascii_lowercase();
+    let normalized_name = match (lowered_name.as_str(), acp_kind) {
+        (
+            name @ ("bash" | "run_command" | "write_stdin" | "open_url" | "write" | "edit" | "read"
+            | "write_file" | "edit_file" | "read_file" | "notebookedit" | "exitplanmode"
+            | "enterplanmode"),
+            _,
+        ) => name,
+        (name, _) if name == crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => name,
+        (_, "execute") => "run_command",
+        (_, "edit") => "edit_file",
+        (_, "read") => "read_file",
+        (name, _) => name,
+    };
+    match normalized_name {
         crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => {
             target = field(&["agent"]);
             let mode = match (field(&["sandbox_label"]), field(&["sandbox"])) {
@@ -1291,14 +1321,22 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             }
         }
         "bash" | "run_command" | "write_stdin" => {
-            if let Some(command) = field(&["command"]) {
+            if let Some(command) = field(&["command", "CommandLine", "commandLine", "command_line"])
+            {
                 target = Some(truncate_chars(
                     command.lines().next().unwrap_or(&command),
                     120,
                 ));
                 lines.push(command);
             }
-            if let Some(cwd) = field(&["cwd", "working_directory"]) {
+            if let Some(cwd) = field(&[
+                "cwd",
+                "Cwd",
+                "working_directory",
+                "WorkingDirectory",
+                "working_dir",
+                "workingDir",
+            ]) {
                 lines.push(format!("Working directory: {cwd}"));
             }
         }
@@ -1316,7 +1354,17 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             }
         }
         "write" | "edit" | "read" | "write_file" | "edit_file" | "read_file" | "notebookedit" => {
-            if let Some(path) = field(&["path", "file_path", "notebook_path"]) {
+            if let Some(path) = field(&[
+                "path",
+                "Path",
+                "file_path",
+                "TargetFile",
+                "target_file",
+                "AbsolutePath",
+                "absolute_path",
+                "DirectoryPath",
+                "notebook_path",
+            ]) {
                 target = Some(path.clone());
                 lines.push(path);
             }
@@ -1447,15 +1495,21 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     }
     // ponytail: 只有认不出操作对象时才退回裸 JSON。认出来了还把 `Raw arguments:` 追在后面，
     // 卡片就退化成一坨截断的 JSON（旧版本正是如此），用户看不出自己在批准什么。
-    if lines.is_empty() {
-        ToolApprovalSummary {
-            target: None,
-            detail: truncate_chars(&record.arguments, 800),
-        }
+    let mut detail = if lines.is_empty() {
+        truncate_chars(&record.arguments, 800)
     } else {
-        ToolApprovalSummary {
-            target,
-            detail: lines.join("\n"),
-        }
+        lines.join("\n")
+    };
+    if let Some(warning) = approval_warning {
+        let warning_line = format!("Security warning: {}", strip_control_chars(&warning));
+        detail = if detail.is_empty() {
+            warning_line
+        } else {
+            format!("{warning_line}\n{detail}")
+        };
+    }
+    ToolApprovalSummary {
+        target: if lines.is_empty() { None } else { target },
+        detail,
     }
 }

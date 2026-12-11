@@ -19,6 +19,22 @@ const TOOL_APPROVAL_VERBS: Record<string, { verb: string; path?: boolean }> = {
   open_url: { verb: '在浏览器中打开' },
 }
 
+const SECURITY_WARNING_PREFIX = 'Security warning:'
+
+/** Split a leading `Security warning: ...` line (e.g. from ACP Allow Always `_meta`) out of approval detail. */
+export function splitApprovalSecurityWarning(preview?: string): { warning?: string; detail?: string } {
+  if (!preview) return { detail: preview }
+  const firstNewline = preview.indexOf('\n')
+  const firstLine = (firstNewline === -1 ? preview : preview.slice(0, firstNewline)).trim()
+  if (!firstLine.startsWith(SECURITY_WARNING_PREFIX)) return { detail: preview }
+  const warning = firstLine.slice(SECURITY_WARNING_PREFIX.length).trim()
+  const rest = firstNewline === -1 ? '' : preview.slice(firstNewline + 1).trim()
+  return {
+    warning: warning || undefined,
+    detail: rest || undefined,
+  }
+}
+
 /**
  * 审批卡标题。后端认出操作对象（`target`）时拼「允许写入 xxx.md？」，认不出就退回工具名。
  */

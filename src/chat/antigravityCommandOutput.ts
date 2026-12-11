@@ -14,7 +14,10 @@ export interface AntigravityCommandResultView {
     fullTaskId: string
   }
   truncated: boolean
+  earlierTruncated: boolean
   outputFilePath?: string
+  imagePath?: string
+  cwd?: string
   duration?: string
   exitCode?: number
   checks?: CommandCheckItem[]
@@ -33,6 +36,7 @@ const TASK_LOG_LINE = /^Task logs are available at:\s*(.+?)\s*$/
 const DURATION_LINE = /^Duration:\s*(.+?)\s*$/
 const EXIT_CODE_LINE = /^Command exited with code (-?\d+)\.\s*$/
 const TIMESTAMP_META_LINE = /^(?:Created At|Completed At):\s*.+$/
+const EARLIER_TRUNCATED_LINE = /^\[Earlier output truncated\]\s*$/
 
 function objectValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -204,13 +208,18 @@ function parseGhCheckLine(line: string): CommandCheckItem | null {
     }
   }
 
-  // Symbol-prefixed `gh run view` / `gh pr checks`: `✓ browser-tests  2m15s` / `X Rust (windows-latest)  failed`
+  // Symbol-prefixed `gh run view` / `gh pr checks`:
+  // - `✓`/`✗` allow single- or multi-column lines
+  // - `*` / `X` require either a second column (`  2m15s` / `  in_progress`) or `(ID 123)`
+  //   so Markdown bullets like `* Fix login crash` in `gh pr view` bodies are never misclassified.
   const symbolLine = /^([✓✗X*])\s+(.+?)(?:\s{2,}(.+))?$/.exec(trimmed)
   if (symbolLine) {
-    const status = mapCheckStatus(symbolLine[1])
+    const marker = symbolLine[1]
+    const status = mapCheckStatus(marker)
     const name = symbolLine[2].trim()
-    if (status && name && !name.startsWith('Run ')) {
-      const rawDetail = symbolLine[3]?.trim()
+    const rawDetail = symbolLine[3]?.trim()
+    const structured = Boolean(rawDetail) || /\(ID\s+\d+\)$/.test(name)
+    if (status && name && !name.startsWith('Run ') && (marker === '✓' || marker === '✗' || structured)) {
       const detail = rawDetail && !/^https?:\/\//.test(rawDetail) ? rawDetail : undefined
       return { name, status, detail }
     }
@@ -235,10 +244,39 @@ function rawOutputExitCode(toolCall: ToolCallRecord): number | undefined {
   return typeof code === 'number' && Number.isInteger(code) ? code : undefined
 }
 
+function localImagePathFromRawOutput(toolCall: ToolCallRecord): string | undefined {
+  const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
+  const rawOutput = objectValue(structured?.rawOutput)
+  const raw = typeof rawOutput?.imagePath === 'string' ? rawOutput.imagePath.trim() : ''
+  if (!raw || raw.length > 2048) return undefined
+  if (/^file:\/\//i.test(raw)) return fileUriToPath(raw)
+  if (/^[a-z][a-z\d+.-]*:/i.test(raw) && !/^[a-z]:[\\/]/i.test(raw)) return undefined
+  return raw
+}
+
+function commandWorkingDirectory(toolCall: ToolCallRecord): string | undefined {
+  const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
+  const rawInput = objectValue(structured?.rawInput) ?? objectValue(structured?.args)
+  const rawOutput = objectValue(structured?.rawOutput)
+  for (const candidate of [
+    rawInput?.Cwd,
+    rawInput?.WorkingDirectory,
+    rawInput?.working_dir,
+    rawInput?.workingDir,
+    rawInput?.cwd,
+    rawOutput?.workingDir,
+    rawOutput?.working_dir,
+  ]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+  }
+  return undefined
+}
+
 function rawCommandText(toolCall: ToolCallRecord): string {
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
   const rawOutput = objectValue(structured?.rawOutput)
-  const fromRawOutput = typeof rawOutput?.output === 'string' && rawOutput.output.trim() ? rawOutput.output : ''
+  const fromRawOutput = [rawOutput?.output, rawOutput?.combinedOutput, rawOutput?.combined_output]
+    .find((candidate): candidate is string => typeof candidate === 'string' && candidate.trim().length > 0) ?? ''
   const fromStored = toolCall.result_preview || toolCall.resultPreview || ''
   const fromDirect = typeof toolCall.result === 'string' ? toolCall.result
     : typeof toolCall.output === 'string' ? toolCall.output : ''
@@ -256,19 +294,22 @@ export function parseAntigravityCommandOutput(
 
   const rawSource = rawCommandText(toolCall)
   const exitFromStructured = rawOutputExitCode(toolCall)
+  const imagePath = localImagePathFromRawOutput(toolCall)
+  const cwd = commandWorkingDirectory(toolCall)
   const isGhCommand = typeof command === 'string' && GH_CI_PR_COMMAND.test(command)
 
-  if (!rawSource.trim() && exitFromStructured === undefined) return null
+  if (!rawSource.trim() && exitFromStructured === undefined && !imagePath) return null
 
   const cleaned = sanitizeCommandOutputText(rawSource)
   const lines = cleaned.split('\n')
 
   let truncated = false
+  let earlierTruncated = false
   let outputFilePath: string | undefined
   let duration: string | undefined
   let exitCode: number | undefined = exitFromStructured
   let backgroundTask: { taskId: string; fullTaskId: string } | undefined
-  let matchedEnvelope = exitFromStructured !== undefined
+  let matchedEnvelope = exitFromStructured !== undefined || Boolean(imagePath)
   let bodyStart = 0
   let inTaskDescription = false
 
@@ -357,6 +398,17 @@ export function parseAntigravityCommandOutput(
     if (trimmed === 'Command output:' || trimmed === 'Log output:') {
       matchedEnvelope = true
       bodyStart = i + 1
+      if (i + 1 < lines.length && EARLIER_TRUNCATED_LINE.test(lines[i + 1].trim())) {
+        earlierTruncated = true
+        bodyStart = i + 2
+      }
+      break
+    }
+
+    if (EARLIER_TRUNCATED_LINE.test(trimmed)) {
+      matchedEnvelope = true
+      earlierTruncated = true
+      bodyStart = i + 1
       break
     }
 
@@ -371,7 +423,10 @@ export function parseAntigravityCommandOutput(
   return {
     backgroundTask,
     truncated,
+    earlierTruncated,
     outputFilePath,
+    imagePath,
+    cwd,
     duration,
     exitCode,
     checks,

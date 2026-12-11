@@ -160,27 +160,35 @@ fn detect_kind(
         || hay.contains("oauth_org_not_allowed")
         || hay.contains("missing credential")
         || hay.contains("missing_credential")
+        || hay.contains("validation_required")
         || contains_token(&hay, "401")
     {
         ExternalAgentErrorKind::Auth
     } else if hay.contains("quota exhausted")
+        || hay.contains("quota_exhausted")
         || hay.contains("quota exceeded")
         || hay.contains("quota is exhausted")
+        || hay.contains("resource_exhausted")
         || hay.contains("individual quota")
         || hay.contains("ai credits balance is too low")
     {
         ExternalAgentErrorKind::Quota
+    } else if hay.contains("stream idle timeout") {
+        ExternalAgentErrorKind::Transport
     } else if hay.contains("timeout") || hay.contains("timed out") {
         ExternalAgentErrorKind::Timeout
     } else if hay.contains("stream_read_error")
         || hay.contains("stream read error")
+        || hay.contains("stream reading error")
         || hay.contains("stream ended unexpectedly")
         || hay.contains("stream ended before")
+        || hay.contains("there was a network issue connecting to the server")
         || hay.contains("reconnecting")
         || hay.contains("responsestreamdisconnected")
         || hay.contains("responsestreamconnectionfailed")
         || hay.contains("forcibly closed by the remote host")
         || hay.contains("connection reset by peer")
+        || hay.contains("broken pipe")
         || hay.contains("unexpected eof")
         || hay
             .lines()
@@ -195,6 +203,50 @@ fn detect_kind(
     } else {
         ExternalAgentErrorKind::Protocol
     }
+}
+
+fn extract_validation_url(raw: &str) -> Option<String> {
+    if !raw.to_ascii_lowercase().contains("validation_required") {
+        return None;
+    }
+    let start = raw.find("https://")?;
+    let tail = &raw[start..];
+    let end = tail
+        .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '}' | ','))
+        .unwrap_or(tail.len());
+    let url = tail[..end].trim_end_matches('.');
+    (url.len() > "https://".len()).then(|| url.to_string())
+}
+
+fn extract_quota_reset_hint(raw: &str) -> Option<String> {
+    if let Some(pos) = raw.find("Resets in ") {
+        let tail = &raw[pos + "Resets in ".len()..];
+        let end = tail
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == 'µ' || ch == 'μ'))
+            .unwrap_or(tail.len());
+        let duration = tail[..end].trim().trim_end_matches('.');
+        if !duration.is_empty() {
+            return Some(format!("{duration} 后"));
+        }
+    }
+    for key in ["quotaResetTimeStamp", "quotaResetDelay", "retryDelay"] {
+        if let Some(pos) = raw.find(key) {
+            let after = &raw[pos + key.len()..];
+            let trimmed = after.trim_start_matches(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | ':' | '=')
+            });
+            let end = trimmed
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ']' | '}' | ')')
+                })
+                .unwrap_or(trimmed.len());
+            let value = trimmed[..end].trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn tail_chars(value: &str, max_chars: usize) -> String {
@@ -257,15 +309,19 @@ pub fn classify_with_delivery(
             "{name} 的启动配置在连接期间发生变化，本轮消息尚未发送。请等待配置更新完成后重试。"
         ),
         ExternalAgentErrorKind::Auth => {
-            match policy.auth_recovery {
-                AgentAuthRecovery::SettingsApiKey => format!(
-                    "{name} 缺少 API 密钥。请到设置 → 本地 CLI 管理 → {name} 填写官方 DeepSeek 密钥后重试。"
-                ),
-                AgentAuthRecovery::LoginCommand(login) => format!(
-                    "{name} 未登录或登录凭证已失效。请在终端运行 `{login}` 重新登录，然后重试。"
-                ),
-                AgentAuthRecovery::Generic => {
-                    format!("{name} 未登录或登录凭证已失效，请重新登录后重试。")
+            if let Some(url) = extract_validation_url(&raw) {
+                format!("{name} 需要先完成账号安全验证才能继续，请在浏览器中打开验证链接：{url}")
+            } else {
+                match policy.auth_recovery {
+                    AgentAuthRecovery::SettingsApiKey => format!(
+                        "{name} 缺少 API 密钥。请到设置 → 本地 CLI 管理 → {name} 填写官方 DeepSeek 密钥后重试。"
+                    ),
+                    AgentAuthRecovery::LoginCommand(login) => format!(
+                        "{name} 未登录或登录凭证已失效。请在终端运行 `{login}` 重新登录，然后重试。"
+                    ),
+                    AgentAuthRecovery::Generic => {
+                        format!("{name} 未登录或登录凭证已失效，请重新登录后重试。")
+                    }
                 }
             }
         }
@@ -291,9 +347,15 @@ pub fn classify_with_delivery(
             }
             (true, None) => format!("{name} 进程意外退出，请确认 CLI 可正常启动后重试。"),
         },
-        ExternalAgentErrorKind::Quota => format!(
-            "{name} 的可用额度已耗尽。请等待额度恢复或检查账号配额与 AI credits 后再试。"
-        ),
+        ExternalAgentErrorKind::Quota => {
+            if let Some(reset_hint) = extract_quota_reset_hint(&raw) {
+                format!("{name} 的可用额度已耗尽（预计恢复：{reset_hint}）。请等待额度恢复或检查账号配额与 AI credits 后再试。")
+            } else {
+                format!(
+                    "{name} 的可用额度已耗尽。请等待额度恢复或检查账号配额与 AI credits 后再试。"
+                )
+            }
+        }
         ExternalAgentErrorKind::ContentRefused => {
             "模型提供方在内容审核中拒绝了本次请求。请调整消息或附件后再试。".to_string()
         }
@@ -321,6 +383,10 @@ pub fn classify_with_delivery(
             {
                 // 0.158：flex 服务档当前没有容量。
                 format!("{name} 的 Flex 服务档暂时不可用，请稍后重试或切换服务档。")
+            } else if lower.contains("invalid `signature` in `thinking` block")
+                || lower.contains("thinking.signature: field required")
+            {
+                format!("{name} 的历史思考块签名已失效，后续轮次无法在原会话继续。请开启一条新对话继续。")
             } else {
                 format!("{name} 通信出错，请重试；若持续失败请检查 CLI 版本与登录状态。")
             }

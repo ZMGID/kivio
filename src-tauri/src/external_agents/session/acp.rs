@@ -10,7 +10,9 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::acp_terminal::{AcpTerminalHost, TerminalReply};
-use crate::external_agents::providers::antigravity::AntigravityReplyText;
+use crate::external_agents::providers::antigravity::{
+    antigravity_supports_prompt_steer, AntigravityOutcomeWatcher, AntigravityReplyText,
+};
 use crate::external_agents::session::live::{
     ApprovalAsk, ApprovalBridge, ApprovalDecision, SessionCommand, TurnDelivery,
 };
@@ -1965,7 +1967,7 @@ pub(crate) fn acp_result_content(
         .filter(|text| !text.is_empty())
         .or_else(|| {
             let raw = update.get("rawOutput")?;
-            ["output", "text"]
+            ["output", "combinedOutput", "combined_output", "text"]
                 .into_iter()
                 .filter_map(|key| raw.get(key).and_then(Value::as_str))
                 .find(|text| !text.is_empty())
@@ -2085,7 +2087,13 @@ fn apply_acp_session_update_ex(
                     .is_some_and(|title| !title.trim().is_empty())
                 || update
                     .get("rawOutput")
-                    .and_then(|output| output.get("metadata"))
+                    .and_then(|output| {
+                        output
+                            .get("metadata")
+                            .or_else(|| output.get("imagePath"))
+                            .or_else(|| output.get("conversation_id"))
+                            .or_else(|| output.get("model"))
+                    })
                     .is_some()
                 || acp_raw_exit_code(update).is_some()
                 || ["title", "toolName", "name"].iter().any(|key| {
@@ -3321,6 +3329,7 @@ impl AcpSession {
                     .pointer("/agentInfo/name")
                     .and_then(Value::as_str)
                     == Some("Kimi Code CLI"),
+                antigravity && antigravity_supports_prompt_steer(&init_result),
                 supports_load || supports_resume,
                 next_id,
                 model_config_id,
@@ -3342,6 +3351,7 @@ impl AcpSession {
             Ok((
                 session_id,
                 trailing_usage_update,
+                antigravity_prompt_steer,
                 supports_load,
                 next_id,
                 model_config_id,
@@ -3378,7 +3388,11 @@ impl AcpSession {
                     agent_id: agent_id.to_string(),
                     session_id,
                     prompt_tail: if antigravity {
-                        AcpPromptTail::AntigravityWake
+                        if antigravity_prompt_steer {
+                            AcpPromptTail::AntigravityWakeSteer
+                        } else {
+                            AcpPromptTail::AntigravityWake
+                        }
                     } else if trailing_usage_update {
                         AcpPromptTail::KimiUsage
                     } else {
@@ -3624,6 +3638,10 @@ impl AcpSession {
             ),
             None => std::borrow::Cow::Borrowed(prompt),
         };
+        let outcome_watcher = self
+            .prompt_tail
+            .is_antigravity()
+            .then(|| AntigravityOutcomeWatcher::start(&self.session_id));
         let prompt_id = self.next_id;
         self.next_id += 1;
         let params = json!({
@@ -3633,17 +3651,19 @@ impl AcpSession {
         delivery.mark_possibly_sent();
         write_rpc(&mut self.stdin, prompt_id, "session/prompt", params).await?;
 
-        let result = acp_read_prompt(
+        let result = acp_read_prompt_with_steer(
             &mut self.reader,
             &mut self.stdin,
             self.terminals.as_mut(),
             prompt_id,
+            &mut self.next_id,
             &self.session_id,
             self.prompt_tail,
             self.permission_fallback,
             &self.kivio_tools,
             &mut self.model_catalog,
             self.grok_subagents.as_mut(),
+            outcome_watcher,
             events,
             control,
             approvals.as_mut(),
@@ -3679,10 +3699,22 @@ enum AcpPromptTail {
     None,
     KimiUsage,
     AntigravityWake,
+    AntigravityWakeSteer,
+}
+
+impl AcpPromptTail {
+    fn is_antigravity(self) -> bool {
+        matches!(self, Self::AntigravityWake | Self::AntigravityWakeSteer)
+    }
+
+    fn supports_prompt_steer(self) -> bool {
+        matches!(self, Self::AntigravityWakeSteer)
+    }
 }
 
 const ANTIGRAVITY_WAKE_QUIET_LIMIT: Duration = Duration::from_secs(120);
 const ANTIGRAVITY_WAKE_SETTLE: Duration = Duration::from_secs(3);
+const ANTIGRAVITY_COMMAND_HOLD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const ACP_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_200);
 
 async fn drain_cancelled_acp_prompt(
@@ -3742,6 +3774,7 @@ async fn drain_cancelled_acp_prompt(
 #[derive(Default)]
 struct AntigravityWake {
     timers: HashMap<String, (tokio::time::Instant, Option<Duration>)>,
+    commands: HashMap<String, tokio::time::Instant>,
     settle_at: Option<tokio::time::Instant>,
     pending_subagents: Vec<String>,
 }
@@ -3880,6 +3913,23 @@ impl AntigravityWake {
             .collect()
     }
 
+    fn is_outliving_command(update: &serde_json::Map<String, Value>) -> bool {
+        if is_acp_child_update(update)
+            || matches!(
+                acp_tool_name(update).as_str(),
+                "Run schedule" | "Running schedule"
+            )
+            || update.get("kind").and_then(Value::as_str) != Some("execute")
+        {
+            return false;
+        }
+        update
+            .get("rawInput")
+            .and_then(|input| input.get("IsDaemon"))
+            .and_then(Value::as_bool)
+            != Some(true)
+    }
+
     fn observe(&mut self, update: &serde_json::Map<String, Value>) {
         if is_acp_child_update(update) {
             return;
@@ -3890,9 +3940,12 @@ impl AntigravityWake {
         if matches!(kind, Some("tool_call" | "tool_call_update")) {
             if let Some(id) = acp_tool_call_id(update) {
                 let status = acp_update_status(update);
-                let failed = status.as_deref().is_some_and(acp_is_terminal_failure);
-                if failed || status.as_deref().is_some_and(acp_is_terminal_success) {
+                let terminal_success = status.as_deref().is_some_and(acp_is_terminal_success);
+                let failed = status.as_deref().is_some_and(acp_is_terminal_failure)
+                    || (terminal_success && acp_has_nonzero_exit(update));
+                if failed || terminal_success {
                     cancelled_timer = self.timers.remove(&id).is_some() && failed;
+                    self.commands.remove(&id);
                 } else if (self.timers.contains_key(&id)
                     || matches!(
                         acp_tool_name(update).as_str(),
@@ -3908,13 +3961,32 @@ impl AntigravityWake {
                             .as_u64()
                             .map(Duration::from_secs)
                     });
+                } else if (self.commands.contains_key(&id) || Self::is_outliving_command(update))
+                    && matches!(
+                        status.as_deref(),
+                        Some("pending" | "in_progress" | "running") | None
+                    )
+                {
+                    // Update existing command if later frame marks IsDaemon=true.
+                    if update
+                        .get("rawInput")
+                        .and_then(|input| input.get("IsDaemon"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        self.commands.remove(&id);
+                    } else {
+                        self.commands.entry(id).or_insert(now);
+                    }
                 }
             }
         }
         if self.settle_at.is_some() {
             let quiet_limit = match kind {
                 Some("tool_call_update") if cancelled_timer => ANTIGRAVITY_WAKE_SETTLE,
-                Some("usage_update") if self.timers.is_empty() => ANTIGRAVITY_WAKE_SETTLE,
+                Some("usage_update") if self.timers.is_empty() && self.commands.is_empty() => {
+                    ANTIGRAVITY_WAKE_SETTLE
+                }
                 Some(
                     "agent_message_chunk"
                     | "agent_thought_chunk"
@@ -3928,11 +4000,15 @@ impl AntigravityWake {
     }
 
     fn begin_tail(&mut self) -> bool {
-        if self.timers.is_empty() {
+        if self.timers.is_empty() && self.commands.is_empty() {
             return false;
         }
         self.settle_at = Some(tokio::time::Instant::now() + ANTIGRAVITY_WAKE_QUIET_LIMIT);
         true
+    }
+
+    fn clear_tail(&mut self) {
+        self.settle_at = None;
     }
 
     fn settled(&self) -> Result<bool, String> {
@@ -3949,26 +4025,79 @@ impl AntigravityWake {
         }) {
             return Err("Antigravity did not report completion of its scheduled wake".to_string());
         }
-        Ok(self.timers.is_empty() && now >= settle_at)
+        if self.timers.is_empty() && !self.commands.is_empty() {
+            let all_commands_timed_out = self.commands.values().all(|started| {
+                started
+                    .checked_add(ANTIGRAVITY_COMMAND_HOLD_TIMEOUT)
+                    .unwrap_or(*started + ANTIGRAVITY_COMMAND_HOLD_TIMEOUT)
+                    <= now
+            });
+            if all_commands_timed_out && now >= settle_at {
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        Ok(self.timers.is_empty() && self.commands.is_empty() && now >= settle_at)
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn acp_read_prompt(
     reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
     stdin: &mut (impl AsyncWrite + Unpin),
-    mut terminals: Option<&mut AcpTerminalHost>,
+    terminals: Option<&mut AcpTerminalHost>,
     prompt_id: u64,
     session_id: &str,
     prompt_tail: AcpPromptTail,
     permission_fallback: Option<PermissionFallback>,
     kivio_tools: &ManagedAcpTools,
     model_catalog: &mut AcpModelCatalog,
+    grok_subagents: Option<&mut GrokSubagents>,
+    events: &mpsc::Sender<UnifiedAgentEvent>,
+    control: &mut mpsc::Receiver<SessionCommand>,
+    approvals: Option<&mut ApprovalBridge>,
+) -> Result<(), String> {
+    let mut next_id = prompt_id.saturating_add(1);
+    acp_read_prompt_with_steer(
+        reader,
+        stdin,
+        terminals,
+        prompt_id,
+        &mut next_id,
+        session_id,
+        prompt_tail,
+        permission_fallback,
+        kivio_tools,
+        model_catalog,
+        grok_subagents,
+        None,
+        events,
+        control,
+        approvals,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acp_read_prompt_with_steer(
+    reader: &mut Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    stdin: &mut (impl AsyncWrite + Unpin),
+    mut terminals: Option<&mut AcpTerminalHost>,
+    prompt_id: u64,
+    next_id: &mut u64,
+    session_id: &str,
+    prompt_tail: AcpPromptTail,
+    permission_fallback: Option<PermissionFallback>,
+    kivio_tools: &ManagedAcpTools,
+    model_catalog: &mut AcpModelCatalog,
     mut grok_subagents: Option<&mut GrokSubagents>,
+    outcome_watcher: Option<AntigravityOutcomeWatcher>,
     events: &mpsc::Sender<UnifiedAgentEvent>,
     control: &mut mpsc::Receiver<SessionCommand>,
     mut approvals: Option<&mut ApprovalBridge>,
 ) -> Result<(), String> {
-    let antigravity = prompt_tail == AcpPromptTail::AntigravityWake;
+    let antigravity = prompt_tail.is_antigravity();
     let mut update_state = AcpUpdateState {
         antigravity_text: antigravity.then(AntigravityReplyText::default),
         ..Default::default()
@@ -3978,6 +4107,9 @@ async fn acp_read_prompt(
         .then(hermes_questions::PendingClarifications::default);
     let mut usage_deadline = None;
     let mut scheduled_wake = antigravity.then(AntigravityWake::default);
+    let mut active_prompt_id = prompt_id;
+    let mut active_prompt_settled = false;
+    let mut retired_prompt_ids: HashSet<u64> = HashSet::new();
     let outcome: Result<(), String> = async {
         loop {
             match control.try_recv() {
@@ -3992,7 +4124,7 @@ async fn acp_read_prompt(
                             reader,
                             stdin,
                             terminals.as_deref_mut(),
-                            prompt_id,
+                            active_prompt_id,
                         )
                         .await;
                     }
@@ -4004,8 +4136,59 @@ async fn acp_read_prompt(
                     );
                 }
                 Ok(SessionCommand::Close) => return Err("closed".to_string()),
-                Ok(SessionCommand::Steer { accepted, .. }) => {
-                    let _ = accepted.send(false);
+                Ok(SessionCommand::Steer {
+                    id,
+                    text,
+                    images,
+                    kind,
+                    accepted,
+                }) => {
+                    let is_steer = matches!(
+                        kind,
+                        crate::external_agents::session::live::MessageInjectionKind::Steer
+                    );
+                    if is_steer && prompt_tail.supports_prompt_steer() && usage_deadline.is_none() {
+                        let steer_id = *next_id;
+                        *next_id = next_id.saturating_add(1);
+                        let params = json!({
+                            "sessionId": session_id,
+                            "prompt": acp_prompt_blocks(&text, &images),
+                        });
+                        if write_rpc(stdin, steer_id, "session/prompt", params)
+                            .await
+                            .is_ok()
+                        {
+                            if !active_prompt_settled {
+                                retired_prompt_ids.insert(active_prompt_id);
+                            }
+                            active_prompt_id = steer_id;
+                            active_prompt_settled = false;
+                            if let Some(wake) = &mut scheduled_wake {
+                                wake.clear_tail();
+                            }
+                            if let Some(event) = update_state.finish_reply_text() {
+                                let _ = events.send(event).await;
+                            }
+                            update_state.text.on_boundary();
+                            update_state.thought.on_boundary();
+                            let display_text = if text.trim().is_empty() && !images.is_empty() {
+                                format!("[图片 ×{}]", images.len())
+                            } else {
+                                text
+                            };
+                            let _ = events
+                                .send(UnifiedAgentEvent::UserSteer {
+                                    id,
+                                    text: display_text,
+                                })
+                                .await;
+                            let _ = accepted.send(true);
+                        } else {
+                            let _ = accepted.send(false);
+                        }
+                    } else {
+                        let _ = accepted.send(false);
+                    }
                 }
                 Ok(SessionCommand::RunTurn { done, .. }) => {
                     let _ = done.send(Err("session busy".to_string()));
@@ -4082,7 +4265,7 @@ async fn acp_read_prompt(
                         }
                         match fallback.question_form(&params) {
                             Ok(Some(form)) => Some(form),
-                            Ok(None) => {
+                            Ok(None) if fallback.auto_allow_ordinary() => {
                                 handle_agent_to_client_request(
                                     stdin,
                                     terminals.as_deref_mut(),
@@ -4093,6 +4276,7 @@ async fn acp_read_prompt(
                                 .await?;
                                 continue;
                             }
+                            Ok(None) => None,
                             Err(()) => {
                                 write_rpc_result(stdin, &id, cursor_cancelled_result()).await?;
                                 continue;
@@ -4128,7 +4312,7 @@ async fn acp_read_prompt(
                                     reader,
                                     stdin,
                                     terminals.as_deref_mut(),
-                                    prompt_id,
+                                    active_prompt_id,
                                 )
                                 .await;
                             }
@@ -4207,6 +4391,9 @@ async fn acp_read_prompt(
                                         pending.observe(&event);
                                     }
                                     if let UnifiedAgentEvent::Usage { usage } = &mut event {
+                                        if antigravity && !retired_prompt_ids.is_empty() {
+                                            update_state.text.on_boundary();
+                                        }
                                         usage.context_window_tokens = update_state
                                             .context_window
                                             .or_else(|| model_catalog.window(None));
@@ -4238,7 +4425,14 @@ async fn acp_read_prompt(
                     }
                 }
                 AcpNext::Frame(AcpFrame::Response { id, result })
-                    if id.as_u64() == Some(prompt_id) =>
+                    if id
+                        .as_u64()
+                        .is_some_and(|resp_id| retired_prompt_ids.remove(&resp_id)) =>
+                {
+                    let _ = result;
+                }
+                AcpNext::Frame(AcpFrame::Response { id, result })
+                    if id.as_u64() == Some(active_prompt_id) =>
                 {
                     let result = result?;
                     let stop_reason = result.get("stopReason").and_then(Value::as_str);
@@ -4278,6 +4472,7 @@ async fn acp_read_prompt(
                             .as_mut()
                             .is_some_and(AntigravityWake::begin_tail)
                     {
+                        active_prompt_settled = true;
                         continue;
                     }
                     return outcome;
@@ -4291,6 +4486,18 @@ async fn acp_read_prompt(
     if let Some(event) = update_state.finish_reply_text() {
         let _ = events.send(event).await;
     }
+    let outcome = if outcome.is_ok() {
+        if let Some(err) = outcome_watcher
+            .as_ref()
+            .and_then(AntigravityOutcomeWatcher::diagnose_terminal_error)
+        {
+            Err(err)
+        } else {
+            outcome
+        }
+    } else {
+        outcome
+    };
     if let Some(wake) = scheduled_wake {
         for event in wake.finish_subagents(&outcome) {
             let _ = events.send(event).await;
@@ -4857,6 +5064,7 @@ fn is_managed_permission(tool: &Value, tools: &HashSet<String>, calls: &HashSet<
 enum PermissionFallback {
     Kimi,
     Hermes,
+    Antigravity,
 }
 
 impl PermissionFallback {
@@ -4864,8 +5072,13 @@ impl PermissionFallback {
         match id {
             "kimi" => Some(Self::Kimi),
             "hermes" => Some(Self::Hermes),
+            "antigravity" => Some(Self::Antigravity),
             _ => None,
         }
+    }
+
+    fn auto_allow_ordinary(self) -> bool {
+        matches!(self, Self::Kimi | Self::Hermes)
     }
 
     fn marks_question(self, tool: &Value) -> bool {
@@ -4874,6 +5087,9 @@ impl PermissionFallback {
             Self::Hermes => tool["toolCallId"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("clarify-")),
+            Self::Antigravity => tool["toolCallId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("interaction_")),
         }
     }
 
@@ -4882,9 +5098,58 @@ impl PermissionFallback {
     fn question_form(self, params: &Value) -> Result<Option<Value>, ()> {
         let tool = &params["toolCall"];
         let options = params["options"].as_array().ok_or(())?;
+        if matches!(self, Self::Antigravity) {
+            if !self.marks_question(tool) {
+                return Ok(None);
+            }
+            if options.is_empty() {
+                return Err(());
+            }
+            let mut seen = HashSet::new();
+            let mut choices = Vec::with_capacity(options.len());
+            for opt in options {
+                let id = opt["optionId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(())?;
+                if !seen.insert(id.to_string()) {
+                    return Err(());
+                }
+                let label = opt["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id);
+                let bounded_label: String = label.chars().take(512).collect();
+                choices.push(json!({"const": id, "title": bounded_label}));
+            }
+            let prompt = tool["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("请选择一个选项");
+            return Ok(Some(json!({
+                "mode": "form",
+                "message": prompt,
+                "toolCallId": tool["toolCallId"],
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "answer": {
+                            "type": "string",
+                            "title": prompt,
+                            "oneOf": choices
+                        }
+                    },
+                    "required": ["answer"]
+                }
+            })));
+        }
         let (prefix, skip) = match self {
             Self::Kimi => ("q0_opt_", "q0_skip"),
             Self::Hermes => ("choice-", "skip"),
+            Self::Antigravity => unreachable!(),
         };
         if !self.marks_question(tool) {
             if options.iter().any(|o| {
@@ -4908,6 +5173,7 @@ impl PermissionFallback {
                 })
             }),
             Self::Hermes => tool.pointer("/rawInput/question").and_then(Value::as_str),
+            Self::Antigravity => unreachable!(),
         }
         .filter(|text| !text.trim().is_empty())
         .ok_or(())?;
@@ -4945,17 +5211,49 @@ fn permission_question_result(params: &Value, decision: &ApprovalDecision) -> Va
         .as_ref()
         .filter(|result| decision.approved && result["action"] == "accept")
         .and_then(|result| result.pointer("/content/answer")?.as_str());
+    let is_antigravity_interaction = params
+        .pointer("/toolCall/toolCallId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with("interaction_"));
     if let Some(id) = selected.filter(|id| {
         params["options"].as_array().is_some_and(|options| {
-            options
-                .iter()
-                .any(|o| o["kind"] == "allow_once" && o["optionId"].as_str() == Some(*id))
+            options.iter().any(|o| {
+                o["optionId"].as_str() == Some(*id)
+                    && (is_antigravity_interaction || o["kind"] == "allow_once")
+            })
         })
     }) {
         json!({"outcome":{"outcome":"selected","optionId":id}})
     } else {
         cursor_cancelled_result()
     }
+}
+
+fn acp_permission_security_warning(params: &Value) -> Option<String> {
+    let options = params.get("options").and_then(Value::as_array)?;
+    for opt in options {
+        if opt.get("kind").and_then(Value::as_str) != Some("allow_always") {
+            continue;
+        }
+        let Some(warning) = opt
+            .get("_meta")
+            .and_then(|meta| meta.get("agy.security.warning"))
+        else {
+            continue;
+        };
+        let text = warning
+            .get("message")
+            .or_else(|| warning.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let mut bounded: String = text.chars().take(512).collect();
+        if text.chars().count() > 512 {
+            bounded.push_str("...");
+        }
+        return Some(bounded);
+    }
+    None
 }
 
 async fn handle_cursor_extension(
@@ -5016,7 +5314,13 @@ async fn handle_cursor_extension(
         input: if let Some(form) = question {
             form
         } else if permission {
-            tool.clone()
+            let mut payload = tool.clone();
+            if let Some(warning) = acp_permission_security_warning(params) {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("_kivioApprovalWarning".to_string(), Value::String(warning));
+                }
+            }
+            payload
         } else {
             params.clone()
         },
@@ -5097,9 +5401,13 @@ async fn handle_agent_to_client_request(
     let result = match method {
         // Handshake and replay have no active turn that can answer these questions.
         "session/request_permission"
-            if [PermissionFallback::Kimi, PermissionFallback::Hermes]
-                .iter()
-                .any(|provider| provider.marks_question(&params["toolCall"])) =>
+            if [
+                PermissionFallback::Kimi,
+                PermissionFallback::Hermes,
+                PermissionFallback::Antigravity,
+            ]
+            .iter()
+            .any(|provider| provider.marks_question(&params["toolCall"])) =>
         {
             cursor_cancelled_result()
         }

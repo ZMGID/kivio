@@ -89,4 +89,21 @@ describe('ApprovalCard', () => {
     expect(deny).not.toHaveBeenCalled()
     expect(approve).not.toHaveBeenCalled()
   })
+
+  it('展示安全提醒告警条，且与命令详情分行呈现', () => {
+    render(
+      <ApprovalCard
+        title="允许执行 rm -rf build？"
+        warning="允许后本会话将自动放行任意 shell 命令"
+        detail="rm -rf build"
+        actions={[
+          { label: '拒绝', onSelect: vi.fn() },
+          { label: '允许一次', primary: true, onSelect: vi.fn() },
+        ]}
+      />,
+    )
+
+    expect(screen.getByRole('note')).toHaveTextContent('允许后本会话将自动放行任意 shell 命令')
+    expect(screen.getByRole('region', { name: '允许执行 rm -rf build？' })).toHaveTextContent('rm -rf build')
+  })
 })

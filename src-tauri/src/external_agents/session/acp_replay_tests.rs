@@ -161,6 +161,292 @@ fn antigravity_reply_filter_handles_bare_and_unterminated_system_notices() {
 }
 
 #[tokio::test]
+async fn antigravity_background_command_outlives_prompt_and_supports_native_steer_and_permissions()
+{
+    // 1. PermissionFallback::Antigravity turns `interaction_*` into a single-choice question
+    //    and attaches `agy.security.warning` onto ordinary permission requests.
+    let interaction_req = json!({
+        "sessionId": "ours",
+        "toolCall": {
+            "toolCallId": "interaction_99",
+            "title": "Select deployment target"
+        },
+        "options": [
+            {"optionId": "staging", "name": "Staging", "kind": "allow_once"},
+            {"optionId": "prod", "name": "Production", "kind": "allow_once"}
+        ]
+    });
+    let form = PermissionFallback::Antigravity
+        .question_form(&interaction_req)
+        .unwrap()
+        .expect("interaction_ should produce question form");
+    assert_eq!(form["message"], "Select deployment target");
+    let codec = crate::external_agents::ask_user::codec_for("antigravity", "elicitation/create")
+        .expect("antigravity elicitation codec");
+    let card = (codec.parse)(&form).expect("permission question form parses as AskUser card");
+    assert_eq!(card.questions[0].options.len(), 2);
+    assert_eq!(card.questions[0].options[1].label, "Production");
+    let encoded = (codec.encode)(
+        &form,
+        &card,
+        &crate::chat::ask_user::AskUserResponseResult {
+            phase: crate::chat::ask_user::ASK_USER_PHASE_ANSWERED.to_string(),
+            answers: std::collections::HashMap::from([(
+                card.questions[0].id.clone(),
+                crate::chat::ask_user::AskUserAnswer {
+                    selected_option_ids: vec![card.questions[0].options[1].id.clone()],
+                    custom_text: None,
+                },
+            )]),
+        },
+    );
+    assert_eq!(
+        encoded,
+        json!({"action": "accept", "content": {"answer": "prod"}})
+    );
+    let selected = permission_question_result(
+        &interaction_req,
+        &ApprovalDecision {
+            interaction_id: "i1".into(),
+            approved: true,
+            updated_input: Some(encoded),
+            set_permission_mode: None,
+            updated_permissions: None,
+            always: false,
+        },
+    );
+    assert_eq!(selected["outcome"]["optionId"], "prod");
+
+    let perm_req = json!({
+        "sessionId": "ours",
+        "toolCall": {"toolCallId": "call_1", "kind": "execute", "rawInput": {"CommandLine": "rm -rf build"}},
+        "options": [
+            {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+            {
+                "optionId": "always",
+                "name": "Allow always",
+                "kind": "allow_always",
+                "_meta": {"agy.security.warning": {"message": "Allows arbitrary shell commands in this thread"}}
+            }
+        ]
+    });
+    assert!(PermissionFallback::Antigravity
+        .question_form(&perm_req)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        acp_permission_security_warning(&perm_req).as_deref(),
+        Some("Allows arbitrary shell commands in this thread")
+    );
+
+    // 2. Non-daemon background command keeps the turn open past `end_turn`, while daemon does not.
+    let mut wake = AntigravityWake::default();
+    wake.observe(
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "bg-ci",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "gh run watch 42",
+            "rawInput": {"CommandLine": "gh run watch 42", "IsDaemon": false}
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert!(wake.begin_tail());
+    assert!(!wake.settled().unwrap());
+    wake.observe(
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bg-ci",
+            "status": "completed",
+            "rawOutput": {"exit_code": 0, "combinedOutput": "CI passed"}
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert!(wake.commands.is_empty());
+
+    let mut daemon_wake = AntigravityWake::default();
+    daemon_wake.observe(
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "dev-srv",
+            "kind": "execute",
+            "status": "in_progress",
+            "title": "npm run dev",
+            "rawInput": {"CommandLine": "npm run dev", "IsDaemon": true}
+        })
+        .as_object()
+        .unwrap(),
+    );
+    assert!(!daemon_wake.begin_tail());
+
+    // 3. Native prompt steering on Antigravity >= 1.5 rejects FollowUp, sends a new
+    //    `session/prompt` for Steer, emits `UserSteer`, routes ordinary tool approvals (with
+    //    `_kivioApprovalWarning`) to the approval bridge instead of auto-approving, ignores the
+    //    retired prompt's `end_turn`, and settles on the new prompt.
+    let (host, mut peer) = tokio::io::duplex(16384);
+    let (host_read, mut host_write) = tokio::io::split(host);
+    let mut reader = BufReader::new(host_read).lines();
+    let (events, mut output) = mpsc::channel(64);
+    let (cmd_tx, mut control) = mpsc::channel(8);
+    let (req_tx, mut asks) = mpsc::channel(4);
+    let (dec_tx, dec_rx) = mpsc::channel(4);
+    let mut bridge = ApprovalBridge {
+        requests: req_tx,
+        decisions: dec_rx,
+    };
+    let mut catalog = AcpModelCatalog::default();
+    let tools = ManagedAcpTools::default();
+    let mut next_id = 10u64;
+
+    let live = acp_read_prompt_with_steer(
+        &mut reader,
+        &mut host_write,
+        None,
+        7,
+        &mut next_id,
+        "ours",
+        AcpPromptTail::AntigravityWakeSteer,
+        Some(PermissionFallback::Antigravity),
+        &tools,
+        &mut catalog,
+        None,
+        None,
+        &events,
+        &mut control,
+        Some(&mut bridge),
+    );
+    let replay = async {
+        let (fu_tx, fu_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Steer {
+                id: "followup-1".into(),
+                text: "Queue for next turn".into(),
+                images: vec![],
+                kind: crate::external_agents::session::live::MessageInjectionKind::FollowUp,
+                accepted: fu_tx,
+            })
+            .await
+            .unwrap();
+        assert!(!fu_rx.await.unwrap());
+
+        let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Steer {
+                id: "steer-1".into(),
+                text: "Switch to checking tests".into(),
+                images: vec![],
+                kind: crate::external_agents::session::live::MessageInjectionKind::Steer,
+                accepted: acc_tx,
+            })
+            .await
+            .unwrap();
+        // Wait for the steer RPC to be written by `acp_read_prompt_with_steer`.
+        let (peer_read, mut peer_write) = tokio::io::split(&mut peer);
+        let mut peer_lines = BufReader::new(peer_read).lines();
+        let steer_line = peer_lines.next_line().await.unwrap().unwrap();
+        let steer_rpc: Value = serde_json::from_str(&steer_line).unwrap();
+        assert_eq!(steer_rpc["method"], "session/prompt");
+        assert_eq!(steer_rpc["id"], 10);
+        assert!(acc_rx.await.unwrap());
+
+        // Ordinary permission request must reach the approval bridge (never auto-approved)
+        // and carry `_kivioApprovalWarning` from `allow_always._meta`.
+        write_rpc_line(
+            &mut peer_write,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "session/request_permission",
+                "params": perm_req
+            }),
+        )
+        .await
+        .unwrap();
+        let ask = asks
+            .recv()
+            .await
+            .expect("ordinary permission must ask user");
+        assert_eq!(
+            ask.input["_kivioApprovalWarning"],
+            "Allows arbitrary shell commands in this thread"
+        );
+        dec_tx
+            .send(ApprovalDecision {
+                interaction_id: ask.interaction_id,
+                approved: true,
+                updated_input: None,
+                set_permission_mode: None,
+                updated_permissions: None,
+                always: true,
+            })
+            .await
+            .unwrap();
+        let perm_reply_line = peer_lines.next_line().await.unwrap().unwrap();
+        let perm_reply: Value = serde_json::from_str(&perm_reply_line).unwrap();
+        assert_eq!(perm_reply["id"], 99);
+        assert_eq!(perm_reply["result"]["outcome"]["optionId"], "always");
+
+        // Old prompt finishes first — must be ignored because steer took over.
+        write_rpc_result(
+            &mut peer_write,
+            &json!(7),
+            json!({"stopReason": "end_turn"}),
+        )
+        .await
+        .unwrap();
+        write_rpc_line(
+            &mut peer_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "ours",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Switched to tests."}
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        write_rpc_result(
+            &mut peer_write,
+            &json!(10),
+            json!({"stopReason": "end_turn"}),
+        )
+        .await
+        .unwrap();
+    };
+    let (result, ()) = timeout(DEADLINE, async { tokio::join!(live, replay) })
+        .await
+        .unwrap();
+    result.unwrap();
+    assert_eq!(next_id, 11);
+    let mut saw_steer = false;
+    let mut text = String::new();
+    while let Ok(ev) = output.try_recv() {
+        match ev {
+            UnifiedAgentEvent::UserSteer { id, text: t } => {
+                assert_eq!(id, "steer-1");
+                assert_eq!(t, "Switch to checking tests");
+                saw_steer = true;
+            }
+            UnifiedAgentEvent::TextDelta { delta } => text.push_str(&delta),
+            _ => {}
+        }
+    }
+    assert!(
+        saw_steer,
+        "native steer must emit UnifiedAgentEvent::UserSteer"
+    );
+    assert_eq!(text, "Switched to tests.");
+}
+
+#[tokio::test]
 async fn offline_replay_grok_subagent_finishes_in_the_launching_turns_card() {
     let dir = tempfile::tempdir().unwrap();
     let receipt = dir.path().join("receipt");

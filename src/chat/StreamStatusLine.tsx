@@ -3,7 +3,7 @@ import { KivioBlob, type BlobMood } from './KivioBlob'
 import { getCoarse, getSnapshot, useStreamCoarse } from './streamingStore'
 import { resolveBlobMood } from './kivioBlobSim'
 import { isAskUserToolName } from './askUserTools'
-import { antigravitySchedule, isNativeWaitToolCall } from './segments'
+import { antigravitySchedule, externalBackgroundWaitLabel, isNativeWaitToolCall } from './segments'
 import { useStatusQuip } from './blobQuips'
 import { useConversationTransition } from './conversationTransitionStore'
 import { IrcStatus } from './IrcStatus'
@@ -138,6 +138,8 @@ interface LiveStats {
   running: number
   waitingForJobs: boolean
   waitingForWake: boolean
+  waitingForSwarmBoard: boolean
+  backgroundCommandSummary: string | null
   statusNote: string | null
   retryStatus: ChatRetryStatusPayload | null
   now: number
@@ -147,13 +149,24 @@ function readLiveStats(now: number): LiveStats {
   const snapshot = getSnapshot()
   const runningTools = snapshot.toolCalls.filter(tool => tool.status === 'running')
   const scheduledWakes = runningTools.filter(antigravitySchedule).length
+  const externalWaits = runningTools
+    .map(externalBackgroundWaitLabel)
+    .filter((item): item is NonNullable<typeof item> => item !== null)
+  const swarmWaits = externalWaits.filter(item => item.kind === 'swarm_wait').length
+  const waitingForSwarmBoard = swarmWaits > 0
+  const runningCmd = externalWaits.find(item => item.kind === 'command')
+  const compactSummary = runningCmd?.summary
+    ? (runningCmd.summary.length > 64 ? `${runningCmd.summary.slice(0, 63).trimEnd()}…` : runningCmd.summary)
+    : null
   return {
     elapsedMs: snapshot.startedAt != null ? now - snapshot.startedAt : 0,
     tokens: estimateTokensIncremental(snapshot.content, contentTokenCache)
       + estimateTokensIncremental(snapshot.reasoning, reasoningTokenCache),
-    running: runningTools.filter(tool => !isNativeWaitToolCall(tool)).length - scheduledWakes,
+    running: Math.max(0, runningTools.filter(tool => !isNativeWaitToolCall(tool)).length - scheduledWakes - swarmWaits),
     waitingForJobs: runningTools.some(isNativeWaitToolCall),
     waitingForWake: scheduledWakes > 0,
+    waitingForSwarmBoard,
+    backgroundCommandSummary: compactSummary,
     statusNote: snapshot.statusNote,
     retryStatus: snapshot.retryStatus,
     now,
@@ -219,9 +232,20 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
       parts.push(`${retry.reason} · retry ${retry.attempt}/${retry.maxRetries} · ${seconds > 0 ? `in ${seconds}s` : 'Retrying…'}`)
     } else if (liveStats.statusNote) parts.push(liveStats.statusNote)
     else if (liveStats.waitingForWake) parts.push(i18n[lang].chatWaitingForScheduledWake)
+    else if (liveStats.waitingForSwarmBoard) parts.push(i18n[lang].chatWaitingForSwarmBoard)
+    else if (liveStats.backgroundCommandSummary) {
+      parts.push(`${i18n[lang].chatWaitingForBackgroundCommand} · ${liveStats.backgroundCommandSummary}`)
+    }
   }
   // 后端的状态一行字优先，墨团别抢话。
-  const showQuip = quip && !backgroundWait && !liveStats?.statusNote && !liveStats?.retryStatus && !liveStats?.waitingForJobs && !liveStats?.waitingForWake
+  const showQuip = quip
+    && !backgroundWait
+    && !liveStats?.statusNote
+    && !liveStats?.retryStatus
+    && !liveStats?.waitingForJobs
+    && !liveStats?.waitingForWake
+    && !liveStats?.waitingForSwarmBoard
+    && !liveStats?.backgroundCommandSummary
 
   return (
     // 常驻行切入生成态时不叠 chat-motion-fade-up：已可见节点置 0 透明度再上移 8px 会每次闪烁。
@@ -231,7 +255,7 @@ export const StreamStatusLine = memo(function StreamStatusLine({ active, convers
       {/* 贴行底：状态说明换成多行时墨墨不随行高居中而上下移动（生成中它固定在底部槽位）。 */}
       <span className="flex self-end">
         <StreamStatusLogo
-          mood={backgroundWait || (active && liveStats?.waitingForWake && liveStats.running === 0) ? 'wait' : mood}
+          mood={backgroundWait || (active && (liveStats?.waitingForWake || liveStats?.waitingForSwarmBoard) && liveStats.running === 0) ? 'wait' : mood}
           paused={loading}
           botId={botId}
           conversationId={conversationId}

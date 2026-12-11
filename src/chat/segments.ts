@@ -180,7 +180,8 @@ const KNOWN_ACP_RUN_TOOLS = new Set([
   'generate_image', 'browser_subagent', 'invoke_subagent', 'start_subagent',
   'update_steps', 'update_focus',
   'ask_question', 'define_subagent', 'manage_subagents', 'send_message',
-  'run_workflow', 'swarm', 'search_marketplace', 'list_plugin_accounts',
+  'run_workflow', 'swarm', 'post_message', 'read_board', 'swarm_wait',
+  'search_marketplace', 'list_plugin_accounts',
   'x_search', 'web_search', 'web_fetch', 'image_gen', 'image_edit', 'video_gen',
   'view_image', 'lsp', 'monitor', 'sleep', 'clock',
   'scheduler_create', 'scheduler_list', 'scheduler_delete',
@@ -595,6 +596,24 @@ export function antigravitySchedule(toolCall: ToolCallRecord): { seconds?: numbe
     seconds: typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined,
     prompt: toolCall.sensitive ? '' : recordString(input?.Prompt).trim(),
   }
+}
+
+/** Detect an in-flight non-daemon ACP command or swarm wait so the status line can surface what is running. */
+export function externalBackgroundWaitLabel(toolCall: ToolCallRecord): { kind: 'command' | 'swarm_wait'; summary: string } | null {
+  if (toolCall.source !== 'external_cli' || toolCall.sensitive) return null
+  const canonical = canonicalToolName(toolCall)
+  if (canonical === 'swarm_wait') {
+    return { kind: 'swarm_wait', summary: '' }
+  }
+  const frame = acpToolFrame(toolCall)
+  if (!frame || frame.kind !== 'execute') return null
+  const input = recordObject(frame.rawInput) ?? recordObject(frame.args)
+  if (input?.IsDaemon === true) return null
+  const summary = recordString(input?.toolSummary).trim()
+    || recordString(input?.description).trim()
+    || (input ? (acpCommand(input)?.trim() ?? '') : '')
+    || recordString(frame.title).trim()
+  return { kind: 'command', summary }
 }
 
 export interface DiffStats {

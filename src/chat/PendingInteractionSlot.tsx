@@ -4,7 +4,7 @@ import { ApprovalCard } from './ApprovalCard'
 import { AskUserBlock } from './AskUserBlock'
 import type { RunInteractionSnapshot } from './runInteractionInbox'
 import { userPromptEventToRecord } from './streamApply'
-import { buildToolApprovalActions, toolApprovalTitle } from './toolApproval'
+import { buildToolApprovalActions, splitApprovalSecurityWarning, toolApprovalTitle } from './toolApproval'
 import type { AgentRuntimeConfig } from './types'
 
 export interface PendingInteractionSlotProps {
@@ -62,16 +62,20 @@ export const PendingInteractionSlot = memo(function PendingInteractionSlot({
             onResolved={() => onDismissUserPrompt(userPrompt.conversationId, userPrompt.runId, userPrompt.interactionId)}
           />
         )}
-        {toolConfirm && (
-          <ApprovalCard
-            key={toolConfirm.interactionId}
-            title={toolApprovalTitle(toolConfirm)}
-            subtitle={`${toolConfirm.source}${toolConfirm.serverId ? ` · ${toolConfirm.serverId}` : ''}`}
-            detail={toolConfirm.argumentsPreview}
-            error={toolConfirmError}
-            actions={toolActions}
-          />
-        )}
+        {toolConfirm && (() => {
+          const { warning, detail } = splitApprovalSecurityWarning(toolConfirm.argumentsPreview)
+          return (
+            <ApprovalCard
+              key={toolConfirm.interactionId}
+              title={toolApprovalTitle(toolConfirm)}
+              subtitle={`${toolConfirm.source}${toolConfirm.serverId ? ` · ${toolConfirm.serverId}` : ''}`}
+              warning={warning}
+              detail={detail}
+              error={toolConfirmError}
+              actions={toolActions}
+            />
+          )
+        })()}
         {sessionConsent && (
           <ApprovalCard
             title={t.chatConsentTitle}

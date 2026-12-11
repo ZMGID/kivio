@@ -1,6 +1,7 @@
 import { useId, type KeyboardEvent } from 'react'
-import { ShieldQuestion } from 'lucide-react'
+import { AlertTriangle, ShieldQuestion } from 'lucide-react'
 import { Button } from '../components/Button'
+import { useT } from '../components/i18n'
 
 export type ApprovalAction = {
   label: string
@@ -15,6 +16,8 @@ export type ApprovalAction = {
 interface ApprovalCardProps {
   title: string
   subtitle?: string
+  /** 安全提醒（如外部 CLI 的 Allow Always 高危警告）。 */
+  warning?: string
   /** 代码块正文（文件完整路径 / 命令）。 */
   detail?: string
   /** 第一项当作「拒绝」：靠左摆放，并绑定 Esc。 */
@@ -22,7 +25,8 @@ interface ApprovalCardProps {
   error?: string
 }
 
-export function ApprovalCard({ title, subtitle, detail, actions, error }: ApprovalCardProps) {
+export function ApprovalCard({ title, subtitle, warning, detail, actions, error }: ApprovalCardProps) {
+  const t = useT()
   const titleId = useId()
   const [deny, ...rest] = actions
 
@@ -62,6 +66,15 @@ export function ApprovalCard({ title, subtitle, detail, actions, error }: Approv
           )}
         </div>
       </div>
+      {warning && (
+        <div role="note" className="mt-2 flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-[11px] leading-5 text-warning">
+          <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden />
+          <div className="min-w-0 flex-1">
+            <span className="font-medium">{t.approvalSecurityWarning}：</span>
+            <span>{warning}</span>
+          </div>
+        </div>
+      )}
       {detail && (
         <pre tabIndex={0} role="region" aria-labelledby={titleId} className="custom-scrollbar mt-2 max-h-40 overflow-x-hidden overflow-y-auto whitespace-pre-wrap rounded-md bg-neutral-100 px-2.5 py-2 text-[11px] leading-relaxed text-neutral-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring">
           {detail}
