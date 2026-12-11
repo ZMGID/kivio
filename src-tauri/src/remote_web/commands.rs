@@ -30,8 +30,17 @@ pub(crate) async fn remote_web_update_config(
 pub(crate) fn remote_web_create_pairing(
     gateway: State<'_, Arc<RemoteWebGateway>>,
     preferred_base_url: Option<String>,
+    bind_to_session_key: Option<bool>,
+    bound_thumbprint: Option<String>,
 ) -> Result<RemoteWebPairingInfo, String> {
-    gateway.create_pairing(preferred_base_url.as_deref())
+    let bind = if bound_thumbprint.is_some() {
+        bound_thumbprint
+    } else if bind_to_session_key == Some(true) {
+        Some(gateway.resolve_single_dpop_thumbprint()?)
+    } else {
+        None
+    };
+    gateway.create_pairing_with_binding(preferred_base_url.as_deref(), bind)
 }
 
 #[tauri::command]

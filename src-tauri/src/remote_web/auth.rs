@@ -182,7 +182,27 @@ impl AuthStore {
             expires_at: expires_at.timestamp_millis(),
             pairing_url,
             qr_svg,
+            bound_thumbprint: None,
         })
+    }
+
+    /// Consumes a one-time pairing code (or accepts the durable master token) for DPoP `/oauth/token`.
+    pub(super) fn consume_pairing_or_master(
+        &mut self,
+        credential: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.pairing_codes
+            .retain(|pairing| pairing.expires_at > now);
+        if let Some(index) = self
+            .pairing_codes
+            .iter()
+            .position(|pairing| secret_eq(credential.as_bytes(), pairing.code.as_bytes()))
+        {
+            self.pairing_codes.remove(index);
+            return true;
+        }
+        secret_eq(credential.as_bytes(), self.stored.master_token.as_bytes())
     }
 
     pub fn verify_login(
