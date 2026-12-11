@@ -90,11 +90,10 @@ rcgen = "0.13"
 # HTTP 客户端与异步运行时
 reqwest = { version = "0.13", features = ["json", "rustls", "multipart", "form", "stream", "socks"] }
 # IM 长连接客户端（飞书 Protobuf WSS / 企业微信智能机器人 WSS / QQ Bot v2 WSS）
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 # 微信 iLink CDN 媒体加解密（AES-128-ECB）、QQ 扫码绑定凭据解密（AES-256-GCM）与扫码二维码 SVG 生成
 aes = "0.8"
 aes-gcm = "0.10"
-cipher = "0.4"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 tokio = { version = "1", features = ["time", "process", "io-std", "io-util", "net", "sync", "rt-multi-thread", "macros", "fs"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }

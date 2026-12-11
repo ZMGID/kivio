@@ -16,7 +16,7 @@ React entry / Tauri commands
   └─ shared UI + platform adapters
 
 AppState (composition root)
-  ├─ ChatRuntimeState + ChatProtocolState + ChatInteractionState
+  ├─ ChatRuntimeState + ChatProtocolState + ChatInteractionState + SideAskState
   ├─ ExternalDiscoveryState + LiveSessionRegistry
   ├─ ProviderRuntimeState + background registries
   ├─ LensRuntimeState
@@ -26,11 +26,12 @@ AppState (composition root)
 
 Managed beside AppState:
   ├─ ScheduledTasks (`scheduled_tasks`)
-  ├─ BotsService (`bots`)
-  └─ ImGateway (`im`)
+  ├─ Bots (`bots`)
+  ├─ ImGateway (`im`)
+  └─ RemoteWebGateway (`remote_web`)
 ```
 
-`architecture-boundaries.json` declares logical Modules and their roles. `npm run architecture:check` resolves static, type-only, re-exported and literal dynamic TypeScript imports. It checks both the file graph and the graph aggregated by declared Module, reports an exact edge witness for every Module cycle, and rejects adapter-to-feature and other disallowed reverse edges. Cross-feature edges must target a `public/*` module, except at the explicit composition roots (`App.tsx`, `Lens.tsx`, and `main.tsx`). Unmapped source paths fail closed. The temporary violation baseline is empty; a green graph proves dependency direction, not platform behavior.
+`architecture-boundaries.json` declares logical Modules and their roles. `npm run architecture:check` resolves static, type-only, re-exported and literal dynamic TypeScript imports. It checks both the file graph and the graph aggregated by declared Module, reports an exact edge witness for every Module cycle, and rejects adapter-to-feature and other disallowed reverse edges. Cross-feature edges must target a `public/*` module, except at the explicit composition roots (`App.tsx`, `main.tsx`, `RemoteWebGate.tsx`, `browserDefaults.ts`, and `chat/Chat.tsx`). Unmapped source paths fail closed. The temporary violation baseline is empty; a green graph proves dependency direction, not platform behavior.
 
 ## Frontend owners
 
@@ -62,11 +63,13 @@ Settings UI state separates the backend canonical snapshot, the acknowledged edi
 - Provider runtime owns key failover and learned endpoint capabilities. Native background commands and external CLI background tasks have separate registries with explicit completion, cancellation and exit behavior. Request Debug owns its bounded memory buffer and existing disk mirror.
 - Lens owns busy acquisition/recovery, open sequence and grace period, selection, reset payload, freeze-frame identity, captured images and request-generation validity. Image registration carries the session sequence captured before the slow OS operation, so closing and immediately reopening cannot admit a late image from the previous session.
 - Automation owns active/cancelled run indexes. Starting a run atomically enforces duplicate and concurrency limits; stale cleanup cannot remove a newer run. Cross-domain Chat/agent coordination lives in `automation::application` and reaches Chat cancellation/activity only through narrow ports; neither the runner nor the tool adapter receives `AppState`.
-- Scheduled tasks (`scheduled_tasks::ScheduledTasks`, managed beside AppState) own task definitions, run history and the scheduler loop; they share nothing with Automation. Each task is bound to one conversation, resolved at save time (`scheduled_tasks::save_task` creates it when the editor asks for a new one). A run sends its prompt through Chat's normal send transaction (`chat::commands::send::send_user_message_when_idle`), which waits on `ChatRuntimeState`'s idle signal and then takes the same atomic send reservation as a user send, so a scheduled prompt queues behind a running reply instead of failing. Fires more than five minutes late (sleep, app closed) are recorded as skipped, not sent.
+- Scheduled tasks (`scheduled_tasks::ScheduledTasks`, managed beside AppState) own task definitions, run history, OS file watchers (`FileWatch`), webhook pre-filters, and the scheduler loop; they share nothing with Automation. Each task is bound to one conversation, resolved at save time (`scheduled_tasks::save_task` creates it when the editor asks for a new one). A run sends its prompt through Chat's normal send transaction (`chat::commands::send::send_user_message_when_idle`), which waits on `ChatRuntimeState`'s idle signal and then takes the same atomic send reservation as a user send, so a scheduled prompt queues behind a running reply instead of failing. Fires late beyond the task's configurable grace period (default 30 minutes, legacy tasks 5 minutes) are recorded as skipped, not sent.
   - A claimed run uses one definition revision for both prompt and conversation. Durable edits, pause and deletion cancel waiting runs under the same task lock; acquiring Chat's idle reservation and passing owner admission marks the start of sending, after which the reply may complete. The recursive-tool guard begins at admission and ends before Chat releases its reservation, never while an ordinary user reply has a schedule queued behind it. Deleted tasks reject late history writes, and old definitions cannot disable or clear errors on replacements.
   - `scheduled_tasks_snapshot` reads definitions and all active runs under the owner's locks. Frontend subscription starts listening before loading that snapshot, reconciles concurrent events, and restores active labels after a window reopens. Calendar rules extend their search past a DST gap instead of completing the recurring task. Storage treats only missing files as empty: other read errors abort loading; corrupt JSON/UTF-8 must be backed up successfully before replacement, including run history.
 - MCP owns the session pool and persisted tool snapshots. `McpManager` receives a narrow immutable configuration and persistence interface rather than `AppState`; the outer pool lock is never held across transport handshake work.
 - IM Gateway (`im::ImGateway`, managed beside `AppState`; see [IM channels](./im-channels.md)) owns the global channel registry (`im/im.sqlite`), local private credential store (`im/credentials/*.json`), active adapter transports (13 zero-public-IP platforms: Feishu, WeCom, WeChat iLink, QQ Bot v2, Telegram, DingTalk Stream, Discord Gateway v10, Slack Socket Mode, OneBot v11, KOOK Gateway v3, Mattermost WS v4, Matrix v3 `/sync`, and macOS iMessage), inbound debouncer, group context ring buffer, per-chat rate limiter, local T2I Markdown card renderer (reusing `html_render`), optional voice STT, QR onboarding sessions, pairing approvals, and real-time `ChatProtocolEvent` streaming/approval bridging. Each channel belongs to one Bot while a Bot may mount multiple channels.
+- Remote Web Gateway (`remote_web::RemoteWebGateway`, managed beside `AppState`; see [remote-web-phase1](./design/remote-web-phase1.md)) owns the optional host HTTP/WebSocket control plane, private auth credentials (`remote_web/auth.json`), pairing codes, device sessions, RPC allowlist/boundary guards, static/media asset allowlist, and live `ChatProtocolEvent` / Tauri event fan-out to remote browsers and mobile PWAs.
+- Side Ask (`chat::commands::side_ask::SideAskState`, inside `AppState`) owns active cancellation handles for ephemeral right-dock side-question streams without writing back into the main conversation's message persistence.
 - Settings persistence owns the full-save permit; platform focus owns the two macOS foreground-return slots. Immutable resources and encapsulated domain handles remain in the composition root.
 
 Callers use narrow operations instead of locking domain maps directly. A state owner must document create, cancel, completion and error cleanup before adding an asynchronous resource. Application-level orchestration still uses `AppState` at command boundaries without reopening mutable domain fields.
@@ -83,7 +86,7 @@ Conversation files remain the source of truth. The existing repository contract 
 
 Atomic writes keep the established order: write a temporary file, flush it, then atomically replace the destination. Rename-failure tests prove that an old record stays readable and no temporary file is leaked; restart tests create a fresh storage owner and re-read the committed record from disk. Do not introduce another repository or a second write path for the same logical record.
 
-Local sensitive credentials (model OAuth tokens under `provider-oauth/`, IM channel secrets under `im/credentials/`) MUST be stored as private JSON files inside `app_data_dir()` with atomic writes and Unix `0700` directory / `0600` file permissions. OS Keychain (`keyring` crate) is strictly forbidden for all new and refactored features (enforced by `npm run architecture:check`; see [engineering standards](./engineering-standards.md#严禁使用系统钥匙串存储凭据)).
+Local sensitive credentials (model OAuth tokens under `provider-oauth/`, IM channel secrets under `im/credentials/`, Remote Web auth under `remote_web/auth.json`) MUST be stored as private JSON files inside `app_data_dir()` with atomic writes and Unix `0700` directory / `0600` file permissions. OS Keychain (`keyring` crate) is strictly forbidden for all new and refactored features (enforced by `npm run architecture:check`; see [engineering standards](./engineering-standards.md#严禁使用系统钥匙串存储凭据)).
 
 ## Required checks
 

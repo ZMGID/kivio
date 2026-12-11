@@ -54,7 +54,7 @@ test('rejects transition-all and hardcoded duration-N in TSX', () => {
   assert.deepEqual(issues.map((i) => i.kind).sort(), ['motion_hardcoded_duration', 'motion_transition_all'])
 })
 
-test('rejects public Mutex/RwLock/Atomic/Map fields on AppState', () => {
+test('rejects public Mutex/RwLock/Atomic/Map fields on AppState and sibling managed states', () => {
   const root = makeTempWorkspace({
     'src-tauri/src/state.rs': [
       'pub struct AppState {',
@@ -62,10 +62,18 @@ test('rejects public Mutex/RwLock/Atomic/Map fields on AppState', () => {
       '    pub leaked_lock: std::sync::Mutex<Vec<String>>,',
       '}',
     ].join('\n'),
+    'src-tauri/src/im/mod.rs': [
+      'pub struct ImGateway {',
+      '    pub leaked_map: std::collections::HashMap<String, String>,',
+      '}',
+    ].join('\n'),
   })
   const issues = checkAppStateEncapsulation(root)
-  assert.equal(issues.length, 1)
-  assert.equal(issues[0].kind, 'app_state_public_primitive')
+  assert.equal(issues.length, 2)
+  assert.deepEqual(
+    issues.map((i) => i.file).sort(),
+    ['src-tauri/src/im/mod.rs', 'src-tauri/src/state.rs'],
+  )
 })
 
 test('checks relative markdown links', () => {
@@ -83,11 +91,14 @@ test('rejects new OS keyring usage outside legacy provider_oauth migration', () 
     'src-tauri/src/provider_oauth.rs': 'fn legacy() { let _ = keyring::Entry::new("svc", "id"); }\n',
     'src-tauri/src/im/good.rs': '// never use keyring::Entry here\npub fn ok() {}\n',
     'src-tauri/src/im/bad.rs': 'pub fn save() { let _ = keyring::Entry::new("svc", "id"); }\n',
+    'crates/kivio-agent-sdk/src/bad.rs': 'use keyring::Entry;\n',
   })
   const issues = checkNoNewKeyringUsage(root)
-  assert.equal(issues.length, 1)
-  assert.equal(issues[0].kind, 'os_keyring_forbidden')
-  assert.equal(issues[0].file, 'src-tauri/src/im/bad.rs')
+  assert.equal(issues.length, 2)
+  assert.deepEqual(
+    issues.map((i) => i.file).sort(),
+    ['crates/kivio-agent-sdk/src/bad.rs', 'src-tauri/src/im/bad.rs'],
+  )
 })
 
 test('validates commit subject format and external-project mimicry ban', () => {

@@ -90,7 +90,7 @@ Kivio-server 在同一个回环监听器上通过 `/peer/v1` 接收已配对实�
 ### 严禁使用系统钥匙串存储凭据
 
 - **绝对不允许**使用操作系统钥匙串（macOS Keychain、Windows Credential Manager、Linux Secret Service 及 Rust `keyring` crate）保存任何业务密钥、Bot 凭据、API Key 或 OAuth Token。原因：桌面应用在本地开发重编译或版本升级签名变更后，系统钥匙串会反复弹出密码授权窗口，严重破坏可用性。
-- **统一存储规范**：敏感凭据必须存放在 `app_data_dir()` 下的领域专属私有目录（如 `provider-oauth/`、`im/credentials/`），使用临时文件 + `fsync` + 原子 `rename` 写入独立 JSON 文件，Unix 下强制设置目录 `0700` 与文件 `0600` 权限，且严禁将原始密钥写入业务 SQLite、前端 IPC 快照或日志。
+- **统一存储规范**：敏感凭据必须存放在 `app_data_dir()` 下的领域专属私有目录（如 `provider-oauth/`、`im/credentials/`、`remote_web/auth.json`），使用临时文件 + `fsync` + 原子 `rename` 写入独立 JSON 文件，Unix 下强制设置目录 `0700` 与文件 `0600` 权限，且严禁将原始密钥写入业务 SQLite、前端 IPC 快照或日志。
 - **自动化守卫**：仅 `src-tauri/src/provider_oauth.rs` 为兼容历史旧版保留了只读迁移清理逻辑，任何新代码或存量模块改造均不得新增 `keyring` 引用；`npm run architecture:check` 会拦截违规提交。
 
 ## 5. 流程必须能直读

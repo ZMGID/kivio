@@ -6,7 +6,7 @@
 
 web
 
-此字段表示 React WebView 界面的设计平台，不表示提供浏览器版产品。Kivio Desktop 是面向 macOS（Apple Silicon）与 Windows 10/11 的 Tauri 2 桌面应用；现有代码使用 React、TypeScript、Vite 与 Rust。
+此字段表示 React WebView 界面的设计平台，不表示提供云端托管的浏览器 SaaS 产品。Kivio Desktop 是面向 macOS（Apple Silicon）与 Windows 10/11 的 Tauri 2 桌面应用（可选开启本机宿主机承载的远程网页控制面与移动端 PWA 适配）；现有代码使用 React、TypeScript、Vite 与 Rust。
 
 ## Users
 
@@ -55,9 +55,9 @@ web
 
 - `README.md`、`README.en.md`：产品介绍、功能、系统要求、安装与使用说明。
 - `CONTEXT.md`：领域术语及会话、项目、Bot、消息渠道（IM）、定时任务与自动化的语义。
-- `docs/im-channels.md`：消息渠道（IM Gateway）架构、五大平台协议能力、对话化路由与本地凭据隔离说明。
+- `docs/im-channels.md`：消息渠道（IM Gateway）架构、13 大平台协议能力、对话化路由与本地凭据隔离说明。
 - `docs/screenshots/chat-client.png`、`docs/screenshots/settings.png`、`docs/screenshots/screenshot-translation.png`、`docs/screenshots/lens-formula-extraction.gif`：现有产品展示素材；不假定这些素材与当前界面逐像素一致。
-- `docs/releases/`（当前至 `v4.0.5`）：已有版本记录。
+- `docs/releases/`（当前至 `v4.0.7`）：已有版本记录。
 - `LICENSE`：现有 GPL-3.0-or-later 许可依据。
 - 本次未确认客户评价、量化效率提升、竞争排名或性能基准；后续设计不得将其编造成证明材料。
 
