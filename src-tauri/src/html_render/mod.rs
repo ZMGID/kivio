@@ -22,8 +22,8 @@ use tauri::{AppHandle, Manager};
 pub(crate) const HTML_RENDER_TOOL: &str = "html_render";
 pub(crate) const HTML_PREVIEW_TOOL: &str = "html_preview";
 pub(crate) const MIN_HEIGHT: u32 = 80;
-pub(crate) const MAX_HEIGHT: u32 = 2000;
 pub(crate) const MAX_CAPTURE_HEIGHT: u32 = 4000;
+pub(crate) const MAX_HEIGHT: u32 = MAX_CAPTURE_HEIGHT;
 pub(crate) const DEFAULT_HEIGHT: u32 = 420;
 pub(crate) const COLUMN_WIDTH: u32 = 728;
 pub(crate) const MAX_TITLE: usize = 200;
@@ -125,22 +125,17 @@ fn validate_html(html: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_render_meta(title: &str, height: u32) -> Result<(), String> {
+fn validate_render_meta(title: &str, height: u32) -> Result<u32, String> {
     if title.trim().is_empty() || title.chars().count() > MAX_TITLE {
         return Err(format!(
             "Title must be between 1 and {MAX_TITLE} characters."
         ));
     }
-    if !(MIN_HEIGHT..=MAX_HEIGHT).contains(&height) {
-        return Err(format!(
-            "Height must be between {MIN_HEIGHT} and {MAX_HEIGHT} pixels."
-        ));
-    }
-    Ok(())
+    Ok(height.clamp(MIN_HEIGHT, MAX_HEIGHT))
 }
 
 #[cfg(test)]
-fn validate_render(html: &str, title: &str, height: u32) -> Result<(), String> {
+fn validate_render(html: &str, title: &str, height: u32) -> Result<u32, String> {
     validate_html(html)?;
     validate_render_meta(title, height)
 }
@@ -1273,7 +1268,7 @@ async fn publish(
     title: &str,
     height: u32,
 ) -> Result<HtmlRenderReference, String> {
-    validate_render_meta(title, height)?;
+    let height = validate_render_meta(title, height)?;
     if let HtmlSource::Inline(html) = source {
         validate_html(html)?;
     }
@@ -1407,7 +1402,7 @@ pub(crate) fn tool_definitions() -> Vec<Value> {
                     "html": {"type": "string", "minLength": 1, "maxLength": MAX_HTML_INPUT, "description": "Inline HTML document (pass either html or path)."},
                     "path": {"type": "string", "minLength": 1, "maxLength": MAX_PATH_LEN, "description": "Absolute .html file path inside conversation dirs (pass either html or path)."},
                     "title": {"type": "string", "minLength": 1, "maxLength": MAX_TITLE},
-                    "height": {"type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT, "description": "Optional initial CSS px before auto-resize (defaults to 420; pass html_preview contentHeight if already previewed)."}
+                    "height": {"type": "integer", "minimum": MIN_HEIGHT, "maximum": MAX_HEIGHT, "default": DEFAULT_HEIGHT, "description": "Optional initial CSS px before auto-resize (defaults to 420; pass html_preview contentHeight if already previewed; values outside the range are clamped)."}
                 },
                 "required": ["title"]
             }
@@ -1488,7 +1483,7 @@ pub(crate) async fn call_render_in_directory(
     args: &Value,
 ) -> Result<HtmlToolResult, String> {
     let (source, title, height) = render_args(args)?;
-    validate_render_meta(title, height)?;
+    let height = validate_render_meta(title, height)?;
     if let HtmlSource::Inline(html) = source {
         validate_html(html)?;
     }
@@ -1839,12 +1834,14 @@ mod tests {
         ] {
             assert!(!is_valid_render_attachment_id(invalid), "{invalid}");
         }
-        assert!(validate_render("<p>x</p>", " title ", MIN_HEIGHT).is_ok());
+        assert_eq!(validate_render("<p>x</p>", " title ", MIN_HEIGHT), Ok(MIN_HEIGHT));
         assert!(validate_render("", "title", MIN_HEIGHT).is_err());
         assert!(validate_render("x", "   ", MIN_HEIGHT).is_err());
         assert!(validate_render("x", &"a".repeat(MAX_TITLE + 1), MIN_HEIGHT).is_err());
         assert!(validate_render("x", &format!("{}a", " ".repeat(MAX_TITLE)), MIN_HEIGHT).is_err());
-        assert!(validate_render("x", "title", MAX_HEIGHT + 1).is_err());
+        assert_eq!(validate_render("x", "title", 2500), Ok(2500));
+        assert_eq!(validate_render("x", "title", MAX_HEIGHT + 1), Ok(MAX_HEIGHT));
+        assert_eq!(validate_render("x", "title", MIN_HEIGHT - 1), Ok(MIN_HEIGHT));
         assert!(validate_html(&"x".repeat(MAX_HTML_INPUT + 1)).is_err());
         let definitions = tool_definitions();
         assert_eq!(definitions[0]["name"], HTML_RENDER_TOOL);

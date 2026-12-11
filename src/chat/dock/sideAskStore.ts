@@ -30,6 +30,7 @@ export interface SideAskSession {
 }
 
 const DRAFT_SESSION_KEY = '__draft__'
+const MAX_SIDE_ASK_SESSIONS = 50
 
 export function createEmptySideAskSession(): SideAskSession {
   return {
@@ -39,6 +40,20 @@ export function createEmptySideAskSession(): SideAskSession {
     includeContext: true,
     draft: '',
     activeRequestId: null,
+  }
+}
+
+const EMPTY_SIDE_ASK_SESSION: SideAskSession = Object.freeze({
+  ...createEmptySideAskSession(),
+  messages: Object.freeze([]) as unknown as SideAskMessage[],
+})
+
+function pruneIdleSessions(preserveKey?: string) {
+  if (sessions.size <= MAX_SIDE_ASK_SESSIONS) return
+  for (const [key, session] of sessions) {
+    if (sessions.size <= MAX_SIDE_ASK_SESSIONS) break
+    if (key === preserveKey || session.activeRequestId !== null) continue
+    sessions.delete(key)
   }
 }
 
@@ -60,8 +75,19 @@ export function getOrCreateSideAskSession(key: string): SideAskSession {
   if (!session) {
     session = createEmptySideAskSession()
     sessions.set(key, session)
+    pruneIdleSessions(key)
   }
   return session
+}
+
+export function clearSideAskSession(key: string) {
+  const existing = sessions.get(key)
+  if (!existing) return
+  if (existing.activeRequestId) {
+    requestToSession.delete(existing.activeRequestId)
+  }
+  sessions.delete(key)
+  emitChange()
 }
 
 export function updateSideAskSession(key: string, updater: (prev: SideAskSession) => SideAskSession) {
@@ -121,14 +147,16 @@ export function applySideAskStreamEvent(event: SideAskStreamEvent) {
 }
 
 let streamListenPromise: Promise<void> | null = null
-export function ensureSideAskStreamListener() {
-  if (streamListenPromise) return
-  streamListenPromise = chatApi.onSideAskStream(applySideAskStreamEvent)
-    .then(() => {})
-    .catch((err) => {
-      console.error('[side-ask] failed to subscribe stream event:', err)
-      streamListenPromise = null
-    })
+export function ensureSideAskStreamListener(): Promise<void> {
+  if (!streamListenPromise) {
+    streamListenPromise = chatApi.onSideAskStream(applySideAskStreamEvent)
+      .then(() => {})
+      .catch((err) => {
+        console.error('[side-ask] failed to subscribe stream event:', err)
+        streamListenPromise = null
+      })
+  }
+  return streamListenPromise
 }
 
 export function resetSideAskSessionsForTest() {
@@ -145,5 +173,5 @@ export function useSideAskSession(sessionKey: string): SideAskSession {
     subscribers.add(listener)
     return () => { subscribers.delete(listener) }
   }, [])
-  return sessions.get(sessionKey) ?? createEmptySideAskSession()
+  return sessions.get(sessionKey) ?? EMPTY_SIDE_ASK_SESSION
 }

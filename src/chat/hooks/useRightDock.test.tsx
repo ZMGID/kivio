@@ -8,6 +8,7 @@ import {
   requestDockDiffPreview,
   requestDockMarkdownPreview,
   requestDockPreview,
+  requestDockSideAsk,
 } from '../dock/dockPreview'
 import { insertTextIntoComposer } from '../composerInsert'
 import { useRightDock } from './useRightDock'
@@ -281,5 +282,26 @@ describe('useRightDock: preview channels', () => {
     expect(result.current.reveal).toMatchObject({ path: 'src/x.ts' })
     result.current.insertMention('src/x.ts')
     expect(insertTextIntoComposer).toHaveBeenCalledWith('@src/x.ts ')
+  })
+
+  it('clears pending sideAsk request on conversation switch and consumes handled nonces monotonically', async () => {
+    const { result, rerender } = setup({ conversationId: 'conv-a' })
+    await act(async () => {})
+
+    act(() => requestDockSideAsk({ quote: 'Conv A quote', sourceMessageId: 'm1' }))
+    expect(result.current.sideAsk).toEqual({ quote: 'Conv A quote', sourceMessageId: 'm1', nonce: 1 })
+
+    // Switching conversation clears unconsumed sideAsk so Conv A's quote cannot leak into Conv B.
+    rerender({ conversationId: 'conv-b', projectId: null, agentRuntimeKind: 'builtin' })
+    await act(async () => {})
+    expect(result.current.sideAsk).toBeNull()
+
+    // New request gets a strictly increasing nonce even after clearing, and stale ack is ignored.
+    act(() => requestDockSideAsk({ quote: 'Conv B quote', sourceMessageId: 'm2' }))
+    expect(result.current.sideAsk).toEqual({ quote: 'Conv B quote', sourceMessageId: 'm2', nonce: 2 })
+    act(() => result.current.onSideAskRequestHandled(1))
+    expect(result.current.sideAsk).toEqual({ quote: 'Conv B quote', sourceMessageId: 'm2', nonce: 2 })
+    act(() => result.current.onSideAskRequestHandled(2))
+    expect(result.current.sideAsk).toBeNull()
   })
 })

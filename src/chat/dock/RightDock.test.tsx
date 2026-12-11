@@ -131,6 +131,7 @@ function DockHarness({ mounted = true }: { mounted?: boolean }) {
             revealRequest: dock.reveal,
             previewRequest: dock.preview,
             sideAskRequest: dock.sideAsk,
+            onSideAskRequestHandled: dock.onSideAskRequestHandled,
             subagent: dock.subagent.selection,
             onBackFromSubagent: dock.subagent.close,
             onToggleTab: dock.setTab,
@@ -575,11 +576,38 @@ describe('RightDock external requests', () => {
     render(<DockHarness />)
     await act(async () => {})
     act(() => requestDockSideAsk({ quote: '空文件夹结构', sourceMessageId: 'm1' }))
-    expect(await screen.findByText('空文件夹结构')).toBeVisible()
-    expect(screen.getByRole('region', { name: '旁路提问' })).toBeVisible()
+    const region = await screen.findByRole('region', { name: '旁路提问' })
+    expect(region).toBeVisible()
+    expect(within(region).getByRole('heading', { name: '空文件夹结构' })).toBeVisible()
 
     // 无选区再次触发 toggleIfActive 时收起侧栏
     act(() => requestDockSideAsk({ toggleIfActive: true }))
     expect(screen.queryByRole('region', { name: '旁路提问' })).toBeNull()
+  })
+
+  it('does not show Side Ask tab by default on Bot pages', () => {
+    render(<RightDock {...dockProps({ botId: 'bot-1', activeTab: 'side_ask' })} />)
+    expect(screen.queryByRole('button', { name: '旁路' })).toBeNull()
+    expect(screen.queryByRole('region', { name: '旁路提问' })).toBeNull()
+  })
+
+  it('does not resurrect a cleared Side Ask quote after switching away and remounting SideAskPanel', async () => {
+    render(<DockHarness />)
+    await act(async () => {})
+    act(() => requestDockSideAsk({ quote: '临时引用片段', sourceMessageId: 'm9' }))
+    const region = await screen.findByRole('region', { name: '旁路提问' })
+    expect(within(region).getByRole('button', { name: '移除引用' })).toBeVisible()
+
+    // 移除引用后切去 Git 再切回旁路提问：已消费的请求不应复活旧引用
+    fireEvent.click(within(region).getByRole('button', { name: '移除引用' }))
+    expect(within(region).queryByRole('button', { name: '移除引用' })).toBeNull()
+
+    fireEvent.click(screen.getByText('Open Git externally'))
+    expect(screen.queryByRole('region', { name: '旁路提问' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '旁路提问' }))
+    const remounted = await screen.findByRole('region', { name: '旁路提问' })
+    expect(within(remounted).queryByRole('button', { name: '移除引用' })).toBeNull()
+    expect(within(remounted).queryByText('临时引用片段')).toBeNull()
   })
 })

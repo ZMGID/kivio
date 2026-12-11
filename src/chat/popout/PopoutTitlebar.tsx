@@ -1,3 +1,4 @@
+import { Bot } from 'lucide-react'
 import type { ExternalModelChange } from '../externalModelEffort'
 import { BotAvatar } from '../bots/BotAvatar'
 import { BotDirectHistoryTitlebar } from '../bots/BotDirectHistory'
@@ -66,12 +67,13 @@ function TitlebarPills({
   const { bots } = useBotsSnapshot()
   const bot = resolveBotByRef(bots, { id: botId, homeConversationId: conversation?.id ?? null })
   const isBotConversation = Boolean(botId || bot)
+  const fallbackBotLabel = lang === 'zh' ? '数字员工' : 'Bot'
 
   return (
     <>
       <div className="flex min-w-0 items-center gap-1" data-popout-pills>
         {isBotConversation ? (
-          bot && (
+          bot ? (
             <div
               data-bot-titlebar-pill
               className="inline-flex h-8 min-w-0 shrink items-center gap-2 px-1 text-[var(--text)]"
@@ -87,6 +89,18 @@ function TitlebarPills({
                   {lang === 'zh' ? '已暂停' : 'Paused'}
                 </span>
               )}
+            </div>
+          ) : (
+            <div
+              data-bot-titlebar-pill
+              className="inline-flex h-8 min-w-0 shrink items-center gap-2 px-1 text-[var(--text-muted)]"
+              data-tauri-drag-region
+              title={fallbackBotLabel}
+            >
+              <Bot size={16} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+              <span className="max-w-[200px] truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--text)]">
+                {fallbackBotLabel}
+              </span>
             </div>
           )
         ) : (

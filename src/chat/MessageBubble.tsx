@@ -1281,17 +1281,25 @@ function TimelineSegments({
       const prev = livePreparedRef.current
       // Fast path for live text_delta bursts: when only the trailing answer/tool_loop
       // text segment grew and toolCalls + all preceding segment references match,
-      // update only the trailing text group item in O(1) instead of scanning thousands of segments.
-      if (
+      // update only the trailing text group item in O(n) pointer checks instead of
+      // rebuilding the entire timeline grouping structure.
+      let prefixMatches = Boolean(
         prev
         && prev.segments.length === segments.length
         && segments.length >= 2
         && prev.toolCalls === toolCalls
         && prev.actionReceipts === actionReceipts
-        && prev.delegationAnchorId === delegationAnchorId
-        && prev.segments[segments.length - 2] === segments[segments.length - 2]
-        && prev.segments[0] === segments[0]
-      ) {
+        && prev.delegationAnchorId === delegationAnchorId,
+      )
+      if (prefixMatches && prev) {
+        for (let i = 0; i < segments.length - 1; i++) {
+          if (prev.segments[i] !== segments[i]) {
+            prefixMatches = false
+            break
+          }
+        }
+      }
+      if (prefixMatches && prev) {
         const lastSeg = segments[segments.length - 1]
         const prevLastSeg = prev.segments[prev.segments.length - 1]
         const prevLastGroup = prev.prepared.groupItems.at(-1)

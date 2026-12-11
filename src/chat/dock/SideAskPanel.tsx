@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowLeft,
   ArrowUp,
   Check,
   ChevronDown,
@@ -8,10 +9,9 @@ import {
   CornerDownLeft,
   Link2,
   MessageCircleQuestion,
-  Quote,
   RotateCcw,
-  Sparkles,
   Square,
+  TextQuote,
   Trash2,
   X,
 } from 'lucide-react'
@@ -40,6 +40,32 @@ import {
 
 export type { DockSideAskRequest, SideAskMessage } from './sideAskStore'
 
+function deriveSideAskTitle(messages: readonly SideAskMessage[], pendingQuote: string | null, fallback: string): string {
+  const firstUser = messages.find((m) => m.role === 'user')
+  const raw = firstUser?.content.trim() || firstUser?.quotedText?.trim() || pendingQuote?.trim() || ''
+  if (!raw) return fallback
+  const singleLine = raw.replace(/\s+/g, ' ')
+  return singleLine.length > 26 ? `${singleLine.slice(0, 26)}…` : singleLine
+}
+
+function buildBringBackSummary(messages: readonly SideAskMessage[], lang: Lang): string {
+  const completedAssistants = messages.filter(
+    (m) => m.role === 'assistant' && !m.streaming && !m.error && m.content.trim().length > 0,
+  )
+  if (completedAssistants.length === 0) return ''
+  // 单轮或多轮时，以最后一条完整结论为主，附带紧邻用户问题便于主对话理解上下文。
+  const lastAssistant = completedAssistants[completedAssistants.length - 1]
+  const lastIdx = messages.lastIndexOf(lastAssistant)
+  const prevUser = lastIdx > 0 && messages[lastIdx - 1]?.role === 'user' ? messages[lastIdx - 1] : null
+  const answer = lastAssistant.content.trim()
+  if (!prevUser?.content.trim()) return answer
+  const qLabel = lang === 'en' ? 'Side question' : '旁路提问'
+  const aLabel = lang === 'en' ? 'Conclusion' : '结论'
+  const sep = lang === 'en' ? ': ' : '：'
+  const blockSep = lang === 'en' ? ':' : '：'
+  return `${qLabel}${sep}${prevUser.content.trim()}\n\n${aLabel}${blockSep}\n${answer}`
+}
+
 function ReasoningBlock({
   reasoning,
   streaming,
@@ -56,18 +82,20 @@ function ReasoningBlock({
   const expanded = manualExpanded ?? Boolean(streaming && !hasContent)
 
   return (
-    <div className="mb-2 rounded-lg border border-[var(--theme-surface-border)] bg-[color-mix(in_srgb,var(--text)_2.5%,transparent)]">
+    <div className="kv-side-ask__reasoning">
       <button
         type="button"
         onClick={() => setManualExpanded(!expanded)}
         aria-expanded={expanded}
-        className="flex w-full items-center gap-1.5 px-2.5 py-1.5 text-left text-[11.5px] font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
+        className="kv-side-ask__reasoning-trigger"
       >
-        {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-        <span>{streaming && !hasContent ? t.sideAskThinking : t.sideAskReasoningTitle}</span>
+        {expanded ? <ChevronDown size={13} strokeWidth={1.85} /> : <ChevronRight size={13} strokeWidth={1.85} />}
+        <span className={streaming && !hasContent ? 'reasoning-shimmer-text' : ''}>
+          {streaming && !hasContent ? t.sideAskThinking : t.sideAskReasoningTitle}
+        </span>
       </button>
       {expanded && (
-        <div className="border-t border-[var(--theme-surface-border)] px-2.5 py-2">
+        <div className="kv-side-ask__reasoning-body">
           <ChatMarkdown content={reasoning} variant="reasoning" />
         </div>
       )}
@@ -82,6 +110,10 @@ interface SideAskPanelProps {
   defaultProviderId: string
   defaultModel: string
   request: DockSideAskRequest
+  /** 消费完单次划词/快捷键请求后通知宿主清空，防止面板卸载重挂或切会话时重放旧引用。 */
+  onRequestHandled?: (nonce: number) => void
+  /** Bot 对话中临时切入旁路提问时，提供一键返回 Bot 主页的入口。 */
+  onBack?: () => void
 }
 
 export const SideAskPanel = memo(function SideAskPanel({
@@ -91,6 +123,8 @@ export const SideAskPanel = memo(function SideAskPanel({
   defaultProviderId,
   defaultModel,
   request,
+  onRequestHandled,
+  onBack,
 }: SideAskPanelProps) {
   const t = i18n[lang]
   const sessionKey = sideAskSessionKeyFor(conversationId)
@@ -99,15 +133,38 @@ export const SideAskPanel = memo(function SideAskPanel({
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const stickToBottomRef = useRef(true)
   const lastHandledNonceRef = useRef(0)
+  const broughtBackTimerRef = useRef<number | null>(null)
+  const copiedTimerRef = useRef<number | null>(null)
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const [broughtBack, setBroughtBack] = useState(false)
 
   const effectiveProviderId = session.providerId ?? defaultProviderId
   const effectiveModel = session.model ?? defaultModel
   const isStreaming = session.activeRequestId !== null
 
   useEffect(() => {
-    ensureSideAskStreamListener()
+    void ensureSideAskStreamListener()
   }, [])
+
+  // 切换主对话会话时复位滚动跟随状态并清理临时提示定时器。
+  useEffect(() => {
+    stickToBottomRef.current = true
+    setBroughtBack(false)
+    if (broughtBackTimerRef.current !== null) {
+      window.clearTimeout(broughtBackTimerRef.current)
+      broughtBackTimerRef.current = null
+    }
+    return () => {
+      if (broughtBackTimerRef.current !== null) {
+        window.clearTimeout(broughtBackTimerRef.current)
+        broughtBackTimerRef.current = null
+      }
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current)
+        copiedTimerRef.current = null
+      }
+    }
+  }, [sessionKey])
 
   // 处理来自划词浮条或全局快捷键的旁路提问请求。
   useEffect(() => {
@@ -120,12 +177,14 @@ export const SideAskPanel = memo(function SideAskPanel({
         sourceMessageId: request.sourceMessageId ?? prev.sourceMessageId,
       }))
     }
-    requestAnimationFrame(() => {
+    onRequestHandled?.(request.nonce)
+    const raf = window.requestAnimationFrame(() => {
       textareaRef.current?.focus({ preventScroll: true })
     })
-  }, [request, sessionKey])
+    return () => window.cancelAnimationFrame(raf)
+  }, [onRequestHandled, request, sessionKey])
 
-  // 面板激活且聚焦为空时把焦点放到输入框，方便即开即问。
+  // 面板激活且聚焦为空时把焦点放到输入框。
   useEffect(() => {
     if (!active) return
     const timer = window.requestAnimationFrame(() => {
@@ -141,7 +200,7 @@ export const SideAskPanel = memo(function SideAskPanel({
     const el = textareaRef.current
     if (!el) return
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 132)}px`
+    el.style.height = `${Math.min(el.scrollHeight, 136)}px`
   }, [session.draft])
 
   // 新内容到达时若用户在底部则自动跟随滚动。
@@ -176,7 +235,6 @@ export const SideAskPanel = memo(function SideAskPanel({
     const quoteToUse = retryFromHistory ? null : current.pendingQuote?.trim() || null
     if (!retryFromHistory && !questionText && !quoteToUse) return
 
-    ensureSideAskStreamListener()
     stickToBottomRef.current = true
 
     const requestId = `side-ask-${crypto.randomUUID()}`
@@ -220,6 +278,8 @@ export const SideAskPanel = memo(function SideAskPanel({
       }))
 
     try {
+      await ensureSideAskStreamListener()
+      if (!hasBoundSideAskRequest(requestId)) return
       const result = await chatApi.sideAskStream({
         requestId,
         conversationId,
@@ -230,7 +290,6 @@ export const SideAskPanel = memo(function SideAskPanel({
         messages: turns,
       })
 
-      // 如果底层未发射 done 事件（如预览模式 mock），以命令返回值收敛终态。
       if (hasBoundSideAskRequest(requestId)) {
         applySideAskStreamEvent({
           requestId,
@@ -293,8 +352,12 @@ export const SideAskPanel = memo(function SideAskPanel({
   const handleCopy = useCallback(async (msg: SideAskMessage) => {
     if (!msg.content) return
     await copyToClipboard(msg.content)
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current)
+    }
     setCopiedId(msg.id)
-    window.setTimeout(() => {
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null
       setCopiedId((current) => (current === msg.id ? null : current))
     }, 1500)
   }, [])
@@ -305,47 +368,69 @@ export const SideAskPanel = memo(function SideAskPanel({
     insertIntoComposer(trimmed)
   }, [])
 
+  const canBringBack = useMemo(
+    () => session.messages.some((m) => m.role === 'assistant' && !m.streaming && !m.error && m.content.trim().length > 0),
+    [session.messages],
+  )
+
+  const handleBringBack = useCallback(() => {
+    const summary = buildBringBackSummary(getOrCreateSideAskSession(sessionKey).messages, lang)
+    if (!summary) return
+    insertIntoComposer(summary)
+    if (broughtBackTimerRef.current !== null) {
+      window.clearTimeout(broughtBackTimerRef.current)
+    }
+    setBroughtBack(true)
+    broughtBackTimerRef.current = window.setTimeout(() => {
+      broughtBackTimerRef.current = null
+      setBroughtBack(false)
+    }, 1500)
+  }, [lang, sessionKey])
+
+  const headerTitle = useMemo(
+    () => deriveSideAskTitle(session.messages, session.pendingQuote, t.dockTabSideAsk),
+    [session.messages, session.pendingQuote, t.dockTabSideAsk],
+  )
   const shortcutHint = isMac ? '⌘E' : 'Ctrl+E'
   const canClear = session.messages.length > 0 || Boolean(session.pendingQuote)
   const canSend = !isStreaming && (session.draft.trim().length > 0 || Boolean(session.pendingQuote?.trim()))
 
   return (
     <section
-      className="flex min-h-0 flex-1 flex-col bg-transparent"
+      className="kv-side-ask"
       aria-label={t.dockTabSideAsk}
     >
-      {/* 顶部控制栏：模型选择 + 主对话上下文开关 + 清空 */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--theme-surface-border)] px-3 py-1.5">
-        <div className="min-w-0 flex-1 overflow-hidden">
-          <ModelSelector
-            portal
-            currentProviderId={effectiveProviderId}
-            currentModel={effectiveModel}
-            onModelChange={(providerId, model) => {
-              updateSideAskSession(sessionKey, (prev) => ({ ...prev, providerId, model }))
-            }}
-          />
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          {conversationId && (
-            <button
-              type="button"
-              aria-pressed={session.includeContext}
-              title={session.includeContext ? t.sideAskContextOnHint : t.sideAskContextOffHint}
-              onClick={() => updateSideAskSession(sessionKey, (prev) => ({ ...prev, includeContext: !prev.includeContext }))}
-              className={`inline-flex h-7 items-center gap-1 rounded-full border px-2 text-[11.5px] font-medium transition-colors duration-[var(--kv-dur-fast)] ${
-                session.includeContext
-                  ? 'border-[color-mix(in_srgb,var(--accent)_35%,transparent)] bg-[color-mix(in_srgb,var(--accent)_10%,transparent)] text-[var(--accent)]'
-                  : 'border-[var(--theme-surface-border)] bg-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]'
-              }`}
+      {/* 极简 36px 单行标题栏：左标题，右「带回主对话」与清空 */}
+      <header className="kv-side-ask__header">
+        <div className="kv-side-ask__header-left">
+          {onBack && (
+            <IconButton
+              label={t.sideAskBack}
+              size="xs"
+              variant="ghost"
+              onClick={onBack}
             >
-              <Link2 size={12} strokeWidth={2} aria-hidden="true" />
-              <span>{t.sideAskContextToggle}</span>
-            </button>
+              <ArrowLeft size={13} />
+            </IconButton>
           )}
+          <h2 className="kv-side-ask__title" title={headerTitle}>
+            {headerTitle}
+          </h2>
+        </div>
+        <div className="kv-side-ask__header-right">
+          <button
+            type="button"
+            disabled={!canBringBack}
+            title={canBringBack ? t.sideAskBringBackHint : t.sideAskBringBackDisabledHint}
+            onClick={handleBringBack}
+            className={`kv-side-ask__header-action${broughtBack ? ' is-done' : ''}`}
+          >
+            {broughtBack ? <Check size={12} strokeWidth={2.2} aria-hidden="true" /> : <CornerDownLeft size={12} strokeWidth={1.9} aria-hidden="true" />}
+            <span>{broughtBack ? t.sideAskBroughtBack : t.sideAskBringBack}</span>
+          </button>
           <IconButton
             label={t.sideAskClear}
-            size="sm"
+            size="xs"
             variant="ghost"
             disabled={!canClear}
             onClick={handleClear}
@@ -353,69 +438,62 @@ export const SideAskPanel = memo(function SideAskPanel({
             <Trash2 size={13} />
           </IconButton>
         </div>
-      </div>
+      </header>
 
-      {/* 消息列表 / 空态引导 */}
+      {/* 纯净对话画布：安静留白 + 克制排版 */}
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="custom-scrollbar flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-3.5 py-3.5"
+        className="kv-side-ask__scroll custom-scrollbar"
       >
         {session.messages.length === 0 ? (
-          <div className="flex flex-1 flex-col items-center justify-center px-2 py-6 text-center">
-            <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-2xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] text-[var(--accent)]">
-              <MessageCircleQuestion size={19} strokeWidth={1.75} aria-hidden="true" />
-            </div>
-            <h3 className="text-[14px] font-semibold text-[var(--text)]">{t.sideAskEmptyTitle}</h3>
-            <p className="mt-1.5 max-w-[260px] text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+          <div className="kv-side-ask__empty">
+            <MessageCircleQuestion size={18} strokeWidth={1.6} className="kv-side-ask__empty-icon" aria-hidden="true" />
+            <p className="kv-side-ask__empty-title">{t.sideAskEmptyTitle}</p>
+            <p className="kv-side-ask__empty-desc">
               {t.sideAskEmptySubtitle}
+              {!session.pendingQuote && (
+                <kbd className="kv-side-ask__kbd">{shortcutHint}</kbd>
+              )}
             </p>
-            {session.pendingQuote ? (
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">
-                {quickPrompts.map((item) => (
+            {session.pendingQuote && (
+              <div className="kv-side-ask__quick-row">
+                {quickPrompts.map(({ id, label, prompt }) => (
                   <button
-                    key={item.id}
+                    key={id}
                     type="button"
-                    onClick={() => void submitQuestion(item.prompt)}
-                    className="inline-flex items-center gap-1 rounded-full border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-2.5 py-1 text-[12px] text-[var(--text)] transition-colors duration-[var(--kv-dur-fast)] hover:border-[color-mix(in_srgb,var(--accent)_40%,var(--theme-surface-border))] hover:bg-[var(--bg-hover)]"
+                    onClick={() => void submitQuestion(prompt)}
+                    className="kv-side-ask__quick-chip"
                   >
-                    <Sparkles size={11} className="text-[var(--accent)]" aria-hidden="true" />
-                    <span>{item.label}</span>
+                    {label}
                   </button>
                 ))}
-              </div>
-            ) : (
-              <div className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-3 py-1 text-[11.5px] text-[var(--text-muted)]">
-                <span>{t.sideAskShortcutHint}</span>
-                <kbd className="rounded border border-[var(--theme-surface-border)] bg-[var(--bg-hover)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text)]">
-                  {shortcutHint}
-                </kbd>
               </div>
             )}
           </div>
         ) : (
-          session.messages.map((msg, idx) => {
-            const isLastAssistant = msg.role === 'assistant' && idx === session.messages.length - 1
-            if (msg.role === 'user') {
-              return (
-                <div key={msg.id} className="flex flex-col items-end">
-                  <div className="max-w-[92%] rounded-2xl rounded-br-md border border-[var(--theme-surface-border)] bg-[var(--bg-hover)] px-3 py-2 text-[13px] leading-relaxed text-[var(--text)]">
-                    {msg.quotedText && (
-                      <div className="mb-1.5 border-l-2 border-[var(--accent)] pl-2 text-[11.5px] leading-snug text-[var(--text-muted)] line-clamp-3">
-                        {msg.quotedText}
+          <div className="kv-side-ask__thread">
+            {session.messages.map((msg, idx) => {
+              const isLastAssistant = msg.role === 'assistant' && idx === session.messages.length - 1
+              if (msg.role === 'user') {
+                return (
+                  <div key={msg.id} className="kv-side-ask__user-row">
+                    <div className="kv-side-ask__user-bubble chat-user-bubble">
+                      {msg.quotedText && (
+                        <div className="kv-side-ask__msg-quote" title={msg.quotedText}>
+                          {msg.quotedText}
+                        </div>
+                      )}
+                      <div className="kv-side-ask__user-text">
+                        {msg.content || t.sideAskDefaultQuoteQuestion}
                       </div>
-                    )}
-                    <div className="whitespace-pre-wrap break-words">
-                      {msg.content || t.sideAskDefaultQuoteQuestion}
                     </div>
                   </div>
-                </div>
-              )
-            }
+                )
+              }
 
-            return (
-              <div key={msg.id} className="group flex flex-col items-start">
-                <div className="w-full min-w-0">
+              return (
+                <div key={msg.id} className="kv-side-ask__assistant">
                   {msg.reasoning && (
                     <ReasoningBlock
                       reasoning={msg.reasoning}
@@ -427,16 +505,20 @@ export const SideAskPanel = memo(function SideAskPanel({
                   {msg.content ? (
                     <ChatMarkdown content={msg.content} variant="lens" />
                   ) : msg.streaming ? (
-                    <div className="flex items-center gap-1.5 py-1 text-[12.5px] text-[var(--text-muted)]">
-                      <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
-                      <span>{t.sideAskThinking}</span>
+                    <div className="kv-side-ask__thinking">
+                      <span className="kv-side-ask__pulse-dots" aria-hidden="true">
+                        <span />
+                        <span />
+                        <span />
+                      </span>
+                      <span className="reasoning-shimmer-text">{t.sideAskThinking}</span>
                     </div>
                   ) : null}
                   {msg.cancelled && (
-                    <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">{t.sideAskStopped}</p>
+                    <p className="kv-side-ask__stopped">{t.sideAskStopped}</p>
                   )}
                   {msg.error && (
-                    <div className="mt-1.5 flex items-start justify-between gap-2 rounded-xl border border-[color-mix(in_srgb,var(--danger)_30%,transparent)] bg-[color-mix(in_srgb,var(--danger)_7%,transparent)] px-3 py-2 text-[12px] text-[var(--danger)]">
+                    <div className="kv-side-ask__error">
                       <span className="min-w-0 flex-1 break-words">{msg.error}</span>
                       {isLastAssistant && !isStreaming && (
                         <Button size="sm" variant="ghost" onClick={handleRetryLast}>
@@ -445,83 +527,83 @@ export const SideAskPanel = memo(function SideAskPanel({
                       )}
                     </div>
                   )}
-                  {!msg.streaming && (msg.content || (msg.error && isLastAssistant)) && (
-                    <div className="mt-1.5 flex items-center gap-1 text-[var(--text-muted)]">
+                  {!msg.streaming && (msg.content || (msg.cancelled && isLastAssistant && !isStreaming && !msg.error)) && (
+                    <div className="kv-side-ask__actions">
                       {msg.content && (
-                        <>
-                          <IconButton
-                            label={copiedId === msg.id ? t.sideAskCopied : t.sideAskCopy}
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => void handleCopy(msg)}
-                          >
-                            {copiedId === msg.id ? <Check size={12} /> : <Copy size={12} />}
-                          </IconButton>
-                          <button
-                            type="button"
-                            onClick={() => handleQuoteToMainChat(msg.content)}
-                            className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-[var(--text-muted)] transition-colors duration-[var(--kv-dur-fast)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
-                          >
-                            <CornerDownLeft size={11} aria-hidden="true" />
-                            <span>{t.sideAskQuoteToMain}</span>
-                          </button>
-                        </>
+                        <IconButton
+                          label={copiedId === msg.id ? t.sideAskCopied : t.sideAskCopy}
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void handleCopy(msg)}
+                        >
+                          {copiedId === msg.id ? <Check size={12} /> : <Copy size={12} />}
+                        </IconButton>
                       )}
                       {isLastAssistant && !isStreaming && !msg.error && (
                         <IconButton
                           label={t.sideAskRetry}
-                          size="sm"
+                          size="xs"
                           variant="ghost"
                           onClick={handleRetryLast}
                         >
                           <RotateCcw size={12} />
                         </IconButton>
                       )}
+                      {msg.content && (
+                        <button
+                          type="button"
+                          onClick={() => handleQuoteToMainChat(msg.content)}
+                          className="kv-side-ask__quote-back"
+                        >
+                          <CornerDownLeft size={11} strokeWidth={2} aria-hidden="true" />
+                          <span>{t.sideAskQuoteToMain}</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
-              </div>
-            )
-          })
+              )
+            })}
+          </div>
         )}
       </div>
 
-      {/* 底部输入区：待发引用卡片 + 快捷提问 + 自适应输入框 */}
-      <div className="shrink-0 border-t border-[var(--theme-surface-border)] px-3 pb-3 pt-2.5">
-        {session.pendingQuote && (
-          <div className="mb-2 flex flex-col gap-1.5">
-            {session.messages.length > 0 && !session.draft.trim() && !isStreaming && (
-              <div className="flex flex-wrap gap-1">
-                {quickPrompts.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => void submitQuestion(item.prompt)}
-                    className="inline-flex items-center gap-1 rounded-full border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-2 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors duration-[var(--kv-dur-fast)] hover:bg-[var(--bg-hover)] hover:text-[var(--text)]"
-                  >
-                    <span>{item.label}</span>
-                  </button>
-                ))}
+      {/* 嵌入式底部输入卡：与主聊天输入框同构（引用卡片 → 编辑区 → 模型与上下文工具栏 + 发送圆钮） */}
+      <div className="kv-side-ask__composer-wrap">
+        <div className="kv-side-ask__composer chat-composer-shell">
+          {session.pendingQuote && (
+            <div className="kv-side-ask__composer-quote-block">
+              {session.messages.length > 0 && !session.draft.trim() && !isStreaming && (
+                <div className="kv-side-ask__inline-chips">
+                  {quickPrompts.map(({ id, label, prompt }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => void submitQuestion(prompt)}
+                      className="kv-side-ask__quick-chip kv-side-ask__quick-chip--sm"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="kv-quote-chip kv-side-ask__quote-chip">
+                <TextQuote size={13} className="kv-quote-chip-icon" aria-hidden="true" />
+                <span className="kv-quote-chip-text" title={session.pendingQuote}>
+                  {session.pendingQuote}
+                </span>
+                <button
+                  type="button"
+                  aria-label={t.sideAskRemoveQuote}
+                  className="kv-quote-chip-remove"
+                  onClick={() => updateSideAskSession(sessionKey, (prev) => ({ ...prev, pendingQuote: null, sourceMessageId: null }))}
+                >
+                  <X size={12} />
+                </button>
               </div>
-            )}
-            <div className="kv-quote-chip">
-              <Quote size={12} className="kv-quote-chip-icon" aria-hidden="true" />
-              <div className="kv-quote-chip-text" title={session.pendingQuote}>
-                {session.pendingQuote}
-              </div>
-              <button
-                type="button"
-                aria-label={t.sideAskRemoveQuote}
-                className="kv-quote-chip-remove"
-                onClick={() => updateSideAskSession(sessionKey, (prev) => ({ ...prev, pendingQuote: null }))}
-              >
-                <X size={12} />
-              </button>
             </div>
-          </div>
-        )}
+          )}
 
-        <div className="flex flex-col rounded-xl border border-[var(--theme-surface-border)] bg-[var(--theme-surface)] px-2.5 py-2 focus-within:border-[color-mix(in_srgb,var(--accent)_55%,var(--theme-surface-border))]">
           <textarea
             ref={textareaRef}
             rows={1}
@@ -539,33 +621,56 @@ export const SideAskPanel = memo(function SideAskPanel({
             }}
             placeholder={session.pendingQuote ? t.sideAskPlaceholderWithQuote : t.sideAskPlaceholder}
             aria-label={t.sideAskInputLabel}
-            className="custom-scrollbar max-h-[132px] min-h-[24px] w-full resize-none border-0 bg-transparent text-[13px] leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--text-faint,var(--text-muted))]"
+            className="kv-side-ask__textarea custom-scrollbar"
           />
-          <div className="mt-1.5 flex items-center justify-between gap-2">
-            <span className="truncate text-[11px] text-[var(--text-faint,var(--text-muted))]">
-              {t.sideAskInputHint}
-            </span>
+
+          <div className="kv-side-ask__composer-footer">
+            <div className="kv-side-ask__composer-tools">
+              <div className="kv-side-ask__model-slot">
+                <ModelSelector
+                  portal
+                  currentProviderId={effectiveProviderId}
+                  currentModel={effectiveModel}
+                  onModelChange={(providerId, model) => {
+                    updateSideAskSession(sessionKey, (prev) => ({ ...prev, providerId, model }))
+                  }}
+                />
+              </div>
+              {conversationId && (
+                <button
+                  type="button"
+                  aria-pressed={session.includeContext}
+                  title={session.includeContext ? t.sideAskContextOnHint : t.sideAskContextOffHint}
+                  onClick={() => updateSideAskSession(sessionKey, (prev) => ({ ...prev, includeContext: !prev.includeContext }))}
+                  className={`kv-side-ask__ctx-btn${session.includeContext ? ' is-active' : ''}`}
+                >
+                  <Link2 size={12} strokeWidth={1.9} aria-hidden="true" />
+                  <span>{t.sideAskContextToggle}</span>
+                </button>
+              )}
+            </div>
+
             {isStreaming ? (
-              <IconButton
-                label={t.sideAskStop}
-                size="sm"
-                shape="circle"
-                variant="default"
+              <button
+                type="button"
+                aria-label={t.sideAskStop}
+                title={t.sideAskStop}
                 onClick={handleStop}
+                className="kv-side-ask__stop-btn"
               >
-                <Square size={11} fill="currentColor" />
-              </IconButton>
+                <Square size={10} fill="currentColor" />
+              </button>
             ) : (
-              <IconButton
-                label={t.sideAskSend}
-                size="sm"
-                shape="circle"
-                variant="default"
+              <button
+                type="button"
+                aria-label={t.sideAskSend}
+                title={t.sideAskSend}
                 disabled={!canSend}
                 onClick={() => void submitQuestion()}
+                className={`chat-composer-send kv-side-ask__send-btn${canSend ? ' is-ready' : ''}`}
               >
-                <ArrowUp size={13} strokeWidth={2.2} />
-              </IconButton>
+                <ArrowUp size={14} strokeWidth={1.9} />
+              </button>
             )}
           </div>
         </div>

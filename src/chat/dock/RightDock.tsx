@@ -44,7 +44,6 @@ const BOT_PILL_TABS = [
   { tab: 'bot_memory' as const, icon: Brain, zh: '记忆', en: 'Memory' },
   { tab: 'bot_chats' as const, icon: MessageSquare, zh: '聊天', en: 'Chats' },
   { tab: 'files' as const, icon: Files, zh: '文件', en: 'Files' },
-  { tab: 'side_ask' as const, icon: MessageCircleQuestion, zh: '旁路', en: 'Ask' },
 ] as const
 
 const BOT_DOCK_ENTRIES = [
@@ -107,6 +106,7 @@ type RightDockProps = {
   revealRequest: DockRevealRequest
   previewRequest: DockPreviewRequest
   sideAskRequest?: DockSideAskRequest
+  onSideAskRequestHandled?: (nonce: number) => void
   sideAskProviderId?: string
   sideAskModel?: string
   conversationTitle?: string
@@ -196,6 +196,7 @@ export const RightDock = memo(function RightDock({
   revealRequest,
   previewRequest,
   sideAskRequest = null,
+  onSideAskRequestHandled,
   sideAskProviderId = '',
   sideAskModel = '',
   subagent,
@@ -291,13 +292,13 @@ export const RightDock = memo(function RightDock({
       for (const tab of ['bot_items', 'bot_memory', 'bot_settings'] as const) {
         if (!next.includes(tab)) next.unshift(tab)
       }
-      // 保持顺序：事项 -> 记忆 -> 设置 在最前
+      // 保持顺序：事项 -> 记忆 -> 设置 在最前；切入 Bot 页面时不默认展示旁路提问
       const botOrder: DockTab[] = ['bot_items', 'bot_memory', 'bot_settings']
-      const rest = next.filter((t) => !botOrder.includes(t))
+      const rest = next.filter((t) => !botOrder.includes(t) && t !== 'side_ask')
       return [...botOrder, ...rest]
     })
     setLauncher(false)
-    if (!activeTab.startsWith('bot_') && activeTab !== 'files' && activeTab !== 'side_ask') {
+    if (!activeTab.startsWith('bot_') && activeTab !== 'files') {
       onToggleTab('bot_items')
     }
   }, [activeTab, botId, onToggleTab])
@@ -306,7 +307,7 @@ export const RightDock = memo(function RightDock({
   const effectiveActiveTab: DockTab =
     !botId && activeTab.startsWith('bot_')
       ? (visibleOpenTabs[visibleOpenTabs.length - 1] ?? 'files')
-      : botId && !activeTab.startsWith('bot_') && activeTab !== 'files' && activeTab !== 'side_ask' && !openTabs.includes(activeTab)
+      : botId && !activeTab.startsWith('bot_') && activeTab !== 'files' && !openTabs.includes(activeTab)
         ? 'bot_items'
         : activeTab
   const showLauncher = !botId && (launcher || visibleOpenTabs.length === 0)
@@ -580,6 +581,8 @@ export const RightDock = memo(function RightDock({
           defaultProviderId={sideAskProviderId}
           defaultModel={sideAskModel}
           request={sideAskRequest}
+          onRequestHandled={onSideAskRequestHandled}
+          onBack={botId ? () => chooseEntry('bot_items') : undefined}
         />
       )}
       {open && shown === 'devices' && <DevicePanel conversationId={conversationId} lang={lang} />}

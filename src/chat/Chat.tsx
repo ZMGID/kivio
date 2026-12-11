@@ -103,6 +103,7 @@ import { isEmptyChatPresentation } from './emptyHero'
 import {
   chatTitlebarMacInsetClass,
   chatTitlebarRowClass,
+  isMac,
   usesNativeTitlebar,
 } from './platform'
 import type {
@@ -1874,14 +1875,24 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         e.preventDefault()
         setSearchOpen((open) => !open)
       }
-      if ((e.key === 'e' || e.key === 'E') && !e.altKey && !e.shiftKey && chatView === 'conversation') {
+      const sideAskMod = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey)
+      if (
+        sideAskMod
+        && (e.key === 'e' || e.key === 'E')
+        && !e.altKey
+        && !e.shiftKey
+        && chatView === 'conversation'
+        && !conversationOccupied
+      ) {
+        const target = e.target as HTMLElement | null
+        if (target?.closest('.xterm')) return
         e.preventDefault()
         requestDockSideAsk({ toggleIfActive: true })
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [chatView, handleNewConversation])
+  }, [chatView, conversationOccupied, handleNewConversation])
 
   const applyAssistantStreamStats = useCallback((updatedConv: Conversation) => {
     const lastAssistant = [...updatedConv.messages]
@@ -3483,6 +3494,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
               revealRequest={dock.reveal}
               previewRequest={dock.preview}
               sideAskRequest={dock.sideAsk}
+              onSideAskRequestHandled={dock.onSideAskRequestHandled}
               sideAskProviderId={activeProviderId}
               sideAskModel={activeModel}
               conversationTitle={currentConversation?.title}

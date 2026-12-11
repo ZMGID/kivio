@@ -84,6 +84,11 @@
   border-radius: 0;
 }
 
+.kv-bot-name-bare-input--compact {
+  font-size: 15.5px;
+  line-height: 24px;
+}
+
 .kv-bot-name-bare-input::placeholder {
   color: var(--text-faint, var(--text-muted));
   font-weight: 600;
@@ -891,16 +896,15 @@ button:hover > .kv-bot-avatar-momo .kv-bot-momo-eyes {
   gap: 4px;
   padding: 1px 7px;
   border-radius: 999px;
-  background: color-mix(in srgb, #f59e0b 14%, transparent);
-  color: #b45309;
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
   font-size: 10.5px;
   font-weight: 500;
   line-height: 16px;
 }
 
 .dark .kv-bot-paused-chip {
-  background: color-mix(in srgb, #f59e0b 20%, transparent);
-  color: #fcd34d;
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
 }
 
 .kv-bot-icon-tile {

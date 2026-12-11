@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ArrowLeft, ArrowUpRight, Check, Copy, FolderOpen, Library, Pause, Save, Sparkles, Trash2 } from 'lucide-react'
-import { api } from '../../api/tauri'
+import { api, isTauriRuntime, type Settings } from '../../api/tauri'
+import { getSettingsCached, peekSettings, subscribeSettings, updateSettingsCached } from '../../api/settingsCache'
 import type { TidyUpFrequency } from '../../api/botContracts'
 import { Button, IconButton } from '../../components/Button'
 import { Select, Toggle } from '../../settings/public/controls'
 import { notifyError } from '../../components/appNoticeStore'
 import type { Lang } from '../../components/i18n'
 import { copyToClipboard } from '../../utils/clipboard'
+import { APPROVAL_POLICY_OPTIONS, DEFAULT_APPROVAL_POLICY } from '../approvalPolicies'
 import { kbListLibraries, onKbIndex, type KnowledgeLibrary } from '../knowledgeBase'
 import { BotAvatarEditor } from './BotAvatar'
 import { BotImSection } from '../../settings/public/im'
@@ -39,6 +41,30 @@ export function BotSettingsPanel({
   const [copiedPath, setCopiedPath] = useState(false)
   const [runningTidyNow, setRunningTidyNow] = useState(false)
   const [libraries, setLibraries] = useState<KnowledgeLibrary[]>([])
+  const [settingsSnapshot, setSettingsSnapshot] = useState<Settings | null>(() => peekSettings())
+  const [approvalPolicy, setApprovalPolicy] = useState<string>(
+    () => peekSettings()?.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY,
+  )
+
+  useEffect(() => {
+    const apply = (settings: Settings) => {
+      setSettingsSnapshot(settings)
+      setApprovalPolicy(settings.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY)
+    }
+    const unsub = subscribeSettings(apply)
+    let cancelled = false
+    if (active && isTauriRuntime()) {
+      void getSettingsCached()
+        .then((settings) => {
+          if (!cancelled) apply(settings)
+        })
+        .catch(() => {})
+    }
+    return () => {
+      cancelled = true
+      unsub()
+    }
+  }, [active])
 
   useEffect(() => {
     if (!active) return
@@ -140,6 +166,43 @@ export function BotSettingsPanel({
 
   const nameChanged = Boolean(nameDraft.trim() && nameDraft.trim() !== bot.name)
 
+  const effectiveRuntime = pendingRuntime ?? bot.runtime
+  const defaultRuntimeKind = settingsSnapshot?.chat?.defaultAgentRuntime?.kind
+  const usesBuiltinRuntime = effectiveRuntime.followDefault
+    ? defaultRuntimeKind !== 'external'
+    : effectiveRuntime.agentRuntime.kind !== 'external'
+
+  const approvalPolicyOptions = APPROVAL_POLICY_OPTIONS.map((option) => ({
+    value: option.value,
+    label: zh
+      ? option.label
+      : option.value === 'always_confirm'
+        ? 'Ask every time'
+        : option.value === 'readonly_auto_sensitive_confirm'
+          ? 'Auto read, ask sensitive'
+          : 'Full access',
+  }))
+
+  const handleApprovalPolicyChange = async (nextPolicy: string) => {
+    setApprovalPolicy(nextPolicy)
+    if (!isTauriRuntime()) return
+    try {
+      await updateSettingsCached((settings) => ({
+        ...settings,
+        chatTools: {
+          ...settings.chatTools,
+          approvalPolicy: nextPolicy,
+        },
+      }))
+    } catch (err) {
+      notifyError(botErrorMessage(err))
+      const latest = peekSettings()
+      if (latest) {
+        setApprovalPolicy(latest.chatTools?.approvalPolicy || DEFAULT_APPROVAL_POLICY)
+      }
+    }
+  }
+
   const mountedKbCount = (bot.knowledgeBaseIds ?? []).filter((id) =>
     libraries.some((item) => item.id === id),
   ).length
@@ -202,7 +265,7 @@ export function BotSettingsPanel({
                       void handleSaveName()
                     }
                   }}
-                  className="kv-bot-name-bare-input !text-[15.5px] !leading-6"
+                  className="kv-bot-name-bare-input kv-bot-name-bare-input--compact"
                 />
                 {nameChanged && (
                   <Button
@@ -243,13 +306,29 @@ export function BotSettingsPanel({
           </div>
           <div className="kv-bot-panel-card space-y-2 p-3">
             <BotRuntimeFields
-              value={pendingRuntime ?? bot.runtime}
+              value={effectiveRuntime}
               onChange={nextRuntime => {
                 void saveBotRuntime(botId, nextRuntime)
                   .then(() => onBotUpdated?.(botId))
                   .catch(err => notifyError(botErrorMessage(err)))
               }}
             />
+            {usesBuiltinRuntime && (
+              <div className="space-y-1.5 border-t border-[color-mix(in_srgb,var(--text)_6%,transparent)] pt-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12px] font-medium text-[var(--text)]">
+                    {zh ? '工具审批策略' : 'Tool Approval Policy'}
+                  </span>
+                  <span className="kv-bot-meta-chip">{zh ? '全局内置' : 'Global built-in'}</span>
+                </div>
+                <Select
+                  ariaLabel={zh ? '工具审批策略' : 'Tool Approval Policy'}
+                  value={approvalPolicy}
+                  onChange={(val) => void handleApprovalPolicyChange(val)}
+                  options={approvalPolicyOptions}
+                />
+              </div>
+            )}
             <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
               {zh
                 ? '切换后同步至主对话与子话题，记忆、技能与事项原样保留。'

@@ -74,6 +74,7 @@ export function useRightDock({
   const [reveal, setReveal] = useState<DockRevealRequest>(null)
   const [preview, setPreview] = useState<DockPreviewRequest>(null)
   const [sideAsk, setSideAsk] = useState<DockSideAskRequest>(null)
+  const sideAskNonceRef = useRef(0)
   const openRef = useRef(open)
   openRef.current = open
   const tabRef = useRef(tab)
@@ -103,6 +104,10 @@ export function useRightDock({
   // 按请求对象身份确认，避免旧请求的确认清除更新的请求。
   const onOpenTabRequestHandled = useCallback((request: DockOpenTabRequest) => {
     setOpenTabRequest((current) => current === request ? null : current)
+  }, [])
+
+  const onSideAskRequestHandled = useCallback((nonce: number) => {
+    setSideAsk((current) => (current?.nonce === nonce ? null : current))
   }, [])
 
   const toggle = useCallback(() => {
@@ -155,6 +160,7 @@ export function useRightDock({
     let pending: (() => void) | undefined
     setPreview(null)
     setReveal(null)
+    setSideAsk(null)
     if (resolving) {
       void dockApi.resolveCwd(conversationId, projectId).catch(() => '').then((resolved) => {
         if (!active) return
@@ -210,11 +216,13 @@ export function useRightDock({
       return
     }
     showTab('side_ask')
-    setSideAsk((prev) => ({
+    sideAskNonceRef.current += 1
+    const nextNonce = sideAskNonceRef.current
+    setSideAsk({
       quote: payload.quote,
       sourceMessageId: payload.sourceMessageId,
-      nonce: (prev?.nonce ?? 0) + 1,
-    }))
+      nonce: nextNonce,
+    })
   }), [close, showTab])
 
   /** 文件树「插入 @ 引用」：经 composerInsert 文本信道注入输入框正文。 */
@@ -236,6 +244,7 @@ export function useRightDock({
     reveal,
     preview,
     sideAsk,
+    onSideAskRequestHandled,
     toggle,
     close,
     openGit,

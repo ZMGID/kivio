@@ -570,7 +570,11 @@ const ConnectedChatHeadingOutline = memo(function ConnectedChatHeadingOutline({
 }) {
   const snap = useSyncExternalStore(store.subscribeOutline, store.getOutlineSnapshot)
   useLayoutEffect(() => {
-    listRootRef.current?.classList.toggle('has-heading-navigator', snap.hasHeadingNavigator)
+    const el = listRootRef.current
+    if (!el) return
+    if (snap.hasHeadingNavigator) el.setAttribute('data-has-heading-navigator', 'true')
+    else el.removeAttribute('data-has-heading-navigator')
+    return () => { el.removeAttribute('data-has-heading-navigator') }
   }, [listRootRef, snap.hasHeadingNavigator])
   if (!snap.activeOutlineOwnerId || snap.activeOutlineItems.length < 2) return null
   return (
@@ -852,33 +856,38 @@ function selectLiveStreamEdges(snapshot: ConversationStreamSnapshot): LiveStream
     const prev = cachedLiveEdgeSegments
     if (prev && prev.segments === segs) {
       hasSegmentSubagent = prev.hasSubagent
-    } else if (
-      prev
-      && segs.length >= 2
-      && segs.length === prev.segments.length
-      && segs[0] === prev.segments[0]
-      && segs[segs.length - 2] === prev.segments[segs.length - 2]
-    ) {
-      const prefixHasSubagent = prev.prefixHasSubagent
-      hasSegmentSubagent = prefixHasSubagent || isSubagentTimelineSegment(segs[segs.length - 1])
-      cachedLiveEdgeSegments = {
-        segments: segs,
-        prefixHasSubagent,
-        hasSubagent: hasSegmentSubagent,
-      }
     } else {
-      let prefixHasSubagent = false
-      for (let i = 0; i < segs.length - 1; i++) {
-        if (isSubagentTimelineSegment(segs[i])) {
-          prefixHasSubagent = true
-          break
+      let prefixMatches = Boolean(prev && segs.length >= 2 && segs.length === prev.segments.length)
+      if (prefixMatches && prev) {
+        for (let i = 0; i < segs.length - 1; i++) {
+          if (segs[i] !== prev.segments[i]) {
+            prefixMatches = false
+            break
+          }
         }
       }
-      hasSegmentSubagent = prefixHasSubagent || (segs.length > 0 && isSubagentTimelineSegment(segs[segs.length - 1]))
-      cachedLiveEdgeSegments = {
-        segments: segs,
-        prefixHasSubagent,
-        hasSubagent: hasSegmentSubagent,
+      if (prefixMatches && prev) {
+        const prefixHasSubagent = prev.prefixHasSubagent
+        hasSegmentSubagent = prefixHasSubagent || isSubagentTimelineSegment(segs[segs.length - 1])
+        cachedLiveEdgeSegments = {
+          segments: segs,
+          prefixHasSubagent,
+          hasSubagent: hasSegmentSubagent,
+        }
+      } else {
+        let prefixHasSubagent = false
+        for (let i = 0; i < segs.length - 1; i++) {
+          if (isSubagentTimelineSegment(segs[i])) {
+            prefixHasSubagent = true
+            break
+          }
+        }
+        hasSegmentSubagent = prefixHasSubagent || (segs.length > 0 && isSubagentTimelineSegment(segs[segs.length - 1]))
+        cachedLiveEdgeSegments = {
+          segments: segs,
+          prefixHasSubagent,
+          hasSubagent: hasSegmentSubagent,
+        }
       }
     }
   }

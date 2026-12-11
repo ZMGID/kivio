@@ -1,6 +1,6 @@
 import type { ExternalModelChange } from './externalModelEffort'
 import { memo, useContext } from 'react'
-import { ExternalLink } from 'lucide-react'
+import { Bot, ExternalLink } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { i18n, type Lang } from '../components/i18n'
 import { AgentModelPicker } from './AgentModelPicker'
@@ -22,7 +22,7 @@ export interface ConversationTitlebarControlsProps {
   readOnly?: boolean
   activeAgentRuntime: AgentRuntimeConfig
   externalAgent?: DetectedExternalAgent
-  conversation: (CliAccountConversation & Partial<Pick<Conversation, 'messages' | 'bot_id' | 'botId'>>) | null
+  conversation: (CliAccountConversation & Partial<Pick<Conversation, 'title' | 'messages' | 'bot_id' | 'botId'>>) | null
   draftProjectId?: string | null
   /** 有消息、或主窗已被弹出占住：锁死 kind / agent。 */
   runtimeLocked: boolean
@@ -102,12 +102,13 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
   const bot = resolveBotByRef(bots, { id: botId, homeConversationId: conversationId })
   const isBotConversation = Boolean(botId || bot)
   const zh = uiLang === 'zh'
+  const fallbackBotLabel = conversation?.title?.trim() || (zh ? '数字员工' : 'Bot')
   const showWorkspace = !usesChatRuntime
   return (
     <fieldset className="contents" disabled={readOnly}>
       <div key={conversationId} className="flex min-w-0 items-center gap-1">
         {isBotConversation ? (
-          bot && (
+          bot ? (
             showDockTab ? (
               <button
                 type="button"
@@ -151,6 +152,18 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
                 )}
               </div>
             )
+          ) : (
+            <div
+              data-bot-titlebar-pill
+              className="inline-flex h-8 min-w-0 max-w-full shrink items-center gap-2 px-2 text-[var(--text-muted)]"
+              data-tauri-drag-region="false"
+              title={fallbackBotLabel}
+            >
+              <Bot size={16} strokeWidth={1.75} className="shrink-0" aria-hidden="true" />
+              <span className="max-w-[200px] truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--text)]">
+                {fallbackBotLabel}
+              </span>
+            </div>
           )
         ) : (
           <>

@@ -101,9 +101,9 @@ describe('HTML 预览挂载时机', () => {
     post(300, iframe.contentWindow)
     expect(iframe.style.height).toBe('300px')
     post(99_999, iframe.contentWindow)
-    expect(iframe.style.height).toBe('2000px')
+    expect(iframe.style.height).toBe('20000px')
     post(50, window)
-    expect(iframe.style.height).toBe('2000px')
+    expect(iframe.style.height).toBe('20000px')
   })
 
   it('首个高度到达前保持 pending，到达后清除', async () => {

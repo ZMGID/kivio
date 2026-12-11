@@ -170,15 +170,18 @@ describe('ConversationTitlebarControls', () => {
   })
 
   it('never flashes model or permission pickers while a Bot conversation snapshot is still loading', () => {
-    const { queryByTestId } = render(
+    const { container, queryByTestId } = render(
       <ConversationTitlebarControls
         {...base}
-        conversation={{ id: 'conv_topic', bot_id: 'bot_loading' }}
+        conversation={{ id: 'conv_topic', bot_id: 'bot_loading', title: '临时话题' }}
         activeAgentRuntime={{ kind: 'builtin' }}
         usesExternalRuntime={false}
       />,
     )
     expect(queryByTestId('agent-model-picker')).toBeNull()
     expect(queryByTestId('permission')).toBeNull()
+    const fallbackPill = container.querySelector('[data-bot-titlebar-pill]')
+    expect(fallbackPill).toBeTruthy()
+    expect(fallbackPill?.textContent).toContain('临时话题')
   })
 })

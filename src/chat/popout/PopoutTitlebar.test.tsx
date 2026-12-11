@@ -192,4 +192,41 @@ describe('PopoutTitlebar', () => {
     expect(container.querySelector('[data-bot-titlebar-pill]')?.textContent).toContain('小D')
     expect(container.querySelector('[data-popout-title]')?.textContent).toBe('合同排版需求')
   })
+
+  it('renders a graceful fallback Bot pill when a Bot conversation snapshot has not loaded yet', () => {
+    const { container } = render(
+      <LangContext.Provider value="zh">
+        <PopoutTitlebar
+          conversation={{
+            id: 'conv_missing_bot',
+            bot_id: 'bot_missing',
+            revision: 1,
+            title: '历史任务',
+            provider_id: 'p',
+            model: 'm',
+            messages: [],
+            created_at: 0,
+            updated_at: 0,
+          }}
+          runtime={runtime}
+          usesExternalRuntime={false}
+          approvalPolicy="readonly_auto_sensitive_confirm"
+          onRuntimeChange={() => {}}
+          onModelChange={() => {}}
+          onExternalModelChange={() => {}}
+          onThinkingLevelChange={() => {}}
+          onApprovalPolicyChange={() => {}}
+          onSandboxChange={() => {}}
+          busy={false}
+          workdir="/tmp/bots/missing"
+          projectName={null}
+          lang="zh"
+        />
+      </LangContext.Provider>,
+    )
+    expect(container.querySelector('[data-testid="runtime-picker"]')).toBeNull()
+    expect(container.querySelector('[data-testid="permission-picker"]')).toBeNull()
+    expect(container.querySelector('[data-bot-titlebar-pill]')?.textContent).toContain('数字员工')
+    expect(container.querySelector('[data-popout-title]')?.textContent).toBe('历史任务')
+  })
 })
