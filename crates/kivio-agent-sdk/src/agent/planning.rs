@@ -267,6 +267,11 @@ pub(crate) async fn planning_step(
                     if !state.planning_empty_retried {
                         state.planning_empty_retried = true;
                         eprintln!("Chat tools planning returned an empty response; retrying once");
+                        tokio::select! {
+                            biased;
+                            _ = host.control.wait_inactive() => {}
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                        }
                         return Ok(PlanningStepOutcome::RetryEmptyResponse);
                     }
                     break Err(empty_assistant_response_diagnostic_error(

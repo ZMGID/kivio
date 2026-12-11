@@ -154,9 +154,21 @@ fn estimate_model_message_tokens(message: &ModelMessage) -> usize {
                     .sum(),
             ),
             MessagePart::ChatReasoning {
-                blocks, details, ..
+                blocks,
+                details,
+                reasoning_opaque,
+                extra_content,
+                tool_call_extras,
+                ..
             } => Some(estimate_tokens(
-                &serde_json::to_string(&(blocks, details)).unwrap_or_default(),
+                &serde_json::to_string(&(
+                    blocks,
+                    details,
+                    reasoning_opaque,
+                    extra_content,
+                    tool_call_extras,
+                ))
+                .unwrap_or_default(),
             )),
             _ => None,
         })

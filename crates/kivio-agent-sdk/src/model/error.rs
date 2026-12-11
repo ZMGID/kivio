@@ -101,6 +101,10 @@ impl ModelError {
         let lower = provider_signal(&error.message, code).to_ascii_lowercase();
         error.retryable_stream = !is_permanent_provider_error(&lower)
             && (is_missing_stream_terminal_error(&lower)
+                || matches!(
+                    code.map(str::to_ascii_lowercase).as_deref(),
+                    Some("error" | "malformed_response" | "malformed_function_call")
+                )
                 || [
                     "server_is_overloaded",
                     "overloaded_error",
@@ -121,6 +125,8 @@ impl ModelError {
                     "upstream request failed",
                     "upstream_stream_read_error",
                     "network_error",
+                    "malformed_response",
+                    "returned an empty response",
                     "stream was interrupted",
                     "stream disconnected before completion",
                     "resource_exhausted",

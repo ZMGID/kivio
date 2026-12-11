@@ -175,6 +175,14 @@ pub enum MessagePart {
         blocks: Vec<Value>,
         #[serde(default)]
         details: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_field: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_opaque: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_content: Option<Value>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        tool_call_extras: std::collections::BTreeMap<String, Value>,
         source_model: Option<String>,
         source_provider_id: Option<String>,
     },
@@ -1007,6 +1015,10 @@ pub(crate) fn openai_messages_with_provider(
                 if let MessagePart::ChatReasoning {
                     blocks,
                     details,
+                    reasoning_field,
+                    reasoning_opaque,
+                    extra_content,
+                    tool_call_extras,
                     source_model,
                     source_provider_id,
                 } = part
@@ -1021,6 +1033,51 @@ pub(crate) fn openai_messages_with_provider(
                             {
                                 if !data.is_empty() {
                                     assistant[field] = Value::Array(data.clone());
+                                }
+                            }
+                            if !details.is_empty() {
+                                if let Some(obj) = assistant.as_object_mut() {
+                                    obj.remove("reasoning_content");
+                                }
+                            } else if let Some(field) = reasoning_field
+                                .as_deref()
+                                .filter(|field| *field != "reasoning_content")
+                            {
+                                if let Some(obj) = assistant.as_object_mut() {
+                                    if let Some(value) = obj.remove("reasoning_content") {
+                                        obj.insert(field.to_string(), value);
+                                    }
+                                }
+                            }
+                            if let Some(opaque) =
+                                reasoning_opaque.as_deref().filter(|s| !s.is_empty())
+                            {
+                                assistant["reasoning_opaque"] = Value::String(opaque.to_string());
+                            }
+                            if let Some(extra) = extra_content.as_ref().filter(|v| v.is_object()) {
+                                assistant["extra_content"] = extra.clone();
+                            }
+                            if !tool_call_extras.is_empty() {
+                                if let Some(calls) = assistant
+                                    .get_mut("tool_calls")
+                                    .and_then(Value::as_array_mut)
+                                {
+                                    for call in calls {
+                                        let Some(id) = call.get("id").and_then(Value::as_str)
+                                        else {
+                                            continue;
+                                        };
+                                        let Some(extras) =
+                                            tool_call_extras.get(id).and_then(Value::as_object)
+                                        else {
+                                            continue;
+                                        };
+                                        if let Some(call_obj) = call.as_object_mut() {
+                                            for (k, v) in extras {
+                                                call_obj.insert(k.clone(), v.clone());
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

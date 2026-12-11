@@ -3470,6 +3470,46 @@ async fn run_loop_empty_planning_response_fails_without_executing_tools() {
     assert!(host.recorded_persists().is_empty());
 }
 
+#[tokio::test]
+async fn run_loop_thought_only_empty_planning_recovers_via_tool_free_synthesis() {
+    let thought_only_empty = || {
+        MockResponse::Sse(vec![
+            serde_json::json!({
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 135, "completion_tokens": 155, "total_tokens": 290}
+            })
+            .to_string(),
+            "[DONE]".into(),
+        ])
+    };
+    let server = MockModelServer::start(vec![
+        MockResponse::Sse(planning_tool_call_sse_events()),
+        thought_only_empty(),
+        thought_only_empty(),
+        final_answer_sse("基于已读取的文件内容，入口结构正常。"),
+    ]);
+    let state = test_app_state();
+    let config = test_run_config(&state, &server.base_url);
+    let host = Arc::new(TestHost::default());
+    let executor = Arc::new(RecordingExecutor::default());
+
+    let result = run_agent_loop(config, &host, &executor).await.expect(
+        "thought-only empty planning after tool calls should recover via tool-free synthesis",
+    );
+
+    assert_eq!(result.content, "基于已读取的文件内容，入口结构正常。");
+    assert!(
+        result.degraded.is_none(),
+        "successful tool-free synthesis recovery must not show an empty_response error card"
+    );
+    assert_eq!(result.tool_records.len(), 1);
+    let bodies = server.captured_bodies();
+    assert_eq!(bodies.len(), 4);
+    let synthesis_body: Value = serde_json::from_str(&bodies[3]).unwrap();
+    assert_eq!(synthesis_body["tool_choice"], "none");
+    assert!(synthesis_body.get("tools").is_none());
+}
+
 /// 内置循环的原生 follow-up：终答时信箱有下一轮消息 ⇒ 吸收终答、注入 `user_follow_up`
 /// 卡、同一 run 续跑。不是 `user_steer`（那会在轮首打断工具循环）。
 #[tokio::test]

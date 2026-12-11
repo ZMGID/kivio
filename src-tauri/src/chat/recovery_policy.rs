@@ -61,9 +61,25 @@ impl RecoveryPolicy {
         {
             kind = FailureKind::ContextOverflow;
         }
+        // Thought-only empty STOP during tool planning (output_tokens > 0 with 0 text and 0
+        // tool calls, typical when a Gemini proxy loses thought_signature or stalls under tool
+        // schema sampling): try one tool-free synthesis pass over gathered tool outputs before
+        // giving up with the empty_response card.
+        let thought_only_planning_empty = kind == FailureKind::Empty
+            && !run.tool_records.is_empty()
+            && error.message.starts_with("Chat tools planning ")
+            && run
+                .last_step_usage
+                .and_then(|usage| usage.output_tokens)
+                .is_some_and(|tokens| tokens > 0);
         self.pending = None;
         self.degraded = None;
-        match decide(kind, !run.tool_records.is_empty(), false, false) {
+        let action = if thought_only_planning_empty {
+            RecoveryAction::Remediate
+        } else {
+            decide(kind, !run.tool_records.is_empty(), false, false)
+        };
+        match action {
             RecoveryAction::Surface => RecoveryDecision::Surface,
             RecoveryAction::DegradeToGathered => {
                 RecoveryDecision::Complete(self.degrade(kind, Some(&error.message)))
@@ -872,6 +888,60 @@ mod tests {
             ModelErrorKind::TruncationRecoveryFailed,
         ));
         assert_eq!(card.kind, "output_truncated");
+    }
+
+    #[test]
+    fn thought_only_empty_planning_remediates_once_while_zero_token_empty_degrades() {
+        let history = vec![RuntimeMessage::text(ModelRole::User, "inspect Shell.tsx")];
+        let records = vec![rec(
+            "read",
+            AgentToolStatus::Success,
+            Some("export function Shell() {}"),
+        )];
+        let planning_err = ModelError::with_kind(
+            "Chat tools planning returned an empty assistant response (finish_reason=Stop, text_chars=0, reasoning_chars=0, tool_calls=0, tool_drafts=0, input_tokens=13, output_tokens=155)",
+            ModelErrorKind::EmptyResponse,
+        );
+        let thought_usage = crate::chat::model::ModelUsage {
+            input_tokens: Some(13),
+            output_tokens: Some(155),
+            ..Default::default()
+        };
+
+        let mut p1 = policy();
+        let decision = p1.recover(
+            RecoverySnapshot {
+                history: &history,
+                tool_records: &records,
+                last_step_usage: Some(&thought_usage),
+            },
+            &planning_err,
+        );
+        assert!(matches!(
+            decision,
+            RecoveryDecision::Retry(RecoveryInput::Reduced(_))
+        ));
+        assert!(p1.take_degraded().is_none());
+
+        // Zero-token empty response still degrades directly without another model call.
+        let zero_usage = crate::chat::model::ModelUsage {
+            input_tokens: Some(13),
+            output_tokens: Some(0),
+            ..Default::default()
+        };
+        let mut p2 = policy();
+        assert!(matches!(
+            p2.recover(
+                RecoverySnapshot {
+                    history: &history,
+                    tool_records: &records,
+                    last_step_usage: Some(&zero_usage),
+                },
+                &planning_err,
+            ),
+            RecoveryDecision::Complete(_)
+        ));
+        assert_eq!(p2.take_degraded().unwrap().kind, "empty_response");
     }
 }
 

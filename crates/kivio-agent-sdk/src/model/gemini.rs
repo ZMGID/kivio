@@ -482,7 +482,10 @@ pub async fn decode_gemini_stream(
                     break 'stream;
                 }
             }
-            if usage_deadline.is_some() {
+            if usage_deadline.is_some()
+                && (!full.is_empty() || !tool_calls.is_empty() || !images.is_empty())
+                && gemini_finish_reason_str(&value).is_none()
+            {
                 continue;
             }
             if let Some(error) = gemini_terminal_error(&value) {
@@ -1317,6 +1320,15 @@ fn gemini_terminal_error(value: &Value) -> Option<ModelError> {
     } else {
         super::ModelErrorKind::Other
     };
+    if matches!(
+        reason.to_ascii_uppercase().as_str(),
+        "MALFORMED_RESPONSE" | "MALFORMED_FUNCTION_CALL"
+    ) {
+        return Some(ModelError::from_provider_stream(
+            Some(reason),
+            format!("Gemini generation stopped: {reason}"),
+        ));
+    }
     let mut error = ModelError::with_kind(format!("Gemini generation stopped: {reason}"), kind);
     error.provider_code = Some(reason.to_string());
     Some(error)

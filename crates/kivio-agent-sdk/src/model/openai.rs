@@ -618,6 +618,7 @@ pub async fn decode_chat_stream(
     let mut reasoning_full = String::new();
     let mut tool_partials: Vec<PartialToolCall> = Vec::new();
     let mut finish_reason = None;
+    let mut native_finish_reason: Option<String> = None;
     let mut usage: Option<ModelUsage> = None;
     let mut last_reasoning_summary_index: Option<u64> = None;
     let mut thinking = ChatReasoning::default();
@@ -674,7 +675,13 @@ pub async fn decode_chat_stream(
                     })?;
                 }
             }
-            if finish_reason.is_some() {
+            if let Some(native) = openai_native_finish_reason(&value) {
+                native_finish_reason = Some(native.to_string());
+            }
+            if finish_reason.is_some()
+                && (!full.is_empty() || !tool_partials.is_empty() || !images.is_empty())
+                && openai_stream_finish_reason(&value).is_none()
+            {
                 continue;
             }
             if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
@@ -723,7 +730,19 @@ pub async fn decode_chat_stream(
         error.partial_text = non_empty(std::mem::take(&mut full));
         error
     })?;
-    let tool_calls = finish_tool_call_partials(&mut tool_partials, sink)?;
+    let tool_calls = finish_tool_call_partials_with_extras(
+        &mut tool_partials,
+        &mut thinking.tool_call_extras,
+        sink,
+    )?;
+    check_empty_malformed_stop(
+        &reason,
+        native_finish_reason.as_deref(),
+        &full,
+        &tool_calls,
+        &images,
+        label,
+    )?;
     sink.emit(StreamPart::Finish {
         reason: reason.clone(),
         full: full.clone(),
@@ -742,7 +761,7 @@ pub async fn decode_chat_stream(
         billing_usage: None,
     };
 
-    preserve_thinking_blocks(&mut output, thinking.blocks, thinking.details);
+    preserve_chat_replay_data(&mut output, thinking);
     Ok(output)
 }
 
@@ -779,6 +798,16 @@ pub fn output_from_chat_completion(
         .get("images")
         .map(generated_images_from_openai_images)
         .unwrap_or_default();
+    check_empty_malformed_stop(
+        &finish_reason,
+        choice["native_finish_reason"]
+            .as_str()
+            .filter(|s| !s.is_empty()),
+        &text,
+        &tool_calls,
+        &images,
+        label,
+    )?;
 
     let mut output = GenerateOutput {
         text,
@@ -793,19 +822,37 @@ pub fn output_from_chat_completion(
         canonical_message: None,
         billing_usage: None,
     };
-    preserve_thinking_blocks(
+    let details = message
+        .get("reasoning_details")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let reasoning_field = if details.is_empty() && thinking_blocks(message).is_none() {
+        non_default_reasoning_field_name(message)
+    } else {
+        None
+    };
+    let tool_call_extras = extract_buffered_tool_call_extras(message, &output.tool_calls);
+    preserve_chat_replay_data(
         &mut output,
-        thinking_blocks(message)
-            .unwrap_or_default()
-            .iter()
-            .filter(|block| valid_thinking_block(block))
-            .cloned()
-            .collect(),
-        message
-            .get("reasoning_details")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
+        ChatReasoning {
+            blocks: thinking_blocks(message)
+                .unwrap_or_default()
+                .iter()
+                .filter(|block| valid_thinking_block(block))
+                .cloned()
+                .collect(),
+            details,
+            reasoning_field,
+            reasoning_opaque: message
+                .get("reasoning_opaque")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            extra_content: non_empty_json_object(message.get("extra_content")),
+            tool_call_extras,
+            active: None,
+        },
     );
     Ok(output)
 }
@@ -827,12 +874,8 @@ pub fn bind_output_provenance(output: &mut GenerateOutput, model: &str, provider
     }
 }
 
-fn preserve_thinking_blocks(
-    output: &mut GenerateOutput,
-    mut blocks: Vec<Value>,
-    details: Vec<Value>,
-) {
-    blocks.retain_mut(|block| {
+fn preserve_chat_replay_data(output: &mut GenerateOutput, mut replay: ChatReasoning) {
+    replay.blocks.retain_mut(|block| {
         if block["type"] != "thinking" {
             return true;
         }
@@ -848,15 +891,28 @@ fn preserve_thinking_blocks(
         }
         block["thinking"].is_string()
     });
-    if blocks.is_empty() && details.is_empty() {
+    if !replay.details.is_empty() || !replay.blocks.is_empty() {
+        replay.reasoning_field = None;
+    }
+    if replay.blocks.is_empty()
+        && replay.details.is_empty()
+        && replay.reasoning_field.is_none()
+        && replay.reasoning_opaque.is_none()
+        && replay.extra_content.is_none()
+        && replay.tool_call_extras.is_empty()
+    {
         return;
     }
     let mut message = output.replay_message();
     message.content.insert(
         0,
         super::MessagePart::ChatReasoning {
-            blocks,
-            details,
+            blocks: replay.blocks,
+            details: replay.details,
+            reasoning_field: replay.reasoning_field,
+            reasoning_opaque: replay.reasoning_opaque,
+            extra_content: replay.extra_content,
+            tool_call_extras: replay.tool_call_extras,
             source_model: None,
             source_provider_id: None,
         },
@@ -884,6 +940,10 @@ fn valid_thinking_block(block: &Value) -> bool {
 struct ChatReasoning {
     blocks: Vec<Value>,
     details: Vec<Value>,
+    reasoning_field: Option<String>,
+    reasoning_opaque: Option<String>,
+    extra_content: Option<Value>,
+    tool_call_extras: std::collections::BTreeMap<String, Value>,
     active: Option<usize>,
 }
 
@@ -892,14 +952,34 @@ impl ChatReasoning {
         let Some(choice) = value.get("choices").and_then(|choices| choices.get(0)) else {
             return;
         };
-        if let Some(snapshot) = choice
-            .get("message")
-            .and_then(|m| m.get("reasoning_details"))
-            .and_then(Value::as_array)
-        {
-            self.details = snapshot.clone();
+        if let Some(message) = choice.get("message") {
+            if let Some(snapshot) = message.get("reasoning_details").and_then(Value::as_array) {
+                self.details = snapshot.clone();
+            }
+            if self.reasoning_field.is_none() {
+                self.reasoning_field = non_default_reasoning_field_name(message);
+            }
+            if let Some(opaque) = message
+                .get("reasoning_opaque")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.reasoning_opaque = Some(opaque.to_string());
+            }
+            merge_json_object(&mut self.extra_content, message.get("extra_content"));
         }
         if let Some(delta) = choice.get("delta") {
+            if self.reasoning_field.is_none() {
+                self.reasoning_field = non_default_reasoning_field_name(delta);
+            }
+            if let Some(opaque) = delta
+                .get("reasoning_opaque")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.reasoning_opaque = Some(opaque.to_string());
+            }
+            merge_json_object(&mut self.extra_content, delta.get("extra_content"));
             for detail in delta
                 .get("reasoning_details")
                 .and_then(Value::as_array)
@@ -936,12 +1016,27 @@ impl ChatReasoning {
                                 previous[key].as_str().unwrap_or_default(),
                                 value.as_str().unwrap()
                             ));
-                        } else if previous.get(key).is_none_or(Value::is_null) {
+                        } else if previous
+                            .get(key)
+                            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(str::is_empty))
+                            && !value.is_null()
+                            && !value.as_str().is_some_and(str::is_empty)
+                        {
                             previous[key] = value.clone();
                         }
                     }
                 } else {
-                    self.details.push(detail.clone());
+                    let mut normalized = detail.clone();
+                    if normalized["type"] == "reasoning.text"
+                        && normalized.get("text").is_none_or(Value::is_null)
+                        && normalized
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                    {
+                        normalized["text"] = Value::String(String::new());
+                    }
+                    self.details.push(normalized);
                 }
             }
             for block in thinking_blocks(delta)
@@ -1368,6 +1463,8 @@ struct PartialToolCall {
     id: Option<String>,
     name: Option<String>,
     arguments_raw: String,
+    extra_content: Option<Value>,
+    thought_signature: Option<Value>,
     started: bool,
 }
 
@@ -1422,6 +1519,10 @@ fn handle_openai_stream_tool_calls(
         {
             partial.name = Some(name.to_string());
         }
+        merge_json_object(&mut partial.extra_content, call.get("extra_content"));
+        if let Some(sig) = extract_tool_call_thought_signature(call) {
+            partial.thought_signature = Some(sig);
+        }
         let mut started_now = false;
         if !partial.started {
             if let (Some(id), Some(name)) = (partial.id.as_deref(), partial.name.as_deref()) {
@@ -1468,8 +1569,18 @@ fn handle_openai_stream_tool_calls(
     Ok(())
 }
 
+#[cfg(test)]
 fn finish_tool_call_partials(
     partials: &mut Vec<PartialToolCall>,
+    sink: &mut (dyn StreamSink + Send),
+) -> Result<Vec<PendingToolCall>, ModelError> {
+    let mut unused = std::collections::BTreeMap::new();
+    finish_tool_call_partials_with_extras(partials, &mut unused, sink)
+}
+
+fn finish_tool_call_partials_with_extras(
+    partials: &mut Vec<PartialToolCall>,
+    tool_call_extras: &mut std::collections::BTreeMap<String, Value>,
     sink: &mut (dyn StreamSink + Send),
 ) -> Result<Vec<PendingToolCall>, ModelError> {
     let mut calls = Vec::new();
@@ -1499,6 +1610,11 @@ fn finish_tool_call_partials(
                 })?;
             }
         }
+        if let Some(extras) =
+            build_tool_call_extra_entry(partial.extra_content, partial.thought_signature)
+        {
+            tool_call_extras.insert(id.clone(), extras);
+        }
         let (arguments, arguments_parse_error) = super::parse_tool_arguments(&raw);
         let call = PendingToolCall {
             id,
@@ -1512,6 +1628,153 @@ fn finish_tool_call_partials(
         calls.push(call);
     }
     Ok(calls)
+}
+
+fn non_default_reasoning_field_name(value: &Value) -> Option<String> {
+    for field in ["reasoning_content", "reasoning", "reasoning_text"] {
+        if value
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+        {
+            return (field != "reasoning_content").then(|| field.to_string());
+        }
+    }
+    None
+}
+
+fn non_empty_json_object(value: Option<&Value>) -> Option<Value> {
+    let map = value?.as_object()?;
+    let mut cleaned = serde_json::Map::new();
+    for (k, v) in map {
+        if v.is_null() || v.as_str().is_some_and(str::is_empty) {
+            continue;
+        }
+        if v.is_object() {
+            if let Some(nested) = non_empty_json_object(Some(v)) {
+                cleaned.insert(k.clone(), nested);
+            }
+        } else {
+            cleaned.insert(k.clone(), v.clone());
+        }
+    }
+    (!cleaned.is_empty()).then_some(Value::Object(cleaned))
+}
+
+fn merge_json_object(target: &mut Option<Value>, incoming: Option<&Value>) {
+    let Some(incoming) = non_empty_json_object(incoming) else {
+        return;
+    };
+    let Some(existing) = target.as_mut().and_then(Value::as_object_mut) else {
+        *target = Some(incoming);
+        return;
+    };
+    merge_json_maps(existing, incoming.as_object().unwrap());
+}
+
+fn merge_json_maps(
+    target: &mut serde_json::Map<String, Value>,
+    incoming: &serde_json::Map<String, Value>,
+) {
+    for (k, v) in incoming {
+        match (target.get_mut(k), v) {
+            (Some(Value::Object(existing_child)), Value::Object(incoming_child)) => {
+                merge_json_maps(existing_child, incoming_child);
+            }
+            _ => {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+fn extract_tool_call_thought_signature(call: &Value) -> Option<Value> {
+    call.get("thought_signature")
+        .or_else(|| {
+            call.get("function")
+                .and_then(|f| f.get("thought_signature"))
+        })
+        .filter(|v| {
+            v.as_str().is_some_and(|s| !s.is_empty())
+                || v.as_object().is_some_and(|m| !m.is_empty())
+        })
+        .cloned()
+}
+
+fn build_tool_call_extra_entry(
+    extra_content: Option<Value>,
+    thought_signature: Option<Value>,
+) -> Option<Value> {
+    let mut map = serde_json::Map::new();
+    if let Some(extra) = extra_content {
+        map.insert("extra_content".into(), extra);
+    }
+    if let Some(sig) = thought_signature {
+        map.insert("thought_signature".into(), sig);
+    }
+    (!map.is_empty()).then_some(Value::Object(map))
+}
+
+fn extract_buffered_tool_call_extras(
+    message: &Value,
+    parsed_calls: &[PendingToolCall],
+) -> std::collections::BTreeMap<String, Value> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(raw_calls) = message.get("tool_calls").and_then(Value::as_array) else {
+        return out;
+    };
+    let valid_raw = raw_calls.iter().filter(|call| {
+        call.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .is_some()
+    });
+    for (raw_call, parsed) in valid_raw.zip(parsed_calls.iter()) {
+        if let Some(entry) = build_tool_call_extra_entry(
+            non_empty_json_object(raw_call.get("extra_content")),
+            extract_tool_call_thought_signature(raw_call),
+        ) {
+            out.insert(parsed.id.clone(), entry);
+        }
+    }
+    out
+}
+
+fn openai_native_finish_reason(value: &Value) -> Option<&str> {
+    value
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .and_then(|choice| choice.get("native_finish_reason"))
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
+}
+
+fn check_empty_malformed_stop(
+    reason: &FinishReason,
+    native_reason: Option<&str>,
+    text: &str,
+    tool_calls: &[PendingToolCall],
+    images: &[GeneratedImageData],
+    label: &str,
+) -> Result<(), ModelError> {
+    let Some(native) = native_reason else {
+        return Ok(());
+    };
+    if reason.kind == super::FinishKind::Stop
+        && text.trim().is_empty()
+        && tool_calls.is_empty()
+        && images.is_empty()
+        && matches!(
+            native.to_ascii_lowercase().as_str(),
+            "malformed_response" | "malformed_function_call"
+        )
+    {
+        return Err(ModelError::from_provider_stream(
+            Some(native),
+            format!("{label} returned an empty response (native_finish_reason: {native})"),
+        ));
+    }
+    Ok(())
 }
 
 /// 从 OpenRouter 风格的 `images` 数组解析出模型生成的图片（协议无关形态）。

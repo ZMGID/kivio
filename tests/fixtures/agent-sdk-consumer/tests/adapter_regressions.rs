@@ -1104,3 +1104,253 @@ async fn responses_failed_and_cancelled_never_emit_success() {
             .any(|part| matches!(part, StreamPart::Finish { .. })));
     }
 }
+
+#[tokio::test]
+async fn chat_replays_gemini_tool_extra_content_and_reasoning_fields_only_to_source() {
+    use kivio_agent_sdk::model::{
+        model_messages_from_openai_messages,
+        openai::{OpenAiChatConfig, OpenAiChatProvider},
+        openai_messages_from_model_messages,
+    };
+
+    let expected_details = json!([
+        {"type":"reasoning.text","index":0,"id":"r0","text":"Inspecting files","signature":"sig-detail"},
+        {"type":"reasoning.text","index":1,"text":"","signature":"sig-only"}
+    ]);
+    let buffered = json!({"choices":[{
+        "message":{
+            "role":"assistant",
+            "content":null,
+            "reasoning_details":expected_details,
+            "tool_calls":[
+                {
+                    "id":"call_1",
+                    "type":"function",
+                    "function":{"name":"read","arguments":"{\"path\":\"Shell.tsx\"}"},
+                    "extra_content":{"google":{"thought_signature":"sig-google-1"}}
+                },
+                {
+                    "id":"call_2",
+                    "type":"function",
+                    "function":{"name":"read","arguments":"{\"path\":\"main.tsx\"}"},
+                    "thought_signature":"sig-direct-2"
+                }
+            ]
+        },
+        "finish_reason":"tool_calls"
+    }]});
+    let streamed = [
+        // First delta carries an empty signature placeholder; later delta supplies the real signature.
+        json!({"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","index":0,"id":"r0","text":"Inspecting ","signature":""}]}}]}),
+        json!({"choices":[{"delta":{"reasoning_details":[
+            {"type":"reasoning.text","index":0,"text":"files","signature":"sig-detail"},
+            {"type":"reasoning.text","index":1,"signature":"sig-only"}
+        ]}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":"},"extra_content":{"google":{"thought_signature":"sig-google-1"}}},
+            {"index":1,"id":"call_2","type":"function","function":{"name":"read","arguments":"{\"path\":\"main.tsx\"}"},"thought_signature":"sig-direct-2"}
+        ]}}]}),
+        // Empty continuation metadata must not clobber the captured signature.
+        json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"function":{"arguments":"\"Shell.tsx\"}"},"extra_content":{"google":{"thought_signature":""}}}
+        ]},"finish_reason":"tool_calls"}]})
+    ]
+    .into_iter()
+    .map(event)
+    .collect::<String>()
+        + "data: [DONE]\n\n";
+
+    for is_stream in [false, true] {
+        let server = Server::start(vec![if is_stream {
+            Response::Sse(streamed.clone())
+        } else {
+            Response::Json(buffered.clone())
+        }])
+        .await;
+        let mut config = OpenAiChatConfig::new(server.endpoint.clone());
+        config.options.provider_id = Some("gemini-proxy".into());
+        let provider = OpenAiChatProvider::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            config,
+        );
+        let mut req = request();
+        req.model = "gemini-4-neon".into();
+        let output = if is_stream {
+            provider.stream(req.clone(), &mut |_| Ok(())).await
+        } else {
+            provider.generate(req.clone()).await
+        }
+        .unwrap();
+        assert_eq!(output.reasoning.as_deref(), Some("Inspecting files"));
+        let stored = openai_messages_from_model_messages(&[output.replay_message()]);
+        let restored = model_messages_from_openai_messages(stored);
+
+        for (provider_id, model, same_origin) in [
+            ("gemini-proxy", "gemini-4-neon", true),
+            ("other-proxy", "gemini-4-neon", false),
+            ("gemini-proxy", "other-model", false),
+        ] {
+            let server = Server::start(vec![Response::Json(json!({
+                "choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]
+            }))])
+            .await;
+            let mut config = OpenAiChatConfig::new(server.endpoint.clone());
+            config.options.provider_id = Some(provider_id.into());
+            let provider = OpenAiChatProvider::new(
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                config,
+            );
+            let mut next = request();
+            next.model = model.into();
+            next.messages.extend(restored.clone());
+            for id in ["call_1", "call_2"] {
+                next.messages.push(ModelMessage {
+                    role: ModelRole::Tool,
+                    content: vec![kivio_agent_sdk::model::MessagePart::ToolResult {
+                        tool_call_id: id.into(),
+                        content: "ok".into(),
+                        is_error: false,
+                        artifacts: vec![],
+                    }],
+                });
+            }
+            provider.generate(next).await.unwrap();
+            let requests = server.requests.lock().unwrap();
+            let assistant = requests[0].body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["role"] == "assistant")
+                .unwrap();
+            if same_origin {
+                assert_eq!(assistant["reasoning_details"], expected_details);
+                assert!(
+                    assistant.get("reasoning_content").is_none(),
+                    "structured reasoning_details must not duplicate unsigned reasoning_content"
+                );
+                assert_eq!(
+                    assistant["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+                    "sig-google-1"
+                );
+                assert_eq!(
+                    assistant["tool_calls"][1]["thought_signature"],
+                    "sig-direct-2"
+                );
+            } else {
+                let raw = serde_json::to_string(assistant).unwrap();
+                assert!(!raw.contains("sig-detail"));
+                assert!(!raw.contains("sig-only"));
+                assert!(!raw.contains("sig-google-1"));
+                assert!(!raw.contains("sig-direct-2"));
+                assert_eq!(assistant["reasoning_content"], "Inspecting files");
+            }
+        }
+    }
+
+    // Plain `reasoning` + `reasoning_opaque` + message-level `extra_content` also preserve wire field names.
+    let opaque_wire = [
+        json!({"choices":[{"delta":{"reasoning":"Step 1","reasoning_opaque":"opaque-tok"}}]}),
+        json!({"choices":[{"delta":{"content":"Ready","extra_content":{"google":{"thought_signature":"sig-msg"}}},"finish_reason":"stop"}]})
+    ]
+    .into_iter()
+    .map(event)
+    .collect::<String>()
+        + "data: [DONE]\n\n";
+    let server = Server::start(vec![
+        Response::Sse(opaque_wire),
+        Response::Json(json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})),
+    ])
+    .await;
+    let mut config = OpenAiChatConfig::new(server.endpoint.clone());
+    config.options.provider_id = Some("gemini-proxy".into());
+    let provider = OpenAiChatProvider::new(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        config,
+    );
+    let mut first_req = request();
+    first_req.model = "gemini-4-neon".into();
+    let first_out = provider
+        .stream(first_req.clone(), &mut |_| Ok(()))
+        .await
+        .unwrap();
+    first_req.messages.push(first_out.replay_message());
+    first_req
+        .messages
+        .push(ModelMessage::text(ModelRole::User, "next"));
+    provider.generate(first_req).await.unwrap();
+    let requests = server.requests.lock().unwrap();
+    let assistant = requests[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert_eq!(assistant["reasoning"], "Step 1");
+    assert!(assistant.get("reasoning_content").is_none());
+    assert_eq!(assistant["reasoning_opaque"], "opaque-tok");
+    assert_eq!(
+        assistant["extra_content"]["google"]["thought_signature"],
+        "sig-msg"
+    );
+}
+
+#[tokio::test]
+async fn chat_split_terminal_frames_and_malformed_stops_match_gateway_streams() {
+    // 1. Proxy splits a terminal Gemini frame into an empty signature chunk with finish_reason="stop"
+    // followed by the visible payload chunk with finish_reason="stop" and usage.
+    let split_wire = [
+        json!({"choices":[{"delta":{"role":"assistant","content":""},"finish_reason":"stop"}]}),
+        json!({"choices":[{"delta":{"content":"Shell and main analyzed"},"finish_reason":"stop"}],"usage":{"prompt_tokens":13517,"completion_tokens":155}}),
+    ]
+    .into_iter()
+    .map(event)
+    .collect::<String>()
+        + "data: [DONE]\n\n";
+    let server = Server::start(vec![Response::Sse(split_wire)]).await;
+    let provider = server.provider();
+    let output = provider.stream(request(), &mut |_| Ok(())).await.unwrap();
+    assert_eq!(output.text, "Shell and main analyzed");
+    assert_eq!(output.usage.unwrap().output_tokens, Some(155));
+
+    // 2. Empty stop carrying native_finish_reason="MALFORMED_RESPONSE" is flagged as a retryable stream error.
+    let malformed_json = json!({
+        "choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop","native_finish_reason":"MALFORMED_RESPONSE"}],
+        "usage":{"prompt_tokens":100,"completion_tokens":42}
+    });
+    let malformed_sse = event(json!({
+        "choices":[{"delta":{"reasoning_content":"partial thought"},"finish_reason":"stop","native_finish_reason":"MALFORMED_RESPONSE"}]
+    })) + "data: [DONE]\n\n";
+    let server = Server::start(vec![
+        Response::Json(malformed_json),
+        Response::Sse(malformed_sse),
+    ])
+    .await;
+    let provider = server.provider();
+    for res in [
+        provider.generate(request()).await,
+        provider.stream(request(), &mut |_| Ok(())).await,
+    ] {
+        let err = res.expect_err("empty malformed stop must fail for retry");
+        assert!(err.is_retryable_stream_error(), "{err}");
+        assert!(err.message.contains("MALFORMED_RESPONSE"), "{err}");
+    }
+
+    // 3. Native Gemini MALFORMED_RESPONSE is also retryable.
+    let gemini_malformed =
+        json!({"candidates":[{"content":{"parts":[]},"finishReason":"MALFORMED_RESPONSE"}]});
+    let server = Server::start_paths(
+        "/gemini",
+        vec!["/gemini/models/test-model:streamGenerateContent?alt=sse".into()],
+        vec![Response::Sse(event(gemini_malformed))],
+    )
+    .await;
+    let gemini = GeminiProvider::new(
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        GeminiConfig::new(server.endpoint.clone()),
+    );
+    let err = gemini
+        .stream(request(), &mut |_| Ok(()))
+        .await
+        .expect_err("native Gemini MALFORMED_RESPONSE must fail");
+    assert!(err.is_retryable_stream_error(), "{err}");
+}

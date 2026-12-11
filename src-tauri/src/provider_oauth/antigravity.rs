@@ -43,7 +43,7 @@ pub(crate) fn model_includes_effort(model: &str) -> bool {
     model.trim().rsplit_once('-').is_some_and(|(_, suffix)| {
         matches!(
             suffix.to_ascii_lowercase().as_str(),
-            "low" | "medium" | "high"
+            "low" | "medium" | "high" | "xhigh"
         )
     })
 }
