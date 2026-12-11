@@ -123,16 +123,19 @@ pub(crate) async fn chat_get_conversations(
         BTreeMap::new()
     };
     let mut conversations = serde_json::to_value(conversations).map_err(|e| e.to_string())?;
-    if let (Some(queue), Some(items)) = (queue, conversations.as_array_mut()) {
+    if let Some(items) = conversations.as_array_mut() {
         for item in items {
-            if let Some(id) = item["id"].as_str().filter(|id| queue.has_triage(id)) {
-                if let Ok(thread) = load_conversation(&app, id) {
-                    item["triage"] = queue.triage_status(
-                        &thread,
-                        app.state::<AppState>()
-                            .chat_runtime()
-                            .has_active_reply(&thread.id),
-                    );
+            if let Some(id) = item["id"].as_str().map(str::to_owned) {
+                crate::peer_handoff::attach_thread_peer_metadata(&app, &id, item);
+                if let Some(queue) = queue.as_ref().filter(|q| q.has_triage(&id)) {
+                    if let Ok(thread) = load_conversation(&app, &id) {
+                        item["triage"] = queue.triage_status(
+                            &thread,
+                            app.state::<AppState>()
+                                .chat_runtime()
+                                .has_active_reply(&thread.id),
+                        );
+                    }
                 }
             }
         }
@@ -420,9 +423,11 @@ pub(crate) async fn chat_get_conversation(
         }
     }
     strip_transcripts_for_frontend(&mut conversation);
+    let mut conv_value = serde_json::to_value(&conversation).map_err(|e| e.to_string())?;
+    crate::peer_handoff::attach_thread_peer_metadata(&app, &conversation.id, &mut conv_value);
     Ok(serde_json::json!({
         "success": true,
-        "conversation": conversation,
+        "conversation": conv_value,
     }))
 }
 
@@ -469,7 +474,7 @@ pub(crate) async fn chat_get_conversation_window(
     anchor_message_id: Option<String>,
     defer_tool_results: Option<bool>,
     mark_viewed: Option<bool>,
-) -> Result<HistoryWindowResponse, String> {
+) -> Result<Value, String> {
     let started = std::time::Instant::now();
     let app_for_view = app.clone();
     let id_for_view = conversation_id.clone();
@@ -520,7 +525,11 @@ pub(crate) async fn chat_get_conversation_window(
             }
         }
     }
-    Ok(response)
+    let mut payload = serde_json::to_value(response).map_err(|e| e.to_string())?;
+    if let Some(conv_obj) = payload.get_mut("conversation") {
+        crate::peer_handoff::attach_thread_peer_metadata(&app_for_view, &id_for_view, conv_obj);
+    }
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -1173,9 +1182,11 @@ pub(crate) async fn chat_import_external_conversation(
         .map_err(crate::chat::repository::repository_error)?;
 
     strip_transcripts_for_frontend(&mut conversation);
+    let mut conv_value = serde_json::to_value(&conversation).map_err(|e| e.to_string())?;
+    crate::peer_handoff::attach_thread_peer_metadata(&app, &conversation.id, &mut conv_value);
     Ok(serde_json::json!({
         "success": true,
-        "conversation": conversation,
+        "conversation": conv_value,
     }))
 }
 

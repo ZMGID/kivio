@@ -1742,7 +1742,16 @@ impl Tool {
             Self::Queue => queue_action(app, &queue, caller, parse(arguments)?).await,
             Self::Schedule => {
                 let source = source.ok_or("Scheduled tasks require a conversation-bound caller")?;
-                let restricted = is_read_only(&source);
+                if !read_only {
+                    let fencing =
+                        crate::peer_handoff::resolve_fencing_origin_in_app(app, &source.id)?;
+                    crate::peer_handoff::assert_not_fenced(
+                        fencing.as_ref(),
+                        "modify host scheduled tasks",
+                    )?;
+                }
+                let restricted = is_read_only(&source)
+                    || crate::peer_handoff::thread_moved_to_in_app(app, &source.id).is_some();
                 crate::scheduled_tasks::tools::call_mcp(app, &source.id, restricted, arguments)
             }
         }
@@ -2515,6 +2524,12 @@ pub(crate) fn workspace_source(
 }
 
 fn check_grant(app: &AppHandle, thread: &Conversation, grant: Option<&str>) -> Result<(), String> {
+    if let Some(moved) = crate::peer_handoff::thread_moved_to_in_app(app, &thread.id) {
+        return Err(format!(
+            "The current thread moved to {} ({}) and is read-only",
+            moved.moved_to_label, moved.moved_to_thread_id
+        ));
+    }
     if is_read_only(thread) || thread.archived || grant.is_none() {
         return Err("The current thread is read-only".into());
     }
@@ -2847,7 +2862,10 @@ pub(super) fn verify_write_target(
 ) -> Result<Conversation, String> {
     if queue.owner(thread).as_deref() == Some(source) {
         let target = verify_target(app, queue, source, thread)?;
-        if require_writable_target && is_read_only(&target) {
+        if require_writable_target
+            && (is_read_only(&target)
+                || crate::peer_handoff::thread_moved_to_in_app(app, thread).is_some())
+        {
             return Err("The destination thread is read-only".into());
         }
         return Ok(target);
@@ -2855,12 +2873,25 @@ pub(super) fn verify_write_target(
     let caller = load_conversation(app, source)?;
     check_ancestor_grants(app, queue, &caller)?;
     if thread == source {
-        if caller.archived || is_read_only(&caller) {
+        if caller.archived
+            || is_read_only(&caller)
+            || crate::peer_handoff::thread_moved_to_in_app(app, source).is_some()
+        {
             return Err("The current thread is read-only".into());
         }
         return Ok(caller);
     }
     let target = load_conversation(app, thread)?;
+    if require_writable_target
+        && crate::peer_handoff::thread_moved_to_in_app(app, &target.id).is_some()
+    {
+        return Err("The destination thread moved to another environment and is read-only".into());
+    }
+    if let Some(fencing) = crate::peer_handoff::resolve_fencing_origin_in_app(app, &caller.id)? {
+        let target_origin =
+            crate::peer_handoff::resolve_effective_link_origin_in_app(app, &target.id);
+        crate::peer_handoff::assert_same_link_origin(Some(&fencing), target_origin.as_ref())?;
+    }
     assert_target_within_limits(app, queue, &caller, &target, require_writable_target)?;
     Ok(target)
 }

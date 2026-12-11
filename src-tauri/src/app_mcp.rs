@@ -697,6 +697,11 @@ impl Backend for AppBackend {
                         .map(Into::into);
                 }
                 if name == webhook::NAME {
+                    let fencing = crate::peer_handoff::resolve_fencing_origin_in_app(app, conversation_id)?;
+                    crate::peer_handoff::assert_not_fenced(
+                        fencing.as_ref(),
+                        "configure host webhooks",
+                    )?;
                     let owner = app.state::<KivioServer>();
                     let server = owner.server.get().ok_or("MCP listener unavailable")?;
                     let state = &server.owner.state;
@@ -707,6 +712,11 @@ impl Backend for AppBackend {
                         .into());
                 }
                 if workflow_hooks::handles(name, arguments) {
+                    let fencing = crate::peer_handoff::resolve_fencing_origin_in_app(app, conversation_id)?;
+                    crate::peer_handoff::assert_not_fenced(
+                        fencing.as_ref(),
+                        "configure host workflow hooks",
+                    )?;
                     let owner = app.state::<KivioServer>();
                     let server = owner.server.get().ok_or("MCP listener unavailable")?;
                     let state = &server.owner.state;
@@ -737,6 +747,16 @@ impl Backend for AppBackend {
                 if name == crate::automation::tools::TOOL_NAME {
                     let require_writable =
                         !crate::automation::tools::is_read_only_action(arguments);
+                    if require_writable {
+                        let fencing = crate::peer_handoff::resolve_fencing_origin_in_app(
+                            app,
+                            conversation_id,
+                        )?;
+                        crate::peer_handoff::assert_not_fenced(
+                            fencing.as_ref(),
+                            "modify host automations",
+                        )?;
+                    }
                     crate::chat::orchestration::workspace_source(
                         app,
                         conversation_id,
@@ -756,6 +776,16 @@ impl Backend for AppBackend {
                 if crate::bots::tools::is_bot_tool_name(name) {
                     let require_writable =
                         !crate::bots::tools::is_read_only_bot_tool_call(name, arguments);
+                    if require_writable {
+                        let fencing = crate::peer_handoff::resolve_fencing_origin_in_app(
+                            app,
+                            conversation_id,
+                        )?;
+                        crate::peer_handoff::assert_not_fenced(
+                            fencing.as_ref(),
+                            "modify host bots",
+                        )?;
+                    }
                     let source = crate::chat::orchestration::workspace_source(
                         app,
                         conversation_id,
@@ -1052,6 +1082,40 @@ impl KivioServer {
             return Ok(false);
         };
         Ok(server.owner.state.webhooks.revoke_for_user(task_id))
+    }
+
+    pub(crate) fn resolve_peer_host_job(
+        &self,
+        link_id: uuid::Uuid,
+        job_id: uuid::Uuid,
+    ) -> Option<(Option<String>, String)> {
+        let server = self.server.get()?;
+        peers::resolve_host_job(&server.owner.state.peers, link_id, job_id)
+    }
+
+    pub(crate) fn publish_peer_protocol_event(
+        &self,
+        event: &crate::chat::protocol::ChatProtocolEvent,
+    ) {
+        if let Some(server) = self.server.get() {
+            server.owner.state.peers.host.publish_protocol_event(event);
+        }
+    }
+
+    pub(crate) async fn dispatch_incoming_peer_action(
+        &self,
+        app: &AppHandle,
+        admitted: crate::peer_handoff::AuthenticatedIncomingLink,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let server = self.running().await?;
+        peers::dispatch_persistent_incoming_action(
+            &server.owner.state.peers,
+            app,
+            admitted,
+            payload,
+        )
+        .await
     }
 
     pub(crate) fn shutdown(&self) {
@@ -1485,7 +1549,9 @@ async fn handle_request<B: Backend>(
     state: Arc<ServerState<B>>,
     request: Request<Body>,
 ) -> Response {
-    if request.uri().path() == peers::PATH {
+    if request.uri().path() == peers::PATH
+        || request.uri().path().starts_with(peers::SUBPATH_PREFIX)
+    {
         return peers::endpoint(&state, request).await;
     }
     let workflow_hook = request.uri().path().starts_with(workflow_hooks::PREFIX);

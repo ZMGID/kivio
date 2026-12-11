@@ -213,6 +213,13 @@ async fn execute(
     let writes = tool.writes()
         || (matches!(tool, WorkspaceTool::Workflow)
             && crate::automation::workflow::writes(&arguments));
+    if writes && !matches!(tool, WorkspaceTool::WorktreeHandoff) {
+        let fencing = crate::peer_handoff::resolve_fencing_origin_in_app(app, source)?;
+        crate::peer_handoff::assert_not_fenced(
+            fencing.as_ref(),
+            "modify host projects or workflows",
+        )?;
+    }
     let thread = workspace_source(app, source, grant, writes)?;
     match tool {
         WorkspaceTool::ProjectList => {
