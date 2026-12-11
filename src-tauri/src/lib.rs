@@ -158,6 +158,14 @@ fn ensure_async_runtime() -> &'static tokio::runtime::Runtime {
     &RUNTIME
 }
 
+/// Marker state registered only by `kivio up` (`run_headless_daemon`) so shared commands
+/// skip desktop-only plugins (`autostart`, `global_shortcut`, system tray, desktop pet).
+pub struct HeadlessDaemonMode;
+
+pub fn is_headless_daemon<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    app.try_state::<HeadlessDaemonMode>().is_some()
+}
+
 fn wire_peer_handoff_into_gateway(
     app: &tauri::AppHandle,
     gateway: &std::sync::Arc<remote_web::RemoteWebGateway>,
@@ -1371,6 +1379,7 @@ pub fn run_headless_daemon(opts: kivio_link::cli::UpOptions) -> std::process::Ex
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_shell::init())
         .setup(move |app| {
+            app.manage(HeadlessDaemonMode);
             #[cfg(target_os = "macos")]
             let _ = app
                 .handle()

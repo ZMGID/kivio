@@ -34,6 +34,13 @@ use crate::utils::{language_name, resolve_target_lang};
 use crate::windows::get_translator_window;
 
 pub(crate) fn apply_launch_at_startup(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    if crate::is_headless_daemon(app)
+        || app
+            .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+            .is_none()
+    {
+        return Ok(());
+    }
     let auto_launch = app.autolaunch();
     let current = auto_launch.is_enabled().map_err(|e| e.to_string())?;
 
@@ -57,6 +64,13 @@ pub(crate) fn initialize_launch_at_startup(
     app: &AppHandle,
     settings: &mut Settings,
 ) -> Result<(), String> {
+    if crate::is_headless_daemon(app)
+        || app
+            .try_state::<tauri_plugin_autostart::AutoLaunchManager>()
+            .is_none()
+    {
+        return Ok(());
+    }
     if should_apply_launch_at_startup(None, settings.launch_at_startup) {
         return apply_launch_at_startup(app, settings.launch_at_startup);
     }
@@ -302,8 +316,9 @@ async fn apply_settings(
         crate::shortcuts::destroy_hidden_chat_window(app);
     }
 
-    if previous_settings.settings_language != committed.settings.settings_language
-        || app.tray_by_id("main").is_none()
+    if !crate::is_headless_daemon(app)
+        && (previous_settings.settings_language != committed.settings.settings_language
+            || app.tray_by_id("main").is_none())
     {
         if let Err(err) = setup_tray(app) {
             eprintln!("Failed to update tray: {err}");

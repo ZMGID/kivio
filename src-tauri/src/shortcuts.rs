@@ -571,6 +571,13 @@ pub(crate) fn register_hotkeys_for_settings(
     app: &AppHandle,
     settings: &Settings,
 ) -> Result<(), String> {
+    if crate::is_headless_daemon(app)
+        || app
+            .try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>()
+            .is_none()
+    {
+        return Ok(());
+    }
     let shortcut_manager = app.global_shortcut();
     shortcut_manager
         .unregister_all()
@@ -1402,6 +1409,10 @@ fn build_tray_menu(app: &AppHandle, lang: &str) -> Result<tauri::menu::Menu<taur
 /// 如果托盘已存在则只更新菜单；否则创建新的托盘图标并绑定菜单事件
 pub(crate) fn setup_tray(app: &AppHandle) -> Result<(), String> {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    if crate::is_headless_daemon(app) {
+        return Ok(());
+    }
 
     let lang = app
         .state::<AppState>()
