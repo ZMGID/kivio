@@ -641,12 +641,7 @@ impl ImOutboundClient for QqOutbound {
             let mut reply = self.passive_reply(target)?;
             let files_url = self.target_url(target, "files")?;
             let data = self
-                .post_json(
-                    &files_url,
-                    &upload,
-                    Duration::from_secs(60),
-                    "QQ 上传附件",
-                )
+                .post_json(&files_url, &upload, Duration::from_secs(60), "QQ 上传附件")
                 .await
                 .map_err(|err| err.to_string())?;
             let file_info = data["file_info"]
@@ -701,9 +696,15 @@ fn validate_qq_attachment_url(raw: &str) -> Result<reqwest::Url, String> {
     }
     let url = platform_https_url(raw).ok_or("无效的 QQ 附件 HTTPS 地址")?;
     let trusted = url.host_str().is_some_and(|host| {
-        [".qq.com", ".qq.com.cn", ".qpic.cn", ".qlogo.cn", ".gtimg.cn"]
-            .iter()
-            .any(|suffix| host.ends_with(suffix))
+        [
+            ".qq.com",
+            ".qq.com.cn",
+            ".qpic.cn",
+            ".qlogo.cn",
+            ".gtimg.cn",
+        ]
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
     });
     if !trusted {
         return Err("QQ 附件地址不在受信任的 QQ CDN 域名范围内".into());
@@ -1849,7 +1850,10 @@ mod tests {
             "https://c2cpicdw.qpic.cn/offpic_new/1/2/0",
             "https://cdn.gtimg.cn/img.png",
         ] {
-            assert!(validate_qq_attachment_url(trusted).is_ok(), "rejected {trusted}");
+            assert!(
+                validate_qq_attachment_url(trusted).is_ok(),
+                "rejected {trusted}"
+            );
         }
         for untrusted in [
             "http://gchat.qpic.cn/img.png",
@@ -1880,7 +1884,10 @@ mod tests {
         );
         for bad in ["", " ", ".", ".."] {
             target.chat_id = bad.into();
-            assert!(client.target_url(&target, "messages").is_err(), "accepted {bad:?}");
+            assert!(
+                client.target_url(&target, "messages").is_err(),
+                "accepted {bad:?}"
+            );
         }
     }
 }

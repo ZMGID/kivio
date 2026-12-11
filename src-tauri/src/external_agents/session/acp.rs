@@ -4062,11 +4062,7 @@ async fn acp_read_prompt(
                                     wake.observe(update);
                                 }
                                 if !kivio_tools.names.is_empty() {
-                                    remember_managed_call(
-                                        update,
-                                        kivio_tools,
-                                        &mut managed_calls,
-                                    );
+                                    remember_managed_call(update, kivio_tools, &mut managed_calls);
                                 }
                                 let mut buffer = Vec::new();
                                 acp_apply_session_update_ex(
@@ -4698,10 +4694,7 @@ impl ManagedAcpTools {
         }
         if self.antigravity
             && antigravity_title_kind_allows_mcp(tool.get("kind").and_then(Value::as_str))
-            && tool
-                .get("toolName")
-                .or_else(|| tool.get("name"))
-                .is_none()
+            && tool.get("toolName").or_else(|| tool.get("name")).is_none()
             && tool
                 .get("title")
                 .and_then(Value::as_str)
@@ -6581,10 +6574,9 @@ mod tests {
             &json!({"title":"Run mcp_Kivio-server_missing", "toolCallId":"one"}),
             &active
         ));
-        assert!(!antigravity_managed.allows(
-            &json!({"title":"Run Bash", "toolCallId":"one"}),
-            &active
-        ));
+        assert!(
+            !antigravity_managed.allows(&json!({"title":"Run Bash", "toolCallId":"one"}), &active)
+        );
         // Gemini sends qualified `toolCallId` without `name`/`toolName`.
         let gemini_call = json!({
             "title": "delegate_task(agent: codex)",

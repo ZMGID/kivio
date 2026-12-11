@@ -2545,8 +2545,11 @@ where
                 let missing_binding_after_crash = resumable_native.is_none()
                     && !argv_resumes
                     && history_transition.is_none()
-                    && unsettled_tail_start(conversation, history_before_request(&conversation.messages))
-                        .is_some();
+                    && unsettled_tail_start(
+                        conversation,
+                        history_before_request(&conversation.messages),
+                    )
+                    .is_some();
                 if (intended_resume || missing_binding_after_crash)
                     && !connected.resumed
                     && !dropped_resume
@@ -7802,7 +7805,11 @@ mod tests {
 
     #[test]
     fn unsettled_tail_start_covers_error_interrupted_consecutive_failures_and_unanswered_user() {
-        let msg = |id: &str, role: &str, content: &str, outcome: Option<&str>| -> crate::chat::types::ChatMessage {
+        let msg = |id: &str,
+                   role: &str,
+                   content: &str,
+                   outcome: Option<&str>|
+         -> crate::chat::types::ChatMessage {
             serde_json::from_value(serde_json::json!({
                 "id": id,
                 "role": role,
@@ -7812,16 +7819,17 @@ mod tests {
             }))
             .unwrap()
         };
-        let mut chat: crate::chat::types::Conversation = serde_json::from_value(serde_json::json!({
-            "id": "c1",
-            "title": "t",
-            "provider_id": "p",
-            "model": "m",
-            "messages": [],
-            "created_at": 0,
-            "updated_at": 0,
-        }))
-        .unwrap();
+        let mut chat: crate::chat::types::Conversation =
+            serde_json::from_value(serde_json::json!({
+                "id": "c1",
+                "title": "t",
+                "provider_id": "p",
+                "model": "m",
+                "messages": [],
+                "created_at": 0,
+                "updated_at": 0,
+            }))
+            .unwrap();
 
         let completed = vec![
             msg("u1", "user", "first", None),
@@ -7869,13 +7877,13 @@ mod tests {
         assert_eq!(unsettled_tail_start(&chat, &rejected_slash), None);
 
         chat.messages = consecutive.clone();
-        chat.context_state.clear_boundaries.push(
-            crate::chat::types::ContextClearBoundaryRecord {
+        chat.context_state
+            .clear_boundaries
+            .push(crate::chat::types::ContextClearBoundaryRecord {
                 id: "clr1".into(),
                 source_until_message_id: "a2".into(),
                 created_at: 1,
-            },
-        );
+            });
         assert_eq!(unsettled_tail_start(&chat, &consecutive), Some(4));
     }
 

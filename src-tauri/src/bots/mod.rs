@@ -270,7 +270,13 @@ pub fn resolve_mounted_knowledge_bases(
     }
     let kb_tool_enabled = app
         .try_state::<AppState>()
-        .map(|state| state.settings_read().chat_tools.native_tools.knowledge_search)
+        .map(|state| {
+            state
+                .settings_read()
+                .chat_tools
+                .native_tools
+                .knowledge_search
+        })
         .unwrap_or(true);
     if !kb_tool_enabled {
         return Vec::new();
@@ -279,11 +285,13 @@ pub fn resolve_mounted_knowledge_bases(
     kb_ids
         .iter()
         .filter_map(|id| {
-            libs.iter().find(|lib| &lib.id == id).map(|lib| MountedBotKnowledgeBase {
-                id: lib.id.clone(),
-                name: lib.name.clone(),
-                doc_count: lib.doc_count,
-            })
+            libs.iter()
+                .find(|lib| &lib.id == id)
+                .map(|lib| MountedBotKnowledgeBase {
+                    id: lib.id.clone(),
+                    name: lib.name.clone(),
+                    doc_count: lib.doc_count,
+                })
         })
         .collect()
 }

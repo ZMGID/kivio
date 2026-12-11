@@ -188,9 +188,9 @@ fn spawn_task_watcher(
     let watched_dir_for_entry = watch_dir.clone();
     let display_watch_path = path.trim().to_string();
     let patterns = patterns.clone();
-    let debounce = Duration::from_secs(
-        u64::from(debounce_seconds.clamp(1, MAX_FILE_WATCH_DEBOUNCE_SECS)),
-    );
+    let debounce = Duration::from_secs(u64::from(
+        debounce_seconds.clamp(1, MAX_FILE_WATCH_DEBOUNCE_SECS),
+    ));
     let max_batch_wait = (debounce * 4).max(Duration::from_secs(15));
 
     tauri::async_runtime::spawn(async move {
@@ -384,9 +384,9 @@ fn strip_watch_root(
             let rel_parent = if let Some(cached) = parent_cache.get(parent) {
                 cached.clone()
             } else {
-                let resolved = fs::canonicalize(parent)
-                    .ok()
-                    .and_then(|canon_parent| canon_parent.strip_prefix(canon).ok().map(Path::to_path_buf));
+                let resolved = fs::canonicalize(parent).ok().and_then(|canon_parent| {
+                    canon_parent.strip_prefix(canon).ok().map(Path::to_path_buf)
+                });
                 if parent_cache.len() >= MAX_CANONICAL_PARENT_CACHE {
                     parent_cache.clear();
                 }
@@ -451,10 +451,7 @@ pub(crate) fn is_ignored_relative_path(
     // updates SOUL.md / MEMORY.md / memory/*.md during a turn.
     if is_bot_home_root {
         let is_bot_internal = (components.len() == 1
-            && matches!(
-                file_lower.as_str(),
-                "soul.md" | "memory.md" | "setup.json"
-            ))
+            && matches!(file_lower.as_str(), "soul.md" | "memory.md" | "setup.json"))
             || components[0].eq_ignore_ascii_case("memory");
         if is_bot_internal {
             let norm = components.join("/");
@@ -701,16 +698,8 @@ mod tests {
         ));
 
         // Bot home root self-loop protection:
-        assert!(is_ignored_relative_path(
-            Path::new("MEMORY.md"),
-            true,
-            &[]
-        ));
-        assert!(is_ignored_relative_path(
-            Path::new("SOUL.md"),
-            true,
-            &[]
-        ));
+        assert!(is_ignored_relative_path(Path::new("MEMORY.md"), true, &[]));
+        assert!(is_ignored_relative_path(Path::new("SOUL.md"), true, &[]));
         assert!(is_ignored_relative_path(
             Path::new("memory/journal.md"),
             true,
@@ -753,7 +742,8 @@ mod tests {
     }
 
     #[test]
-    fn single_pass_render_blocks_placeholder_breakout_and_neutralizes_mentions_and_slash_commands() {
+    fn single_pass_render_blocks_placeholder_breakout_and_neutralizes_mentions_and_slash_commands()
+    {
         let rendered = render_file_watch_prompt(
             "Process {{files}} inside {{watch_path}}",
             "./inbox",

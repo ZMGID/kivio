@@ -237,19 +237,13 @@ fn host_allowed(headers: &HeaderMap, local_addr: Option<SocketAddr>, host_name: 
     let Ok(raw) = host_header.to_str() else {
         return false;
     };
-    if raw.is_empty()
-        || raw.contains('@')
-        || raw.bytes().any(|byte| byte.is_ascii_whitespace())
-    {
+    if raw.is_empty() || raw.contains('@') || raw.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return false;
     }
     let Ok(authority) = raw.parse::<axum::http::uri::Authority>() else {
         return false;
     };
-    let host = authority
-        .host()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let host = authority.host().trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() {
         return false;
     }
@@ -452,10 +446,11 @@ async fn issue_ticket<B: RemoteBackend>(
 ) -> Result<impl IntoResponse, ApiError> {
     let now = Utc::now();
     let gateway = Arc::clone(&state.gateway);
-    let ticket = tokio::task::spawn_blocking(move || gateway.auth.lock().issue_ws_ticket(session, now))
-        .await
-        .map_err(|_| ApiError::internal())?
-        .ok_or_else(unauthorized)?;
+    let ticket =
+        tokio::task::spawn_blocking(move || gateway.auth.lock().issue_ws_ticket(session, now))
+            .await
+            .map_err(|_| ApiError::internal())?
+            .ok_or_else(unauthorized)?;
     Ok(Json(
         json!({ "ticket": ticket, "expiresAt": (now + WS_TICKET_TTL).timestamp_millis() }),
     ))

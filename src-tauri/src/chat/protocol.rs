@@ -1246,9 +1246,16 @@ impl ChatProtocolState {
     }
 
     pub(crate) fn running_ids(&self) -> Vec<(String, String)> {
-        self.hub().runs.values()
+        self.hub()
+            .runs
+            .values()
             .filter(|run| run.snapshot.status == ChatRunStatus::Running)
-            .map(|run| (run.snapshot.conversation_id.clone(), run.snapshot.run_id.clone()))
+            .map(|run| {
+                (
+                    run.snapshot.conversation_id.clone(),
+                    run.snapshot.run_id.clone(),
+                )
+            })
             .collect()
     }
 

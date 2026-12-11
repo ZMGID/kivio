@@ -688,7 +688,19 @@ fn contains_path_prefix_with_boundary(text: &str, prefix: &str) -> bool {
         let boundary = after.chars().next().is_none_or(|ch| {
             matches!(
                 ch,
-                '/' | '\\' | '`' | '"' | '\'' | ')' | ']' | '>' | ',' | ';' | '，' | '。' | '；' | '）'
+                '/' | '\\'
+                    | '`'
+                    | '"'
+                    | '\''
+                    | ')'
+                    | ']'
+                    | '>'
+                    | ','
+                    | ';'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '）'
             ) || ch.is_whitespace()
         });
         if boundary {
@@ -1000,9 +1012,9 @@ pub async fn execute_bot_tool(
                             .question
                             .as_ref()
                             .and_then(|q| {
-                                q.comment.clone().or_else(|| {
-                                    q.asks.first().map(|a| a.question.clone())
-                                })
+                                q.comment
+                                    .clone()
+                                    .or_else(|| q.asks.first().map(|a| a.question.clone()))
                             })
                             .unwrap_or_else(|| item.description.clone());
                         crate::im::notify_proactive_for_bot(
@@ -1205,11 +1217,7 @@ pub async fn execute_bot_tool(
                         _ => None,
                     };
 
-                    check_bot_role_workspace_boundary(
-                        app,
-                        &bots.store,
-                        effective_role.as_deref(),
-                    )?;
+                    check_bot_role_workspace_boundary(app, &bots.store, effective_role.as_deref())?;
                     let caller_bot_allowed_kbs = conv
                         .bot_id
                         .as_deref()
@@ -1891,7 +1899,10 @@ mod send_argument_tests {
         .is_err());
 
         // Bot callers can only mount KBs already authorized on themselves and errors must not leak unmounted KBs.
-        let libs = [("kb_public", "Public Docs"), ("kb_secret", "Secret Finance")];
+        let libs = [
+            ("kb_public", "Public Docs"),
+            ("kb_secret", "Secret Finance"),
+        ];
         let allowed = vec!["kb_public".to_string()];
         assert_eq!(
             resolve_requested_knowledge_base_ids_from_pairs(

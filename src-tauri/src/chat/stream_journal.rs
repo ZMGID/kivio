@@ -1311,7 +1311,8 @@ mod tests {
     }
 
     #[test]
-    fn incremental_segment_replacement_and_long_terminal_preserve_all_lanes_without_event_json_bloat() {
+    fn incremental_segment_replacement_and_long_terminal_preserve_all_lanes_without_event_json_bloat(
+    ) {
         use protocol::{ChatRunStatus, ChatSegmentKind, ChatSegmentPayload, ChatSegmentPhase};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("conv_test.msg_long.stream.sqlite3");

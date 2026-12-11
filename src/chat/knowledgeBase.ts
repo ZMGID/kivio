@@ -44,7 +44,8 @@ export interface KbIndexEvent {
 
 export async function kbListLibraries(): Promise<KnowledgeLibrary[]> {
   if (!isTauriRuntime()) return []
-  return invoke<KnowledgeLibrary[]>('kb_list_libraries')
+  const result = await invoke<KnowledgeLibrary[] | null>('kb_list_libraries')
+  return Array.isArray(result) ? result : []
 }
 
 export async function kbCreateLibrary(

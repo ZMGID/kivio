@@ -897,7 +897,7 @@ test('An archived receiving topic can be replaced from the original private mess
   await page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first().click()
 
   // Open RightDock Chats panel and enter All exchanges from the private chat contact entry
-  await page.getByTitle('打开事项看板').click()
+  await page.locator('[data-bot-titlebar-pill]').click()
   await page.getByRole('button', { name: '聊天', exact: true }).click()
   await page.locator('.chat-dock-shell').getByRole('button', { name: '执行跟进专员', exact: true }).click()
 
@@ -997,7 +997,7 @@ test('Bot & Automation live browser E2E: list status badges, run-finished recove
   await expect(page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first()).toBeVisible()
   await page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first().click()
   if (!(await page.getByText('等待早间情报自动化产出').isVisible())) {
-    await page.getByTitle('打开事项看板').click()
+    await page.locator('[data-bot-titlebar-pill]').click()
   }
   await expect(page.getByText('等待早间情报自动化产出')).toBeVisible()
 
@@ -1063,7 +1063,7 @@ test('Centered timeline notices verify exact column centering, Bot avatar identi
   await page.getByRole('region', { name: 'Bots' }).getByText('首席日常助理').first().click()
 
   // Switch to the topic conversation via RightDock -> 聊天 -> 专项周报子话题
-  await page.getByTitle('打开事项看板').click()
+  await page.locator('[data-bot-titlebar-pill]').click()
   await page.getByRole('button', { name: '聊天', exact: true }).click()
   await page.locator('.chat-dock-shell').getByText('专项周报子话题').click()
   // Close RightDock so main chat column occupies full center stage

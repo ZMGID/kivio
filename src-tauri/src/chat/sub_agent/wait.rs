@@ -1909,7 +1909,9 @@ mod tests {
             false,
         );
         let std::task::Poll::Ready(output) = futures::poll!(&mut waiting) else {
-            panic!("main wait must surface Main<->Subagent deadlock immediately without waiting 4m");
+            panic!(
+                "main wait must surface Main<->Subagent deadlock immediately without waiting 4m"
+            );
         };
         let content = output.unwrap().content;
         assert!(content.contains(

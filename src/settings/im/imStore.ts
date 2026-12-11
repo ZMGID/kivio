@@ -56,8 +56,16 @@ let inFlight: Promise<ImSnapshot> | null = null
 let subscribed = false
 const listeners = new Set<() => void>()
 
-export function publishImSnapshot(next: ImSnapshot) {
-  currentSnapshot = next
+function normalizeImSnapshot(next: ImSnapshot | null | undefined): ImSnapshot {
+  if (!next || typeof next !== 'object') return EMPTY_SNAPSHOT
+  return {
+    channels: Array.isArray(next.channels) ? next.channels : [],
+    pairings: Array.isArray(next.pairings) ? next.pairings : [],
+  }
+}
+
+export function publishImSnapshot(next: ImSnapshot | null | undefined) {
+  currentSnapshot = normalizeImSnapshot(next)
   loadedOnce = true
   for (const fn of listeners) fn()
 }

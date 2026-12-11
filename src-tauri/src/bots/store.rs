@@ -260,7 +260,10 @@ impl BotStore {
 
     /// Returns `(fingerprint, skills, changed_from_previous_cache)` using O(1) directory mtime/len stats,
     /// re-reading `SKILL.md` files and re-syncing `AGENTS.md` only when `<home>/skills/*/SKILL.md` changed.
-    pub fn read_exclusive_skills_cached(&self, bot: &Bot) -> (String, Vec<BotExclusiveSkill>, bool) {
+    pub fn read_exclusive_skills_cached(
+        &self,
+        bot: &Bot,
+    ) -> (String, Vec<BotExclusiveSkill>, bool) {
         let home_dir = self.bot_home_dir(bot);
         let paths = list_home_skill_paths(&home_dir);
         let mut hasher = Sha256::new();

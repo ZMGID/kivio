@@ -108,12 +108,7 @@ pub(crate) async fn stream_with_truncation_recovery(
             Ok(output) => output,
             Err(failure) => {
                 if failure.usage.is_some() || failure.billing_usage.is_some() {
-                    state.merge_usage_with_billing(
-                        failure.usage,
-                        failure.billing_usage,
-                        env,
-                        true,
-                    );
+                    state.merge_usage_with_billing(failure.usage, failure.billing_usage, env, true);
                 }
                 let mut error = failure.error;
                 if attempted {

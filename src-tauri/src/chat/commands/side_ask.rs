@@ -308,7 +308,11 @@ pub(crate) fn build_conversation_context(
         }
         let (_, msg) = visible[pos];
         let label = if msg.role == "assistant" {
-            if is_zh { "助手" } else { "Assistant" }
+            if is_zh {
+                "助手"
+            } else {
+                "Assistant"
+            }
         } else if is_zh {
             "用户"
         } else {
@@ -579,9 +583,13 @@ where
     }
 
     let language = crate::settings::resolve_chat_language(settings);
-    let has_user_turn = turns
-        .iter()
-        .any(|t| t.role == "user" && (!t.content.trim().is_empty() || t.quoted_text.as_deref().is_some_and(|q| !q.trim().is_empty())));
+    let has_user_turn = turns.iter().any(|t| {
+        t.role == "user"
+            && (!t.content.trim().is_empty()
+                || t.quoted_text
+                    .as_deref()
+                    .is_some_and(|q| !q.trim().is_empty()))
+    });
     if !has_user_turn {
         return Err(localize(
             &language,
@@ -630,11 +638,9 @@ where
         GenerateRequestContext::new(Some(conversation_id), Some("")),
     );
 
-    let mut sink = SideAskStreamSink::new(
-        request_id.to_string(),
-        cancel_handle.clone(),
-        |event| emit_event(event),
-    );
+    let mut sink = SideAskStreamSink::new(request_id.to_string(), cancel_handle.clone(), |event| {
+        emit_event(event)
+    });
 
     let stream_outcome = tokio::select! {
         biased;
@@ -643,15 +649,11 @@ where
     };
 
     let full_text = match &stream_outcome {
-        Ok(output) if sink.full.is_empty() && !output.text.trim().is_empty() => {
-            output.text.clone()
-        }
+        Ok(output) if sink.full.is_empty() && !output.text.trim().is_empty() => output.text.clone(),
         _ => sink.full.clone(),
     };
     let reasoning_text = match &stream_outcome {
-        Ok(output) if sink.reasoning.is_empty() => {
-            output.reasoning.clone().unwrap_or_default()
-        }
+        Ok(output) if sink.reasoning.is_empty() => output.reasoning.clone().unwrap_or_default(),
         _ => sink.reasoning.clone(),
     };
     drop(sink);
@@ -802,10 +804,7 @@ pub(crate) async fn chat_side_ask_stream(
 
 /// 取消指定 request_id 的旁路提问流式请求。
 #[tauri::command]
-pub(crate) fn chat_side_ask_cancel(
-    state: State<'_, AppState>,
-    request_id: String,
-) -> bool {
+pub(crate) fn chat_side_ask_cancel(state: State<'_, AppState>, request_id: String) -> bool {
     state.side_ask().cancel(&request_id)
 }
 
@@ -853,7 +852,11 @@ mod tests {
     #[test]
     fn context_builder_prioritizes_selected_source_message_and_neighbors() {
         let mut messages = Vec::new();
-        messages.push(test_message("m0", "user", "Early question about npm install"));
+        messages.push(test_message(
+            "m0",
+            "user",
+            "Early question about npm install",
+        ));
         messages.push(test_message(
             "m1",
             "assistant",
@@ -868,12 +871,7 @@ mod tests {
             ));
         }
 
-        let ctx = build_conversation_context(
-            &messages,
-            Some("m1"),
-            Some("录本身均已保留空"),
-            "zh",
-        );
+        let ctx = build_conversation_context(&messages, Some("m1"), Some("录本身均已保留空"), "zh");
         assert!(ctx.contains("助手（选中来源）"));
         assert!(ctx.contains("Early question about npm install"));
         assert!(ctx.contains("Later turn 17"));
@@ -935,7 +933,8 @@ mod tests {
         settings.default_models.chat.provider_id = "mock-p".to_string();
         settings.default_models.chat.model = "mock-model".to_string();
 
-        let tmp = std::env::temp_dir().join(format!("kivio-side-ask-test-{}", uuid::Uuid::new_v4()));
+        let tmp =
+            std::env::temp_dir().join(format!("kivio-side-ask-test-{}", uuid::Uuid::new_v4()));
         let state = AppState::new_headless(settings.clone(), tmp.clone());
 
         let mut events: Vec<SideAskStreamEvent> = Vec::new();
@@ -967,9 +966,15 @@ mod tests {
         assert_eq!(result.reason, "done");
         assert_eq!(result.content, "Hello side ask!");
         assert_eq!(result.reasoning, "think ");
-        assert!(events.iter().any(|e| e.kind == "reasoning" && e.delta.as_deref() == Some("think ")));
-        assert!(events.iter().any(|e| e.kind == "delta" && e.delta.as_deref() == Some("Hello ")));
-        assert!(events.iter().any(|e| e.kind == "done" && e.reason.as_deref() == Some("done")));
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "reasoning" && e.delta.as_deref() == Some("think ")));
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "delta" && e.delta.as_deref() == Some("Hello ")));
+        assert!(events
+            .iter()
+            .any(|e| e.kind == "done" && e.reason.as_deref() == Some("done")));
     }
 
     #[tokio::test]
@@ -1035,7 +1040,10 @@ mod tests {
             .collect();
         let built_huge = build_openai_messages("sys".to_string(), &huge_turns, "en");
         assert!(built_huge.len() <= 5 + 1);
-        assert!(built_huge.last().unwrap()["content"].as_str().unwrap().starts_with("9-"));
+        assert!(built_huge.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("9-"));
     }
 
     #[test]
@@ -1074,13 +1082,8 @@ mod tests {
             disabled_key_indices: Vec::new(),
         });
 
-        let resolved = resolve_side_ask_model(
-            &settings,
-            Some("disabled-p"),
-            Some("m1"),
-            None,
-        )
-        .expect("should fall back to enabled provider");
+        let resolved = resolve_side_ask_model(&settings, Some("disabled-p"), Some("m1"), None)
+            .expect("should fall back to enabled provider");
         assert_eq!(resolved.0.id, "enabled-p");
         assert_eq!(resolved.1, "m2");
     }

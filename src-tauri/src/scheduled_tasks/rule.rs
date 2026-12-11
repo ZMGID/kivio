@@ -76,9 +76,7 @@ pub fn validate(rule: &ScheduleRule) -> Result<(), String> {
                 ));
             }
             if patterns.len() > MAX_FILE_WATCH_PATTERNS {
-                return Err(format!(
-                    "文件匹配规则最多支持 {MAX_FILE_WATCH_PATTERNS} 条"
-                ));
+                return Err(format!("文件匹配规则最多支持 {MAX_FILE_WATCH_PATTERNS} 条"));
             }
             if patterns.iter().any(|p| p.trim().is_empty()) {
                 return Err("文件匹配规则不能为空字符串".into());

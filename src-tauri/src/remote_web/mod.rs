@@ -274,10 +274,10 @@ impl RemoteWebGateway {
 
     fn verify_session_cookie(&self, raw_token: &str, ip: IpAddr) -> Option<Uuid> {
         let now = Utc::now();
-        let (session_id, should_flush) =
-            self.auth
-                .lock()
-                .verify_session_cookie_in_memory(raw_token, ip, now);
+        let (session_id, should_flush) = self
+            .auth
+            .lock()
+            .verify_session_cookie_in_memory(raw_token, ip, now);
         if should_flush {
             if let Some(_io) = self.persist_lock.try_lock() {
                 let snapshot = self.auth.lock().stored_snapshot();
@@ -290,10 +290,7 @@ impl RemoteWebGateway {
     fn login(&self, credential: &str, label: &str, ip: IpAddr) -> Result<String, AuthError> {
         let _io = self.persist_lock.lock();
         let now = Utc::now();
-        let prepared = self
-            .auth
-            .lock()
-            .prepare_login(credential, label, ip, now)?;
+        let prepared = self.auth.lock().prepare_login(credential, label, ip, now)?;
         auth::persist_auth(&self.root, &prepared.candidate)?;
         let mut auth = self.auth.lock();
         let (_, token) = auth.commit_login(prepared);

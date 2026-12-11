@@ -223,7 +223,9 @@ impl ImActiveTurns {
             .values_mut()
             .filter(|turn| {
                 let origin = &turn.scope;
-                turn.signals.as_ref().is_some_and(|signals| !signals.is_closed())
+                turn.signals
+                    .as_ref()
+                    .is_some_and(|signals| !signals.is_closed())
                     && origin.channel_id == scope.channel_id
                     && origin.generation == scope.generation
                     && origin.chat_id == scope.chat_id
@@ -2544,7 +2546,10 @@ mod tests {
             .drain(&("ch".into(), "chat-0".into()), 5, 300)
             .is_empty());
         let latest = buffer.drain(
-            &("ch".into(), format!("chat-{}", ImGroupContextBuffer::MAX_CHATS)),
+            &(
+                "ch".into(),
+                format!("chat-{}", ImGroupContextBuffer::MAX_CHATS),
+            ),
             5,
             300,
         );
@@ -3517,11 +3522,7 @@ mod tests {
             user_a_scope.clone(),
             CancellationToken::new(),
         );
-        emit(
-            &turns,
-            "run-1",
-            ChatRunEvent::RunStarted { recovery: None },
-        );
+        emit(&turns, "run-1", ChatRunEvent::RunStarted { recovery: None });
         request_approval(&turns, "run-1", "approval-1");
 
         // (a) Open or wildcard channels must reject IM-side tool approvals.
@@ -3529,10 +3530,13 @@ mod tests {
         open_channel.require_pairing = false;
         open_channel.allowed_senders.clear();
         assert!(authorize_im_tool_approval(&open_channel, &turns, &user_a_scope, None).is_err());
-        assert!(
-            authorize_im_tool_approval(&open_channel, &turns, &user_a_scope, Some("approval-1"))
-                .is_err()
-        );
+        assert!(authorize_im_tool_approval(
+            &open_channel,
+            &turns,
+            &user_a_scope,
+            Some("approval-1")
+        )
+        .is_err());
 
         let mut wildcard_channel = qq_channel();
         wildcard_channel.require_pairing = true;

@@ -963,7 +963,9 @@ mod template_tests {
         assert!(!rendered.contains("super-secret"));
         assert!(!rendered.contains("secret123"));
         assert!(rendered.contains("Auth=<webhook-data-cred1234>[redacted]</webhook-data-cred1234>"));
-        assert!(rendered.contains("Token=<webhook-data-cred1234>[redacted]</webhook-data-cred1234>"));
+        assert!(
+            rendered.contains("Token=<webhook-data-cred1234>[redacted]</webhook-data-cred1234>")
+        );
         assert!(rendered.contains("Repo=<webhook-data-cred1234>kivio</webhook-data-cred1234>"));
     }
 

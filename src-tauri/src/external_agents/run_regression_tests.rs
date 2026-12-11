@@ -2218,7 +2218,8 @@ fn kivio_server_orchestration_discovers_and_launches_each_local_cli() {
                 state.chat_runtime().begin_generation(&parent.id);
                 register_run(app, &parent.id, &run_id, "catalog-message", 0);
                 if def.id == "antigravity" {
-                    let receipt = mcp_successful(&client, &lease, "delegate_task", task.clone()).await;
+                    let receipt =
+                        mcp_successful(&client, &lease, "delegate_task", task.clone()).await;
                     assert!(
                         state
                             .chat_protocol()

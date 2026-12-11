@@ -476,7 +476,11 @@ fn validate_media_reference_paths_in(paths: &[Value], data_root: &Path) -> ApiRe
             allowed_asset(relative)
                 && relative.components().next().is_some_and(|first| {
                     matches!(
-                        first.as_os_str().to_string_lossy().to_ascii_lowercase().as_str(),
+                        first
+                            .as_os_str()
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .as_str(),
                         "media-station" | "media_station" | "conversations"
                     )
                 })
@@ -625,7 +629,8 @@ fn automation_save_has_forbidden_nodes(
         let unchanged_node = existing.nodes.iter().any(|prev| {
             prev.id == node.id && prev.node_type == node.node_type && prev.data == node.data
         });
-        if !unchanged_node || incoming_sources(next, &node.id) != incoming_sources(existing, &node.id)
+        if !unchanged_node
+            || incoming_sources(next, &node.id) != incoming_sources(existing, &node.id)
         {
             return true;
         }
@@ -718,7 +723,10 @@ fn validate_args(app: &AppHandle, cmd: &str, args: &Value) -> ApiResult<()> {
     }
 
     if cmd == "automation_test_node" {
-        let id = args.get("id").and_then(Value::as_str).ok_or_else(ApiError::forbidden)?;
+        let id = args
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(ApiError::forbidden)?;
         let node_id = args
             .get("nodeId")
             .or_else(|| args.get("node_id"))
@@ -859,15 +867,12 @@ mod tests {
         std::fs::write(&wrong_prefix, b"no").unwrap();
         std::fs::write(&outside_file, b"no").unwrap();
 
-        let valid_res = validate_pasted_paths(&[Value::String(
-            valid_file.to_string_lossy().into_owned(),
-        )]);
-        let wrong_prefix_res = validate_pasted_paths(&[Value::String(
-            wrong_prefix.to_string_lossy().into_owned(),
-        )]);
-        let outside_res = validate_pasted_paths(&[Value::String(
-            outside_file.to_string_lossy().into_owned(),
-        )]);
+        let valid_res =
+            validate_pasted_paths(&[Value::String(valid_file.to_string_lossy().into_owned())]);
+        let wrong_prefix_res =
+            validate_pasted_paths(&[Value::String(wrong_prefix.to_string_lossy().into_owned())]);
+        let outside_res =
+            validate_pasted_paths(&[Value::String(outside_file.to_string_lossy().into_owned())]);
 
         let _ = std::fs::remove_file(&valid_file);
         let _ = std::fs::remove_file(&wrong_prefix);
@@ -925,18 +930,24 @@ mod tests {
         assert!(!settings_security_changed(&base, &benign));
 
         let mut working_dir_changed = base.clone();
-        working_dir_changed.chat_tools.native_tools.working_directory = "/tmp/other".into();
+        working_dir_changed
+            .chat_tools
+            .native_tools
+            .working_directory = "/tmp/other".into();
         assert!(settings_security_changed(&base, &working_dir_changed));
 
         let mut hooks_changed = base.clone();
-        hooks_changed.chat_tools.hooks.push(crate::settings::HookDef {
-            id: "h1".into(),
-            event: "turn_end".into(),
-            enabled: true,
-            kind: "command".into(),
-            script: "whoami".into(),
-            ..Default::default()
-        });
+        hooks_changed
+            .chat_tools
+            .hooks
+            .push(crate::settings::HookDef {
+                id: "h1".into(),
+                event: "turn_end".into(),
+                enabled: true,
+                kind: "command".into(),
+                script: "whoami".into(),
+                ..Default::default()
+            });
         assert!(settings_security_changed(&base, &hooks_changed));
 
         let mut mcp_added = base.clone();
@@ -1024,7 +1035,10 @@ mod tests {
                 serde_json::json!([{"id": "p1", "type": kind, "data": {"command": "id"}}]),
                 serde_json::json!([]),
             );
-            assert!(automation_save_has_forbidden_nodes(&created, None), "{kind}");
+            assert!(
+                automation_save_has_forbidden_nodes(&created, None),
+                "{kind}"
+            );
             assert!(
                 !automation_save_has_forbidden_nodes(&created, Some(&created)),
                 "{kind} unchanged"

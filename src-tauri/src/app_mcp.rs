@@ -3351,7 +3351,10 @@ mod tests {
             ("mcp_Kivio-server_tool_call", Some("tool_call")),
             ("Run mcp_Kivio-server_delegate_task", Some("delegate_task")),
             ("Calling Kivio-server.tool_call (MCP)", Some("tool_call")),
-            ("kivio-server:orchestrator_capabilities", Some("orchestrator_capabilities")),
+            (
+                "kivio-server:orchestrator_capabilities",
+                Some("orchestrator_capabilities"),
+            ),
             ("mcp__kivio_server__html_render", Some("html_render")),
             ("Kivio-server/schedule", Some("schedule")),
             ("Bash", None),
@@ -3363,10 +3366,18 @@ mod tests {
         ] {
             assert_eq!(kivio_server_tool_name(raw), expected, "raw={raw}");
         }
-        assert!(is_kivio_mcp_approval_params(&json!({"serverName": "Kivio-server"})));
-        assert!(is_kivio_mcp_approval_params(&json!({"_meta": {"server_name": "kivio-server"}})));
-        assert!(is_kivio_mcp_approval_params(&json!({"toolName": "mcp__Kivio-server__delegate_task"})));
-        assert!(!is_kivio_mcp_approval_params(&json!({"serverName": "calendar"})));
+        assert!(is_kivio_mcp_approval_params(
+            &json!({"serverName": "Kivio-server"})
+        ));
+        assert!(is_kivio_mcp_approval_params(
+            &json!({"_meta": {"server_name": "kivio-server"}})
+        ));
+        assert!(is_kivio_mcp_approval_params(
+            &json!({"toolName": "mcp__Kivio-server__delegate_task"})
+        ));
+        assert!(!is_kivio_mcp_approval_params(
+            &json!({"serverName": "calendar"})
+        ));
         assert!(!is_kivio_mcp_approval_params(&json!({"toolName": "Bash"})));
 
         let empty = std::collections::HashSet::new();

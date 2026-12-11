@@ -202,7 +202,11 @@ fn project_event(
             text,
             content,
         } => {
-            if state.segments.iter().any(|segment| segment.id == *segment_id) {
+            if state
+                .segments
+                .iter()
+                .any(|segment| segment.id == *segment_id)
+            {
                 tx.prepare_cached("DELETE FROM text_parts WHERE lane=?1")?
                     .execute([CONTENT])?;
                 tx.prepare_cached("DELETE FROM text_parts WHERE lane=?1 AND segment=?2")?

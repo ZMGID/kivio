@@ -459,7 +459,6 @@ impl AuthStore {
             session.session_id == session_id && session.expires_at > now.timestamp_millis()
         })
     }
-
 }
 
 fn append_session(sessions: &mut Vec<StoredSession>, session: StoredSession, now: DateTime<Utc>) {

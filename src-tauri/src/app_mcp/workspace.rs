@@ -910,7 +910,10 @@ mod tests {
                 .running_snapshot(thread, &run_id, "approval-message")
                 .unwrap_or_else(|| panic!("No approval run was registered for {thread}"))
                 .pending_interactions;
-            assert!(pending.is_empty(), "unexpected approval prompt: {pending:?}");
+            assert!(
+                pending.is_empty(),
+                "unexpected approval prompt: {pending:?}"
+            );
         };
         let launch_id = "conv_launch_workspace";
         let mut launch_source = conversation.clone();

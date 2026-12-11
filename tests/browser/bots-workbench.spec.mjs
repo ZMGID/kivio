@@ -553,7 +553,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await page.screenshot({ path: testInfo.outputPath('03-bot-home-kickoff.png') })
 
   // 3b. 打开右侧面板验证顶部四枚固定胶囊（主页 / 记忆 / 聊天 / 文件）、身份栏与「还没有事项」空态
-  const titlebarItemsBtn = page.getByTitle('打开事项看板')
+  const titlebarItemsBtn = page.locator('[data-bot-titlebar-pill]')
   await titlebarItemsBtn.click()
   await page.mouse.move(12, 12)
   await expect(page.getByText('还没有事项')).toBeVisible()
@@ -567,7 +567,7 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await botsToggleBtn.click()
   await page.screenshot({ path: testInfo.outputPath('03b-bot-sidebar-collapsed.png') })
   await botsToggleBtn.click()
-  await expect(titlebarItemsBtn).toContainText('1')
+  await expect(titlebarItemsBtn).toContainText('首席日常助理')
 
   await expect(page.getByText('确认周报分发范围与图表形式')).toBeVisible()
   const fullSyncOption = page.getByRole('button', { name: /全员同步（含亮色 HTML 看板）/ })
@@ -618,9 +618,9 @@ test('full Bot lifecycle in real browser: create from template, kickoff folding,
   await dockTabs.getByRole('button', { name: '主页', exact: true }).click()
   await dock.getByRole('button', { name: 'Bot 设置', exact: true }).click()
   await expect(dock.getByRole('button', { name: '复制路径' })).toBeVisible()
-  await expect(dock.getByText('继承全局个人偏好（L1 只读）')).toBeVisible()
-  await expect(dock.getByText('夜间无工具记忆整理（Tidy-Up）')).toBeVisible()
-  await expect(dock.getByText('外部渠道连接器（单槽位）')).toBeVisible()
+  await expect(dock.getByText('继承全局个人偏好')).toBeVisible()
+  await expect(dock.getByText('夜间自动整理记忆')).toBeVisible()
+  await expect(dock.getByText('外部消息渠道')).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('06-bot-settings.png') })
 
   const runtimeTrigger = dock.getByRole('button', { name: '代理', exact: true })

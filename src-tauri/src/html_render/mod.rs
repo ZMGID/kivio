@@ -974,8 +974,8 @@ fn load_local_html(reference: &str, roots: &[ImageRoot]) -> Result<String, Strin
             "HTML must be between 1 and {MAX_HTML_INPUT} bytes."
         ));
     }
-    let html = String::from_utf8(bytes)
-        .map_err(|_| format!("{reference} must be UTF-8 encoded HTML."))?;
+    let html =
+        String::from_utf8(bytes).map_err(|_| format!("{reference} must be UTF-8 encoded HTML."))?;
     if !has_html_document_start(&html) {
         return Err(format!(
             "{reference} does not start with <!doctype html> or <html>. Pass a complete HTML file or pass html instead."
@@ -1834,14 +1834,23 @@ mod tests {
         ] {
             assert!(!is_valid_render_attachment_id(invalid), "{invalid}");
         }
-        assert_eq!(validate_render("<p>x</p>", " title ", MIN_HEIGHT), Ok(MIN_HEIGHT));
+        assert_eq!(
+            validate_render("<p>x</p>", " title ", MIN_HEIGHT),
+            Ok(MIN_HEIGHT)
+        );
         assert!(validate_render("", "title", MIN_HEIGHT).is_err());
         assert!(validate_render("x", "   ", MIN_HEIGHT).is_err());
         assert!(validate_render("x", &"a".repeat(MAX_TITLE + 1), MIN_HEIGHT).is_err());
         assert!(validate_render("x", &format!("{}a", " ".repeat(MAX_TITLE)), MIN_HEIGHT).is_err());
         assert_eq!(validate_render("x", "title", 2500), Ok(2500));
-        assert_eq!(validate_render("x", "title", MAX_HEIGHT + 1), Ok(MAX_HEIGHT));
-        assert_eq!(validate_render("x", "title", MIN_HEIGHT - 1), Ok(MIN_HEIGHT));
+        assert_eq!(
+            validate_render("x", "title", MAX_HEIGHT + 1),
+            Ok(MAX_HEIGHT)
+        );
+        assert_eq!(
+            validate_render("x", "title", MIN_HEIGHT - 1),
+            Ok(MIN_HEIGHT)
+        );
         assert!(validate_html(&"x".repeat(MAX_HTML_INPUT + 1)).is_err());
         let definitions = tool_definitions();
         assert_eq!(definitions[0]["name"], HTML_RENDER_TOOL);
@@ -2377,8 +2386,11 @@ mod tests {
         );
 
         let page_file = root.join("chart.html");
-        fs::write(&page_file, "<!doctype html><html><body><p>From file</p></body></html>")
-            .unwrap();
+        fs::write(
+            &page_file,
+            "<!doctype html><html><body><p>From file</p></body></html>",
+        )
+        .unwrap();
         let from_path = call_render_in_directory(
             &root,
             &json!({"path": page_file.to_string_lossy(), "title": "From Path"}),

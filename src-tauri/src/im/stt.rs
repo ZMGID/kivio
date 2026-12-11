@@ -528,7 +528,8 @@ mod tests {
             post(move |body: Bytes| {
                 let tx = tx.clone();
                 async move {
-                    tx.send(String::from_utf8_lossy(&body).into_owned()).unwrap();
+                    tx.send(String::from_utf8_lossy(&body).into_owned())
+                        .unwrap();
                     Json(json!({"text": "fallback ok"}))
                 }
             }),

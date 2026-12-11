@@ -480,9 +480,14 @@ pub(crate) fn call_mcp(
     arguments: Value,
 ) -> Result<Value, String> {
     let boundary = ToolBoundary::for_conversation(app, conversation_id, true);
-    dispatch_mcp(app, conversation_id, read_only, &boundary, arguments, |task| {
-        start_run(app, task, RunTrigger::Manual, None)
-    })
+    dispatch_mcp(
+        app,
+        conversation_id,
+        read_only,
+        &boundary,
+        arguments,
+        |task| start_run(app, task, RunTrigger::Manual, None),
+    )
 }
 
 fn dispatch_mcp<R: Runtime>(
@@ -784,10 +789,18 @@ mod tests {
         arguments: Value,
     ) -> Result<Value, String> {
         let boundary = ToolBoundary::from_app_settings(app, true);
-        dispatch_mcp(app, conversation_id, read_only, &boundary, arguments, |task| {
-            let (run, _) = service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
-            Ok(run)
-        })
+        dispatch_mcp(
+            app,
+            conversation_id,
+            read_only,
+            &boundary,
+            arguments,
+            |task| {
+                let (run, _) =
+                    service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                Ok(run)
+            },
+        )
     }
 
     #[test]
@@ -1152,20 +1165,15 @@ mod tests {
                 "schedule": { "kind": "fileWatch", "path": "inbox", "patterns": ["*.csv"] }
             }),
             |task| {
-                let (run, _) = service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                let (run, _) =
+                    service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
                 Ok(run)
             },
         );
         assert!(ok.is_ok(), "workspace inbox should be allowed: {ok:?}");
 
         // Out-of-workspace paths (`..`, absolute outside, `/`, `~`) must be rejected.
-        for bad_path in [
-            "../outside",
-            outside.to_str().unwrap(),
-            "/",
-            "~",
-            "~/.ssh",
-        ] {
+        for bad_path in ["../outside", outside.to_str().unwrap(), "/", "~", "~/.ssh"] {
             let err = dispatch_mcp(
                 app,
                 "caller",
@@ -1202,7 +1210,8 @@ mod tests {
                 "precheck": { "command": "test -f ready.flag" }
             }),
             |task| {
-                let (run, _) = service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
+                let (run, _) =
+                    service(app).queue_run(&task, RunTrigger::Manual, None, now_secs())?;
                 Ok(run)
             },
         )

@@ -9,7 +9,6 @@ pub use app_mcp::stdio::{run_stdio_mcp_bridge, STDIO_MCP_BRIDGE_ARG};
 pub mod automation;
 pub mod backup;
 pub mod bots;
-pub mod im;
 pub mod capture_geometry;
 pub mod chat;
 pub mod commands;
@@ -24,6 +23,7 @@ pub mod external_agents;
 pub mod fonts;
 mod html_preview;
 mod html_render;
+pub mod im;
 pub mod lens;
 pub mod lens_commands;
 #[cfg(any(target_os = "macos", test))]

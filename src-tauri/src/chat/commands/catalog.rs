@@ -349,20 +349,22 @@ pub(crate) async fn chat_session_skills(
         let app = app.clone();
         let id = conversation_id.clone();
         let working_directory = settings.chat_tools.native_tools.working_directory.clone();
-        tauri::async_runtime::spawn_blocking(move || -> Result<(std::path::PathBuf, bool), String> {
-            let conversation = crate::chat::history_projection::get_metadata(&app, &id)?;
-            let skills_changed = crate::bots::check_and_refresh_bot_skills(&app, &conversation);
-            let dir = if conversation.agent_runtime.is_external() {
-                crate::external_agents::workspace::resolve_loaded_cwd(&app, &conversation)?
-            } else {
-                crate::chat::storage::resolve_conversation_working_directory(
-                    &app,
-                    &conversation,
-                    &working_directory,
-                )?
-            };
-            Ok((dir, skills_changed))
-        })
+        tauri::async_runtime::spawn_blocking(
+            move || -> Result<(std::path::PathBuf, bool), String> {
+                let conversation = crate::chat::history_projection::get_metadata(&app, &id)?;
+                let skills_changed = crate::bots::check_and_refresh_bot_skills(&app, &conversation);
+                let dir = if conversation.agent_runtime.is_external() {
+                    crate::external_agents::workspace::resolve_loaded_cwd(&app, &conversation)?
+                } else {
+                    crate::chat::storage::resolve_conversation_working_directory(
+                        &app,
+                        &conversation,
+                        &working_directory,
+                    )?
+                };
+                Ok((dir, skills_changed))
+            },
+        )
         .await
         .map_err(|e| format!("resolve session skill directory: {e}"))??
     };
