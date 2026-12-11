@@ -11,6 +11,8 @@
 //! 解析器是**纯函数**：不碰 `AppHandle`、不写盘。内联图片原样吐给调用方，由导入命令决定
 //! 落到哪个对话的附件目录——那才是知道对话 id 的地方。
 
+use super::providers::antigravity::AntigravityReplyText;
+use super::session::acp::{acp_has_nonzero_exit, acp_result_content};
 use super::session::codex_app_server::codex_message_phase;
 use serde_json::Value;
 use uuid::Uuid;
@@ -897,6 +899,17 @@ pub(crate) fn codex_turn_item_text(item: Option<&Value>) -> Option<(&'static str
 /// **chunk 是逐片来的**，同类连续片段要拼成一条消息——每片单独成条的话，一句话会在界面上
 /// 碎成几十条气泡。角色切换靠 chunk 的类型变化驱动，出口再统一 `coalesce_adjacent` 兜一道。
 pub fn parse_acp_updates(updates: &[Value]) -> Vec<ImportedMessage> {
+    parse_acp_history(updates, None)
+}
+
+pub(super) fn parse_antigravity_acp_updates(updates: &[Value]) -> Vec<ImportedMessage> {
+    parse_acp_history(updates, Some(AntigravityReplyText::default()))
+}
+
+fn parse_acp_history(
+    updates: &[Value],
+    mut antigravity_text: Option<AntigravityReplyText>,
+) -> Vec<ImportedMessage> {
     let mut out: Vec<ImportedMessage> = Vec::new();
     let mut pending = Pending::default();
 
@@ -911,18 +924,30 @@ pub fn parse_acp_updates(updates: &[Value]) -> Vec<ImportedMessage> {
             .get("sessionUpdate")
             .and_then(Value::as_str)
             .unwrap_or("");
+        if matches!(
+            kind,
+            "user_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update"
+        ) {
+            if let Some(filter) = &mut antigravity_text {
+                append_acp_text(&mut pending, filter.finish(), false);
+            }
+        }
         match kind {
             "user_message_chunk" => {
                 switch_role(&mut pending, &mut out, "user", 0);
-                append_acp_text(&mut pending, update, false);
+                append_acp_text(&mut pending, acp_content_text(update), false);
             }
             "agent_message_chunk" => {
                 switch_role(&mut pending, &mut out, "assistant", 0);
-                append_acp_text(&mut pending, update, false);
+                let mut text = acp_content_text(update);
+                if let Some(filter) = &mut antigravity_text {
+                    text = filter.push(&text);
+                }
+                append_acp_text(&mut pending, text, false);
             }
             "agent_thought_chunk" => {
                 switch_role(&mut pending, &mut out, "assistant", 0);
-                append_acp_text(&mut pending, update, true);
+                append_acp_text(&mut pending, acp_content_text(update), true);
             }
             "tool_call" => {
                 switch_role(&mut pending, &mut out, "assistant", 0);
@@ -975,6 +1000,9 @@ pub fn parse_acp_updates(updates: &[Value]) -> Vec<ImportedMessage> {
         }
     }
 
+    if let Some(filter) = &mut antigravity_text {
+        append_acp_text(&mut pending, filter.finish(), false);
+    }
     if let Some(done) = pending.finish() {
         out.push(done);
     }
@@ -982,9 +1010,9 @@ pub fn parse_acp_updates(updates: &[Value]) -> Vec<ImportedMessage> {
 }
 
 /// chunk 的 `content` 可能是 `{type:"text",text}`、块数组，或裸字符串。
-fn append_acp_text(pending: &mut Pending, update: &Value, is_reasoning: bool) {
+fn acp_content_text(update: &Value) -> String {
     let Some(content) = update.get("content") else {
-        return;
+        return String::new();
     };
     let mut collected = String::new();
     match content {
@@ -1003,6 +1031,10 @@ fn append_acp_text(pending: &mut Pending, update: &Value, is_reasoning: bool) {
         }
         _ => {}
     }
+    collected
+}
+
+fn append_acp_text(pending: &mut Pending, collected: String, is_reasoning: bool) {
     let kind = if is_reasoning {
         ChatMessageSegmentKind::Reasoning
     } else {
@@ -1104,50 +1136,58 @@ fn merge_acp_tool_metadata(record: &mut ToolCallRecord, update: &Value) {
 }
 
 fn apply_acp_tool_status(pending: &mut Pending, out: &mut Vec<ImportedMessage>, update: &Value) {
+    let Some(update) = update.as_object() else {
+        return;
+    };
     let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
         return;
     };
-    let status = update.get("status").and_then(Value::as_str).unwrap_or("");
-    let raw_text = update
-        .get("content")
-        .map(crate::external_agents::session::acp::flatten_acp_tool_content)
-        .filter(|text| !text.is_empty())
-        .or_else(|| {
-            update
-                .pointer("/rawOutput/output")
-                .or_else(|| update.pointer("/rawOutput/text"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-    let text = if raw_text.is_empty() {
-        String::new()
-    } else {
-        crate::external_agents::session::acp::explain_acp_agent_policy_error(&raw_text)
+    let text = acp_result_content(update, None);
+    let nonzero_exit = acp_has_nonzero_exit(update);
+    let status = match update.get("status").and_then(Value::as_str) {
+        Some("pending") => ToolCallStatus::Pending,
+        Some("in_progress" | "in progress" | "running") => ToolCallStatus::Running,
+        Some("completed" | "complete" | "succeeded" | "success") => {
+            if nonzero_exit {
+                ToolCallStatus::Error
+            } else {
+                ToolCallStatus::Success
+            }
+        }
+        Some("failed" | "failure" | "error") => ToolCallStatus::Error,
+        Some("cancelled" | "canceled") => ToolCallStatus::Cancelled,
+        None if text.is_some() => {
+            if nonzero_exit {
+                ToolCallStatus::Error
+            } else {
+                ToolCallStatus::Success
+            }
+        }
+        _ => return,
     };
-    if status.is_empty() && text.is_empty() {
-        return;
-    }
-    let is_error = status == "failed" || status == "error";
-    if text.is_empty() {
-        // 只有状态没有正文：单独标一下，别把 result_preview 写成空串。
-        for record in pending.tool_calls.iter_mut().chain(
+    let record = pending
+        .tool_calls
+        .iter_mut()
+        .chain(
             out.iter_mut()
                 .rev()
                 .flat_map(|m| m.message.tool_calls.iter_mut()),
-        ) {
-            if record.id == id {
-                record.status = if is_error {
-                    ToolCallStatus::Error
-                } else {
-                    ToolCallStatus::Success
-                };
-                return;
-            }
-        }
+        )
+        .find(|record| record.id == id);
+    let Some(record) = record else {
         return;
+    };
+    record.status = status;
+    if let Some(text) = text {
+        if matches!(
+            record.status,
+            ToolCallStatus::Error | ToolCallStatus::Cancelled
+        ) {
+            record.error = Some(truncate_tool_result(&text));
+        } else {
+            record.result_preview = Some(truncate_tool_result(&text));
+        }
     }
-    resolve_tool_result(pending, out, id, |_| truncate_tool_result(&text), is_error);
 }
 
 #[cfg(test)]

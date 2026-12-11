@@ -464,6 +464,124 @@ test('renders saved web searches at the same height as command rows', async ({ p
   await expect(group.getByRole('button', { name: /Kivio releases/ })).toBeVisible()
 })
 
+test('renders Antigravity native CI commands, background tasks, and truncated logs cleanly', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 480, height: 720 })
+  await open(page)
+  await page.evaluate(() => {
+    const mkExec = (id, title, toolSummary, command, status, preview, exitCode) => {
+      const structured_content = {
+        sessionUpdate: 'tool_call',
+        kind: 'execute',
+        name: 'run_command',
+        title,
+        rawInput: { CommandLine: command, WaitMsBeforeAsync: 5000, toolSummary },
+        ...(exitCode !== undefined ? { rawOutput: { exit_code: exitCode } } : {}),
+      }
+      return {
+        id,
+        name: title,
+        status,
+        source: 'external_cli',
+        arguments: JSON.stringify(structured_content),
+        structured_content,
+        result_preview: preview,
+      }
+    }
+    const tools = [
+      mkExec(
+        'ci-jobs',
+        'gh run view 48740289610 --json jobs',
+        'Check CI run 48740289610 jobs status',
+        'gh run view 48740289610 --json jobs',
+        'success',
+        [
+          "The tool's output was truncated due to being too long. You can find the full output in a file at file:///Users/zmair/.gemini/antigravity-cli/brain/demo/.system_generated/steps/304/output.txt.",
+          '',
+          'Here is a preview with the middle of the output truncated:',
+          'Duration: 19s',
+          'Command exited with code 0.',
+          '',
+          'Command output:',
+          '\r\r⣾\r\r⣽\r149830584227 browser-tests: completed/success',
+          '149830584502 Rust (windows-latest): completed / failure | Run cargo test',
+          '149830584512 quality: in_progress/',
+          'long-diagnostic-line-' + 'x'.repeat(160),
+        ].join('\n'),
+        0,
+      ),
+      mkExec(
+        'ci-watch',
+        'gh run watch 48740289610 --exit-status --compact',
+        'Watch main CI run 48740289610',
+        'gh run watch 48740289610 --exit-status --compact',
+        'success',
+        [
+          'Created At: 2026-12-11T15:55:22+08:00',
+          'Tool is running as a background task with task id: 613bd736-f29f-4198-8b63-b8e31af2aa8d/task-400',
+          'Task Description: gh run watch 48740289610 --exit-status --compact',
+          'Task logs are available at: file:///Users/zmair/.gemini/antigravity-cli/brain/demo/.system_generated/tasks/task-400.log',
+          'Log output:',
+          'Watching CI run 48740289610',
+        ].join('\n'),
+      ),
+      mkExec(
+        'pr-fail',
+        'gh pr view 999',
+        'Check PR #999',
+        'gh pr view 999',
+        'error',
+        'Command exited with code 1.\n\nCommand output:\nno pull requests found for branch "main"',
+        1,
+      ),
+    ]
+    chatTimeline.showConversation({
+      id: 'agy-native-ci',
+      messages: [
+        {
+          id: 'agy-ci-answer',
+          role: 'assistant',
+          timestamp: 1,
+          content: '已核对最新 CI 运行状态。',
+          tool_calls: tools,
+          segments: [
+            ...tools.map(({ id }, order) => ({ id: `segment-${id}`, kind: 'tool', phase: 'tool_loop', order, tool_call_id: id })),
+            { id: 'answer', kind: 'text', phase: 'answer', order: tools.length, text: '已核对最新 CI 运行状态。' },
+          ],
+        },
+      ],
+    })
+  })
+  const work = page.locator('[data-message-id="agy-ci-answer"]')
+  await work.getByRole('button', { name: /^Worked/, expanded: false }).click()
+  const cluster = work.locator('[data-tool-call-cluster]')
+  const summary = cluster.locator(':scope > button')
+  if (await summary.getAttribute('aria-expanded') === 'false') await summary.click()
+  const activity = cluster.locator('[data-work-scroll]')
+
+  await activity.getByRole('button', { name: /Check CI run 48740289610 jobs status/ }).click()
+  await expect(activity.getByText('退出码 0')).toBeVisible()
+  await expect(activity.getByText('19s')).toBeVisible()
+  await expect(activity.getByText('browser-tests', { exact: true })).toBeVisible()
+  await expect(activity.getByText('Rust (windows-latest)', { exact: true })).toBeVisible()
+  await expect(activity.getByRole('button', { name: '查看完整输出' })).toBeVisible()
+  await expect(activity).not.toContainText('WaitMsBeforeAsync')
+  await expect(activity).not.toContainText('⣾')
+  const pre = activity.locator('pre.custom-scrollbar').first()
+  expect(await pre.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true)
+  expect(await activity.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  await page.screenshot({ path: testInfo.outputPath('antigravity-native-ci-output.png'), animations: 'disabled' })
+
+  await activity.getByRole('button', { name: /Watch main CI run 48740289610/ }).click()
+  await expect(activity.getByText('后台任务 · task-400')).toBeVisible()
+  await expect(activity.getByRole('button', { name: '查看任务日志' })).toBeVisible()
+
+  await activity.getByRole('button', { name: /Check PR #999/ }).click()
+  await expect(activity.getByText('退出码 1')).toBeVisible()
+  await expect(activity.getByText('no pull requests found for branch "main"')).toBeVisible()
+  expect(await activity.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  await page.screenshot({ path: testInfo.outputPath('antigravity-native-bg-and-error.png'), animations: 'disabled' })
+})
+
 test('shows Antigravity file actions and command targets in saved activity', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 960, height: 480 })
   await open(page)

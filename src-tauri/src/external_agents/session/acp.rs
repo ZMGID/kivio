@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::acp_terminal::{AcpTerminalHost, TerminalReply};
+use crate::external_agents::providers::antigravity::AntigravityReplyText;
 use crate::external_agents::session::live::{
     ApprovalAsk, ApprovalBridge, ApprovalDecision, SessionCommand, TurnDelivery,
 };
@@ -1847,7 +1848,105 @@ fn acp_is_terminal_failure(status: &str) -> bool {
     )
 }
 
-fn acp_result_content(
+pub(crate) fn acp_raw_exit_code(update: &serde_json::Map<String, Value>) -> Option<i64> {
+    let raw = update.get("rawOutput")?;
+    raw.get("exit_code")
+        .or_else(|| raw.get("exitCode"))
+        .and_then(Value::as_i64)
+}
+
+pub(crate) fn acp_has_nonzero_exit(update: &serde_json::Map<String, Value>) -> bool {
+    acp_raw_exit_code(update).is_some_and(|code| code != 0)
+}
+
+fn strip_ansi_escapes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_braille_spinner_only(segment: &str) -> bool {
+    let trimmed = segment.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_whitespace() || ('\u{2800}'..='\u{28ff}').contains(&ch))
+}
+
+/// Normalize PTY control artifacts (ANSI escapes and `\r`-overwritten spinner frames like `gh`'s
+/// Braille spinner) so live and imported tool previews preserve real command output.
+pub(crate) fn sanitize_acp_terminal_output(text: String) -> String {
+    if !text.contains('\r') && !text.contains('\x1b') {
+        return text;
+    }
+    let cleaned = if text.contains('\x1b') {
+        strip_ansi_escapes(&text)
+    } else {
+        text
+    };
+    let normalized = cleaned.replace("\r\n", "\n");
+    if !normalized.contains('\r') {
+        return normalized;
+    }
+    let trailing_newline = normalized.ends_with('\n');
+    let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    let mut lines = Vec::new();
+    for line in body.split('\n') {
+        if !line.contains('\r') {
+            lines.push(line);
+            continue;
+        }
+        if let Some(final_segment) = line
+            .split('\r')
+            .rev()
+            .find(|seg| !seg.trim().is_empty() && !is_braille_spinner_only(seg))
+        {
+            lines.push(final_segment);
+        }
+    }
+    let mut out = lines.join("\n");
+    if trailing_newline && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+pub(crate) fn acp_result_content(
     update: &serde_json::Map<String, Value>,
     terminals: Option<&AcpTerminalHost>,
 ) -> Option<String> {
@@ -1858,18 +1957,23 @@ fn acp_result_content(
             }
         }
     }
-    let value = update
+    update
         .get("content")
         .or_else(|| update.get("output"))
-        .or_else(|| update.get("result"))?;
-    let text = flatten_acp_tool_blocks(value, terminals);
-    (!text.is_empty()).then(|| explain_acp_agent_policy_error(text))
-}
-
-/// Pull readable text out of ACP `tool_call` content (string, text blocks, or a
-/// `{type:"terminal"}` block whose stdout lives on the host).
-pub(crate) fn flatten_acp_tool_content(content: &Value) -> String {
-    flatten_acp_tool_blocks(content, None)
+        .or_else(|| update.get("result"))
+        .map(|value| flatten_acp_tool_blocks(value, terminals))
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            let raw = update.get("rawOutput")?;
+            ["output", "text"]
+                .into_iter()
+                .filter_map(|key| raw.get(key).and_then(Value::as_str))
+                .find(|text| !text.is_empty())
+                .map(str::to_owned)
+        })
+        .map(sanitize_acp_terminal_output)
+        .filter(|text| !text.is_empty())
+        .map(explain_acp_agent_policy_error)
 }
 
 fn flatten_acp_tool_blocks(content: &Value, terminals: Option<&AcpTerminalHost>) -> String {
@@ -1956,24 +2060,15 @@ fn apply_acp_session_update_ex(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     match session_update {
-        "tool_call" => {
+        "tool_call" | "tool_call_update" => {
             let Some(id) = acp_tool_call_id(update) else {
                 return true;
             };
-            if emitted_tool_ids.insert(id.clone()) {
-                sink(UnifiedAgentEvent::ToolUse {
-                    id,
-                    name: acp_tool_name(update),
-                    input: Value::Object(update.clone()),
-                });
+            let first = emitted_tool_ids.insert(id.clone());
+            if !first && session_update == "tool_call" {
+                return true;
             }
-            true
-        }
-        "tool_call_update" => {
-            let Some(id) = acp_tool_call_id(update) else {
-                return true;
-            };
-            if emitted_tool_ids.insert(id.clone())
+            if first
                 || update.get("rawInput").is_some_and(|input| !input.is_null())
                 || update.get("args").is_some_and(|input| !input.is_null())
                 || update
@@ -1992,6 +2087,7 @@ fn apply_acp_session_update_ex(
                     .get("rawOutput")
                     .and_then(|output| output.get("metadata"))
                     .is_some()
+                || acp_raw_exit_code(update).is_some()
                 || ["title", "toolName", "name"].iter().any(|key| {
                     update
                         .get(*key)
@@ -2006,8 +2102,10 @@ fn apply_acp_session_update_ex(
                 });
             }
             let status = acp_update_status(update);
-            let is_error = status.as_deref().is_some_and(acp_is_terminal_failure);
-            if is_error || status.as_deref().is_some_and(acp_is_terminal_success) {
+            let terminal_success = status.as_deref().is_some_and(acp_is_terminal_success);
+            let is_error = status.as_deref().is_some_and(acp_is_terminal_failure)
+                || (terminal_success && acp_has_nonzero_exit(update));
+            if is_error || terminal_success {
                 sink(UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
                     content: acp_result_content(update, terminals)
@@ -2015,11 +2113,13 @@ fn apply_acp_session_update_ex(
                     structured_content: None,
                     is_error,
                 });
-            } else if let Some(output) = acp_result_content(update, terminals) {
-                sink(UnifiedAgentEvent::ToolPartialOutput {
-                    tool_use_id: id,
-                    output,
-                });
+            } else if session_update == "tool_call_update" {
+                if let Some(output) = acp_result_content(update, terminals) {
+                    sink(UnifiedAgentEvent::ToolPartialOutput {
+                        tool_use_id: id,
+                        output,
+                    });
+                }
             }
             true
         }
@@ -2079,11 +2179,19 @@ impl AcpTextAssembler {
 #[derive(Default)]
 struct AcpUpdateState {
     text: AcpTextAssembler,
+    antigravity_text: Option<AntigravityReplyText>,
     thought: AcpTextAssembler,
     emitted_tools: HashSet<String>,
     context_tokens: Option<u64>,
     context_window: Option<u64>,
     children: HashMap<String, AcpChildState>,
+}
+
+impl AcpUpdateState {
+    fn finish_reply_text(&mut self) -> Option<UnifiedAgentEvent> {
+        let delta = self.antigravity_text.as_mut()?.finish();
+        (!delta.is_empty()).then_some(UnifiedAgentEvent::TextDelta { delta })
+    }
 }
 
 #[derive(Default)]
@@ -2381,6 +2489,14 @@ fn acp_apply_session_update_ex(
         .get("sessionUpdate")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if matches!(
+        session_update,
+        "agent_thought_chunk" | "tool_call" | "tool_call_update"
+    ) {
+        if let Some(event) = state.finish_reply_text() {
+            sink(event);
+        }
+    }
     match session_update {
         "agent_thought_chunk" => {
             // 思考块开始意味着上一条正文消息结束——为正文游标标记边界。
@@ -2397,8 +2513,13 @@ fn acp_apply_session_update_ex(
             state.thought.on_boundary();
             let text = acp_update_text(update);
             if !text.is_empty() {
-                if let Some(delta) = state.text.push_chunk(text) {
-                    sink(UnifiedAgentEvent::TextDelta { delta });
+                if let Some(mut delta) = state.text.push_chunk(text) {
+                    if let Some(filter) = &mut state.antigravity_text {
+                        delta = filter.push(&delta);
+                    }
+                    if !delta.is_empty() {
+                        sink(UnifiedAgentEvent::TextDelta { delta });
+                    }
                 }
             }
         }
@@ -3847,13 +3968,16 @@ async fn acp_read_prompt(
     control: &mut mpsc::Receiver<SessionCommand>,
     mut approvals: Option<&mut ApprovalBridge>,
 ) -> Result<(), String> {
-    let mut update_state = AcpUpdateState::default();
+    let antigravity = prompt_tail == AcpPromptTail::AntigravityWake;
+    let mut update_state = AcpUpdateState {
+        antigravity_text: antigravity.then(AntigravityReplyText::default),
+        ..Default::default()
+    };
     let mut managed_calls = HashSet::new();
     let mut hermes_questions = matches!(permission_fallback, Some(PermissionFallback::Hermes))
         .then(hermes_questions::PendingClarifications::default);
     let mut usage_deadline = None;
-    let mut scheduled_wake =
-        (prompt_tail == AcpPromptTail::AntigravityWake).then(AntigravityWake::default);
+    let mut scheduled_wake = antigravity.then(AntigravityWake::default);
     let outcome: Result<(), String> = async {
         loop {
             match control.try_recv() {
@@ -4164,6 +4288,9 @@ async fn acp_read_prompt(
         }
     }
     .await;
+    if let Some(event) = update_state.finish_reply_text() {
+        let _ = events.send(event).await;
+    }
     if let Some(wake) = scheduled_wake {
         for event in wake.finish_subagents(&outcome) {
             let _ = events.send(event).await;
@@ -7940,17 +8067,23 @@ mod tests {
     #[test]
     fn flatten_acp_tool_content_prefers_text_blocks_over_json() {
         assert_eq!(
-            flatten_acp_tool_content(&json!([{
-                "type": "content",
-                "content": { "type": "text", "text": "hello" }
-            }])),
+            flatten_acp_tool_blocks(
+                &json!([{
+                    "type": "content",
+                    "content": { "type": "text", "text": "hello" }
+                }]),
+                None
+            ),
             "hello"
         );
         assert_eq!(
-            flatten_acp_tool_content(&json!([{
-                "type": "terminal",
-                "terminalId": "term_missing"
-            }])),
+            flatten_acp_tool_blocks(
+                &json!([{
+                    "type": "terminal",
+                    "terminalId": "term_missing"
+                }]),
+                None
+            ),
             ""
         );
     }

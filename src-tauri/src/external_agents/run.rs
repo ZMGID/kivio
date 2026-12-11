@@ -6104,11 +6104,26 @@ fn update_existing_acp_tool(
             }
             changed = true;
         }
-        if let Some(metadata) = input.pointer("/rawOutput/metadata") {
-            payload.insert(
-                "rawOutput".to_string(),
-                serde_json::json!({"metadata": metadata}),
-            );
+        let raw_metadata = input.pointer("/rawOutput/metadata");
+        let raw_exit_code = input
+            .pointer("/rawOutput/exit_code")
+            .or_else(|| input.pointer("/rawOutput/exitCode"))
+            .and_then(serde_json::Value::as_i64);
+        if raw_metadata.is_some() || raw_exit_code.is_some() {
+            let target = payload
+                .entry("rawOutput".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if !target.is_object() {
+                *target = serde_json::json!({});
+            }
+            if let Some(obj) = target.as_object_mut() {
+                if let Some(metadata) = raw_metadata {
+                    obj.insert("metadata".to_string(), metadata.clone());
+                }
+                if let Some(code) = raw_exit_code {
+                    obj.insert("exit_code".to_string(), serde_json::json!(code));
+                }
+            }
             changed = true;
         }
         if changed {
@@ -6394,6 +6409,17 @@ fn apply_external_tool_result(
     } else {
         ToolCallStatus::Success
     };
+    let preview_cap = if record
+        .structured_content
+        .as_ref()
+        .and_then(|value| value.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        == Some("execute")
+    {
+        2400
+    } else {
+        800
+    };
     record.result_preview = if record
         .structured_content
         .as_ref()
@@ -6401,7 +6427,7 @@ fn apply_external_tool_result(
     {
         None
     } else {
-        Some(truncate_for_preview(result_content, 800))
+        Some(truncate_for_preview(result_content, preview_cap))
     };
     record.completed_at = Some(now);
 }
@@ -7005,6 +7031,37 @@ mod tests {
         assert_eq!(payload["locations"][0]["path"], "/tmp/notes.md");
         assert_eq!(payload["_meta"]["x.ai/tool"]["name"], "x_search");
         assert_eq!(payload["_meta"]["traceId"], "t-1");
+    }
+
+    #[test]
+    fn acp_execute_tool_preserves_exit_code_and_longer_command_preview() {
+        let mut record = render_test_record(
+            "gh run view 48740289610",
+            serde_json::json!({
+                "sessionUpdate": "tool_call",
+                "title": "gh run view 48740289610",
+                "kind": "execute",
+                "rawInput": {"CommandLine": "gh run view 48740289610"}
+            }),
+        );
+        let update = serde_json::json!({
+            "sessionUpdate": "tool_call_update",
+            "rawOutput": {"exit_code": 1, "output": "huge output omitted from structured_content"}
+        });
+        assert!(update_existing_acp_tool(
+            &mut record,
+            "gh run view 48740289610",
+            &update
+        ));
+        let payload = record.structured_content.as_ref().unwrap();
+        assert_eq!(payload["rawOutput"]["exit_code"], 1);
+        assert!(payload["rawOutput"].get("output").is_none());
+
+        let long_output = format!("{}final-job-line", "job-line\n".repeat(150));
+        apply_external_tool_result(&mut record, &long_output, true, 5);
+        assert_eq!(record.status, ToolCallStatus::Error);
+        let preview = record.result_preview.as_deref().unwrap();
+        assert!(preview.contains("final-job-line"));
     }
 
     fn render_test_record(name: &str, input: serde_json::Value) -> ToolCallRecord {

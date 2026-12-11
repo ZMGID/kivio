@@ -34,6 +34,12 @@ import { ToolAccessIcon, ToolAgentIcon, ToolArtifactsIcon, ToolAskUserIcon, Tool
 import { ToolBrandIcon } from '../components/ToolBrandIcon'
 import { api } from '../api/tauri'
 import { HistoricalToolResult } from './HistoricalToolResult'
+import {
+  compactTaskId,
+  parseAntigravityCommandOutput,
+  type AntigravityCommandResultView,
+  type CommandCheckStatus,
+} from './antigravityCommandOutput'
 import { useLang, useT, type I18n, type Lang } from '../components/i18n'
 import { automationHash, setHash } from './chatRoutes'
 import { loadAttachmentDataUrl } from './attachmentPreview'
@@ -503,6 +509,87 @@ function StreamingToolOutput({ output }: { output: string }) {
     <pre ref={ref} tabIndex={0} className="custom-scrollbar max-h-40 overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-neutral-500">
       {output}
     </pre>
+  )
+}
+
+const COMMAND_CHECK_TONE: Record<CommandCheckStatus, string> = {
+  passed: 'text-success',
+  failed: 'text-danger',
+  pending: 'text-warning',
+  skipped: 'text-muted-foreground',
+}
+
+function commandCheckLabel(t: I18n, status: CommandCheckStatus): string {
+  switch (status) {
+    case 'passed': return t.prChecksSuccess
+    case 'failed': return t.prChecksFailure
+    case 'pending': return t.prChecksPending
+    case 'skipped': return t.prChecksSkipped
+  }
+}
+
+function AntigravityCommandResult({ view }: { view: AntigravityCommandResultView }) {
+  const t = useT()
+  const hasMeta = Boolean(view.backgroundTask || view.exitCode !== undefined || view.duration || view.truncated || view.outputFilePath)
+  const exitTone = view.exitCode === undefined
+    ? ''
+    : view.exitCode === 0
+      ? 'text-muted-foreground'
+      : 'text-danger font-medium'
+  return (
+    <div className="min-w-0 space-y-1.5">
+      {hasMeta && (
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground">
+          {view.backgroundTask && (
+            <span className="font-mono text-foreground/80" title={view.backgroundTask.fullTaskId}>
+              {t.toolCardBackgroundTask} · {view.backgroundTask.taskId}
+            </span>
+          )}
+          {view.exitCode !== undefined && (
+            <span className={`tabular-nums ${exitTone}`}>
+              {fill(t.toolCardExitCode, 'n', view.exitCode)}
+            </span>
+          )}
+          {view.duration && <span className="tabular-nums">{view.duration}</span>}
+          {view.truncated && <span>{t.toolCardOutputTruncated}</span>}
+          {view.outputFilePath && (
+            <Button
+              variant="ghost"
+              size="sm"
+              title={view.outputFilePath}
+              onClick={() => requestDockPreview(view.outputFilePath!)}
+            >
+              {view.backgroundTask ? t.toolCardOpenTaskLog : t.toolCardOpenFullOutput}
+            </Button>
+          )}
+        </div>
+      )}
+      {view.checks && view.checks.length > 0 && (
+        <ul className="min-w-0 divide-y divide-border rounded-md border border-border/70 px-2">
+          {view.checks.map((item, index) => (
+            <li key={`${item.name}-${index}`} className="flex min-w-0 items-baseline gap-2 py-1 text-[11px]">
+              <span className="min-w-0 flex-1 break-words text-foreground">{item.name}</span>
+              {item.detail && (
+                <span className="min-w-0 max-w-[40%] truncate font-mono text-muted-foreground" title={item.detail}>
+                  {item.detail}
+                </span>
+              )}
+              <span className={`shrink-0 ${COMMAND_CHECK_TONE[item.status]}`}>
+                {commandCheckLabel(t, item.status)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {view.output && (
+        <pre
+          tabIndex={0}
+          className="custom-scrollbar max-h-56 overflow-auto rounded-md bg-muted px-2 py-1.5 font-mono text-[11px] leading-[1.55] whitespace-pre text-foreground/85"
+        >
+          {view.output}
+        </pre>
+      )}
+    </div>
   )
 }
 
@@ -1396,6 +1483,7 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
         const commandArgs = shellToolArguments(toolCall, args)
         return compactText(firstString(
           commandArgs?.description,
+          commandArgs?.toolSummary,
           unwrapShellCommand(firstString(commandArgs?.command)),
           commandArgs?.job_id,
           commandArgs?.jobId,
@@ -1509,8 +1597,10 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
         return compactText(firstString(args?.chars, args?.input, args?.Input, args?.commandId, args?.CommandId), 120)
       case 'command_status':
         return compactText(firstString(args?.commandId, args?.CommandId), 120)
-      case 'manage_task':
-        return compactText([firstString(args?.action, args?.Action), firstString(args?.taskId, args?.TaskId, args?.session_id, args?.pid)].filter(Boolean).join(' · '), 120)
+      case 'manage_task': {
+        const rawTaskId = firstString(args?.taskId, args?.TaskId, args?.session_id, args?.pid)
+        return compactText([firstString(args?.action, args?.Action), rawTaskId ? compactTaskId(rawTaskId) : ''].filter(Boolean).join(' · '), 120)
+      }
       case 'enter_plan_mode':
       case 'exit_plan_mode':
         return compactText(firstString(args?.reason), 120)
@@ -1663,6 +1753,9 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
     const commandArgs = shellToolArguments(toolCall, args)
     if (typeof commandArgs?.command === 'string' && commandArgs.command.trim()) {
       const { command, ...options } = commandArgs
+      for (const noiseKey of ['toolSummary', 'WaitMsBeforeAsync', 'NotificationTimeoutSeconds', 'IsDaemon', 'description']) {
+        delete options[noiseKey]
+      }
       return Object.keys(options).length ? `${command}\n\n${previewValue(options, 800)}` : command
     }
   }
@@ -2022,7 +2115,11 @@ function DefaultToolCallBlock({
     return !fileMutation && isFileMutationTool(name) && onDemandToolUri(toolCall) === null ? argEditPairs(name, args) : []
   }, [mcp, toolCall, fileMutation, args])
   const knowledgeHits = useMemo(() => knowledgeSearchHits(toolCall), [toolCall])
-  const structuredResult = webSources || knowledgeHits || advisor?.advice
+  const commandResult = useMemo(
+    () => (partialOutput ? null : parseAntigravityCommandOutput(toolCall, raw, args?.command)),
+    [partialOutput, toolCall, raw, args],
+  )
+  const structuredResult = webSources || knowledgeHits || advisor?.advice || commandResult
   const readResult = useMemo(
     () => partialOutput || structuredResult ? null : resultPreviewReader(t, toolCall),
     [partialOutput, structuredResult, t, toolCall],
@@ -2138,6 +2235,14 @@ function DefaultToolCallBlock({
                 </div>
               )}
               {advisor?.model && <div className="text-neutral-500">{advisor.model}</div>}
+              {commandResult && (
+                <div>
+                  <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
+                    {t.toolCardResult}
+                  </div>
+                  <AntigravityCommandResult view={commandResult} />
+                </div>
+              )}
               {(partialOutput || advisor?.advice || readResult || deferred) && (
                 <div>
                   <div className="text-[11px] font-medium text-neutral-400 dark:text-neutral-500">
@@ -2182,7 +2287,7 @@ function DefaultToolCallBlock({
                   </pre>
                 </div>
               )}
-              {error && (
+              {error && (!commandResult || (error !== commandResult.rawSource.trim() && error !== commandResult.output.trim())) && (
                 <div className="whitespace-pre-wrap break-words text-neutral-500">
                   {compactToolError(error)}
                 </div>

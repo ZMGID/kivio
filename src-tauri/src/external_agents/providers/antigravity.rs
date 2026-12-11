@@ -6,6 +6,111 @@ use super::super::types::{
 
 pub(crate) const MISSING_RESUME_TARGET: &str = "Antigravity native conversation not found";
 
+// agy can echo its background-task envelope as assistant text, with or without the role line.
+const TASK_NOTICE_BODY_START: &str = concat!(
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. ",
+    "It is provided by the system as important information to pay attention to.\n\n",
+    "<SYSTEM_MESSAGE>\n[Message] timestamp=",
+);
+const TASK_NOTICE_WITH_ROLE_START: &str = concat!(
+    "user\n",
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. ",
+    "It is provided by the system as important information to pay attention to.\n\n",
+    "<SYSTEM_MESSAGE>\n[Message] timestamp=",
+);
+const TASK_NOTICE_STARTS: [&str; 2] = [TASK_NOTICE_WITH_ROLE_START, TASK_NOTICE_BODY_START];
+const TASK_NOTICE_END: &str = "\n</SYSTEM_MESSAGE>";
+
+#[derive(Default)]
+pub(crate) struct AntigravityReplyText {
+    tail: String,
+    in_notice: bool,
+    line_continues: bool,
+}
+
+impl AntigravityReplyText {
+    pub(crate) fn push(&mut self, delta: &str) -> String {
+        self.tail.push_str(delta);
+        if self.tail.contains('\r') {
+            self.tail = self.tail.replace("\r\n", "\n");
+        }
+        let mut remaining = self.tail.as_str();
+        let mut visible = String::new();
+        loop {
+            let can_start_at = |index: usize| {
+                self.in_notice
+                    || if index == 0 {
+                        !self.line_continues
+                    } else {
+                        remaining.as_bytes()[index - 1] == b'\n'
+                    }
+            };
+            let matched = if self.in_notice {
+                remaining
+                    .find(TASK_NOTICE_END)
+                    .map(|index| (index, TASK_NOTICE_END.len()))
+            } else {
+                TASK_NOTICE_STARTS
+                    .iter()
+                    .filter_map(|marker| {
+                        remaining
+                            .match_indices(marker)
+                            .find(|(index, _)| can_start_at(*index))
+                            .map(|(index, _)| (index, marker.len()))
+                    })
+                    .min_by_key(|(index, _)| *index)
+            };
+            if let Some((index, len)) = matched {
+                if !self.in_notice {
+                    visible.push_str(&remaining[..index]);
+                }
+                remaining = &remaining[index + len..];
+                self.in_notice = !self.in_notice;
+                self.line_continues = true;
+                continue;
+            }
+
+            // Hold only a possible marker prefix across chunks. Task output itself is discarded.
+            let markers: &[&str] = if self.in_notice {
+                &[TASK_NOTICE_END]
+            } else {
+                &TASK_NOTICE_STARTS
+            };
+            let keep = markers
+                .iter()
+                .map(|marker| {
+                    (1..marker.len().min(remaining.len() + 1))
+                        .rev()
+                        .find(|&len| {
+                            remaining.as_bytes().ends_with(&marker.as_bytes()[..len])
+                                && can_start_at(remaining.len() - len)
+                        })
+                        .unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0);
+            let (ready, tail) = remaining.split_at(remaining.len() - keep);
+            if !ready.is_empty() {
+                self.line_continues = !ready.ends_with('\n');
+                if !self.in_notice {
+                    visible.push_str(ready);
+                }
+            }
+            self.tail = tail.to_owned();
+            return visible;
+        }
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        let reply = std::mem::take(self);
+        if reply.in_notice {
+            String::new()
+        } else {
+            reply.tail
+        }
+    }
+}
+
 pub fn build_antigravity_args(
     ctx: &RuntimeContext,
     options: &RuntimeBuildOptions,

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::{truncate_title, ImportableSession};
-use crate::external_agents::import_history::{parse_acp_updates, ImportedMessage};
+use crate::external_agents::import_history::{parse_antigravity_acp_updates, ImportedMessage};
 use crate::external_agents::providers::antigravity::ANTIGRAVITY_AGENT_DEF;
 use crate::external_agents::session::acp::{
     probe_acp_session_history, probe_acp_sessions, AcpSessionSummary,
@@ -32,7 +32,7 @@ pub(super) async fn load_history(
         probe_acp_session_history(&bin, &["acp"], Path::new(project_root), session_id, 60)
             .await
             .ok_or_else(|| "无法重放 Antigravity CLI 原生会话的历史".to_string())?;
-    Ok(parse_acp_updates(&updates))
+    Ok(parse_antigravity_acp_updates(&updates))
 }
 
 fn importable_session(summary: AcpSessionSummary) -> Option<ImportableSession> {

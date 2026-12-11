@@ -2136,5 +2136,148 @@ describe('ToolCallBlock', () => {
       expect(container.querySelector(icon)).toBeVisible()
       expect(container).not.toHaveTextContent('secret-should-not-show')
     })
+
+    it('adapts Antigravity native run_command CI output, spinner cleanup, and truncated log links', async () => {
+      const user = userEvent.setup()
+      const openedPaths: string[] = []
+      const unlisten = onDockPreviewRequest((path) => {
+        openedPaths.push(path)
+        return true
+      })
+      try {
+        const frame = {
+          sessionUpdate: 'tool_call',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'gh run view 48740289610 --json jobs',
+          rawInput: {
+            CommandLine: 'gh run view 48740289610 --json jobs',
+            WaitMsBeforeAsync: 5000,
+            NotificationTimeoutSeconds: 60,
+            toolSummary: 'Check CI run 48740289610 jobs status',
+          },
+          rawOutput: { exit_code: 0 },
+        }
+        const preview = [
+          "The tool's output was truncated due to being too long. You can find the full output in a file at file:///Users/zmair/.gemini/antigravity-cli/brain/demo/.system_generated/steps/304/output.txt.",
+          '',
+          'Here is a preview with the middle of the output truncated:',
+          'Duration: 19s',
+          'Command exited with code 0.',
+          '',
+          'Command output:',
+          '\r\r⣾\r\r⣽\r\r⣻\r149830584227 browser-tests: completed/success',
+          '149830584502 Rust (windows-latest): completed / failure | Run cargo test',
+        ].join('\n')
+        const { container } = render(
+          <LangContext.Provider value="zh">
+            <ToolCallBlock
+              defaultOpen
+              toolCall={buildToolCall({
+                toolName: frame.title,
+                source: 'external_cli',
+                status: 'success',
+                arguments: frame,
+                structured_content: frame,
+                result_preview: preview,
+              })}
+            />
+          </LangContext.Provider>,
+        )
+        expect(screen.getByText('Check CI run 48740289610 jobs status')).toBeVisible()
+        expect(container).not.toHaveTextContent('WaitMsBeforeAsync')
+        expect(container).not.toHaveTextContent('NotificationTimeoutSeconds')
+        expect(container).not.toHaveTextContent('⣾')
+        expect(screen.getByText('退出码 0')).toBeVisible()
+        expect(screen.getByText('19s')).toBeVisible()
+        expect(screen.getByText('输出已截断')).toBeVisible()
+        expect(screen.getByText('browser-tests')).toBeVisible()
+        expect(screen.getByText('Rust (windows-latest)')).toBeVisible()
+        expect(screen.getByText('Run cargo test')).toBeVisible()
+        const pre = container.querySelector('pre.custom-scrollbar')
+        expect(pre?.textContent).toContain('149830584227 browser-tests: completed/success')
+        await user.click(screen.getByRole('button', { name: '查看完整输出' }))
+        expect(openedPaths).toEqual([
+          '/Users/zmair/.gemini/antigravity-cli/brain/demo/.system_generated/steps/304/output.txt',
+        ])
+      } finally {
+        unlisten()
+      }
+    })
+
+    it('adapts Antigravity background task command output and compact manage_task IDs', async () => {
+      const user = userEvent.setup()
+      const openedPaths: string[] = []
+      const unlisten = onDockPreviewRequest((path) => {
+        openedPaths.push(path)
+        return true
+      })
+      try {
+        const bgFrame = {
+          sessionUpdate: 'tool_call',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'gh run watch 48740289610 --exit-status --compact',
+          rawInput: {
+            CommandLine: 'gh run watch 48740289610 --exit-status --compact',
+            WaitMsBeforeAsync: 5000,
+            toolSummary: 'Watch main CI run 48740289610',
+          },
+        }
+        const bgPreview = [
+          'Created At: 2026-12-11T15:55:22+08:00',
+          'Tool is running as a background task with task id: 613bd736-f29f-4198-8b63-b8e31af2aa8d/task-400',
+          'Task Description: gh run watch 48740289610 --exit-status --compact',
+          'Task logs are available at: file:///Users/zmair/.gemini/antigravity-cli/brain/613bd736-f29f-4198-8b63-b8e31af2aa8d/.system_generated/tasks/task-400.log',
+          'Log output:',
+          'Watching CI run 48740289610',
+        ].join('\n')
+        const { unmount } = render(
+          <LangContext.Provider value="zh">
+            <ToolCallBlock
+              defaultOpen
+              toolCall={buildToolCall({
+                toolName: bgFrame.title,
+                source: 'external_cli',
+                status: 'success',
+                arguments: bgFrame,
+                structured_content: bgFrame,
+                result_preview: bgPreview,
+              })}
+            />
+          </LangContext.Provider>,
+        )
+        expect(screen.getByText('后台任务 · task-400')).toBeVisible()
+        expect(screen.getByText('Watching CI run 48740289610')).toBeVisible()
+        await user.click(screen.getByRole('button', { name: '查看任务日志' }))
+        expect(openedPaths).toEqual([
+          '/Users/zmair/.gemini/antigravity-cli/brain/613bd736-f29f-4198-8b63-b8e31af2aa8d/.system_generated/tasks/task-400.log',
+        ])
+        unmount()
+
+        const manageFrame = {
+          sessionUpdate: 'tool_call',
+          title: 'Run manage_task',
+          kind: 'other',
+          rawInput: {
+            Action: 'status',
+            TaskId: '613bd736-f29f-4198-8b63-b8e31af2aa8d/task-400',
+          },
+        }
+        render(
+          <ToolCallBlock
+            toolCall={buildToolCall({
+              toolName: 'Run manage_task',
+              source: 'external_cli',
+              arguments: manageFrame,
+              structured_content: manageFrame,
+            })}
+          />,
+        )
+        expect(screen.getByText('status · task-400')).toBeVisible()
+      } finally {
+        unlisten()
+      }
+    })
   })
 })
