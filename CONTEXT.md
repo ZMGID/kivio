@@ -132,9 +132,9 @@ Kivio 向外部 CLI 代理和 Codex 语音编排提供工具的统一本机 MCP 
 服务通过 `serverInfo.icons` 声明应用标志的透明 PNG。Kivio 作为 MCP 客户端时，在 MCP 列表自动显示服务声明的图标，按明暗主题选择，缺失或加载失败回退默认 MCP 图标。传输与图标校验规则仍以工程规范为准。
 _Avoid_: 将聊天 MCP 和语音 MCP 命名为两个长期独立的 Kivio 服务
 
-**编排子对话**：通过 Kivio-server 或内置运行时创建的独立聊天对话，可在侧栏打开。本地 CLI 与 Kivio Agent 均可调用 `orchestrator_capabilities` 或 `kivio_thread_list`（传入 `{"view":"agents"}`）查看可选代理（含已启用配置提供商的 `kivio` 及已安装的本地 CLI），再向 `delegate_task` 传入 `agent` 和 `task`。省略 `agent` 时沿用当前运行时。子对话默认继承工作区（显式指定已登记项目或工作树时保存独立工作区授权），按目标代理的权限模式运行；本机 Kivio-server 委派与相关工具调用在任意权限档位下均自动放行，不弹出确认卡。子对话可在配置的委派深度内继续派工，默认允许两层。任务 ID 对应首条消息，用 `task_status` 读取这条消息的执行结果。
+**编排子对话**：通过 Kivio-server 或内置运行时创建的独立聊天对话，可在侧栏打开。本地 CLI 与 Kivio Agent 均可调用 `orchestrator_capabilities` 或 `kivio_thread_list`（传入 `{"view":"agents"}`）查看可选代理（含已启用配置提供商的 `kivio` 及已安装的本地 CLI），再向 `delegate_task` 传入 `agent` 和 `task`。省略 `agent` 时沿用当前运行时。子对话默认继承工作区（显式指定已登记项目或工作树时保存独立工作区授权），按目标代理的权限模式运行；本机 Kivio-server 委派与相关工具调用在任意权限档位下均自动放行，不弹出确认卡。子对话可在配置的委派深度内继续派工，默认允许两层。各对话可在同一 Bot 隔离边界内通过 `kivio_thread_list`、`kivio_thread_search`、`kivio_thread_read`、`kivio_thread_wait` 与 `kivio_pending_request(list|read)` 全向发现与读取父子、兄弟及同工作区对话（暴露 `current_thread_id`、`parent_thread_id`、`relationship_to_parent`、`waiting_for_input` 与 `pending_question_ids`），并在不越过调用方运行时权限与工作区天花板的前提下，通过 `kivio_thread_send`、`kivio_thread_interrupt`、`kivio_pending_request(respond)` 等对可达目标对话执行全向消息投递、运行中引导（steer）与提问代答；非直属父发子消息自动附带发送方线程归属标头与 `sender_thread_id`。异步子对话在运行中发起公开用户提问时响应式唤醒父对话（活跃轮次内确认投递 steer，否则进入优先唤醒队列，提问已解或任务结束时自动消解过期唤醒），并在完成时按父对话合并多任务完成唤醒、内联最多 16 KB 的校验结构化输出与最终回复正文（超出上限或已截断时回退 `task_status` 读取）；父对话对已结项委派子对话继续发送新轮次会自动延续为新一轮委派并再次唤醒。
 
-**编排消息队列**：聊天 CLI 和语音编排提交的待发送文本，按目标对话持久化。待发项支持读取、编辑、取消和排序。聊天发送入口取得空闲预留后领取下一项，已领取的项保留同一消息 ID。用户在编辑器里的窗口内队列由编辑器管理。
+**编排消息队列**：聊天 CLI、内置运行时和语音编排提交的待发送文本，按目标对话持久化。待发项支持读取、编辑、取消、重排与提升为运行中引导（`promote_to_steer`），提问阻塞中的轮次拒绝盲目 steer 并引导先处理 `kivio_pending_request`。子代理提问唤醒享有优先出队通道。聊天发送入口取得空闲预留后领取下一项，已领取的项保留同一消息 ID。用户在编辑器里的窗口内队列由编辑器管理。
 
 ### 页面回复
 

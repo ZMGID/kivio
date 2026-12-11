@@ -57,6 +57,8 @@ pub(super) const BOT_EVENT_REQUEST_PREFIX: &str = "bot-event:";
 pub(super) const BOT_PEER_REQUEST_PREFIX: &str = "bot-peer:";
 pub(crate) const SUBMIT_OUTPUT_TOOL_NAME: &str = "kivio_submit_output";
 pub(crate) const SUBMIT_OUTPUT_DESCRIPTION: &str = "Submit this turn's structured JSON result in `value` when the prompt requested an output_schema. Validation errors explain what did not match so you can fix `value` and call again; the parent reads the accepted output via task_status.";
+pub(crate) const PENDING_REQUEST_TOOL_NAME: &str = "kivio_pending_request";
+pub(crate) const PENDING_REQUEST_DESCRIPTION: &str = "List, read, or answer pending questions in an accessible thread. Private inputs and permission requests can only be answered by the user.";
 
 pub(crate) fn cli_runtime_instructions(app: &AppHandle, conversation: &Conversation) -> String {
     let is_child = app
@@ -66,7 +68,7 @@ pub(crate) fn cli_runtime_instructions(app: &AppHandle, conversation: &Conversat
         return "## Kivio-server tools\nRead-only `Kivio-server` tools are available: call `orchestrator_capabilities` directly, or use `tool_search` + `tool_call` (or direct calls if dynamically loaded) to read threads (`kivio_thread_*`), projects/worktrees (`kivio_project_*`, `kivio_worktree_*`), GitHub PRs/issues/CI, previews (`html_preview`, `html_render`), and configured search/fetch/knowledge services.".into();
     }
     if is_child {
-        return "## Kivio delegated task\nCarry out this delegated task directly; do not spawn subagents or call `delegate_task` unless the task explicitly asks. When the prompt specifies a JSON Schema, submit the matching value via `Kivio-server` `tool_call` with `name: \"kivio_submit_output\"` and `arguments: {\"value\": ...}`. Use `tool_search` when you need other `Kivio-server` tools.".into();
+        return "## Kivio delegated task\nCarry out this delegated task directly; do not spawn subagents or call `delegate_task` unless the task explicitly asks. When the prompt specifies a JSON Schema, submit the matching value via `Kivio-server` `tool_call` with `name: \"kivio_submit_output\"` and `arguments: {\"value\": ...}`. You can discover `parent_thread_id` and peer threads via `orchestrator_capabilities` or `kivio_thread_list`, and coordinate via `kivio_thread_read` / `kivio_thread_send` within your permission ceiling when needed. Use `tool_search` when you need other `Kivio-server` tools.".into();
     }
     cli_orchestration_prompt(conversation.agent_runtime.external_agent_id.as_deref())
 }
@@ -91,9 +93,9 @@ Ordinary coding tasks need no Kivio-server tools.
 - For parallel work in this turn with the same CLI, provider, checkout and inherited settings, collect the result here. {native_tool} A model from your provider's own catalog qualifies. A role that runs another provider's model requires host delegation. As a child, do the assigned work yourself unless your task explicitly asks for further delegation.
 - Use Kivio-server's `delegate_task` when the user requests a background agent, a different CLI or provider (including the Kivio Agent), child settings beyond those inherited from this turn, an isolated checkout (`workspace_strategy: {{"kind": "worktree"}}`), schema-validated output (`output_schema`), or Kivio-managed delegation by name. If the user asks for a subagent and this session exposes no suitable native tool, use the host tool within the session's permissions.
 - Call `orchestrator_capabilities` once before your first Kivio-server `delegate_task` (again only on error or a user-named runtime change). If a requested agent or model is unavailable, say so; never silently substitute or shell out to CLI binaries or `git worktree`.
-- A Kivio-server `delegate_task` defaults to `mode: "async"` and wakes this chat when idle. Each child starts with no parent history, so pass a self-contained `task` free of secrets. When a receipt includes `next`, continue other work or end your turn; never poll `task_status` or `sleep`. Cancel unneeded delegations with `tool_call` -> `task_cancel` (never `kivio_thread_interrupt`). Reserve `kivio_thread_launch` and `create_threads` for opening separate threads when asked, not for subagents.
+- A Kivio-server `delegate_task` defaults to `mode: "async"` and reactively wakes this chat on child questions or completion (delivering inline `<delegated_task_result>` summaries). Each child starts with no parent history, so pass a self-contained `task` free of secrets. When a receipt includes `next`, continue other work or end your turn; never poll `task_status` or `sleep`. If woken by a child question, inspect and answer via `kivio_pending_request`. You may inspect or message accessible threads within your permission ceiling via `kivio_thread_list`, `kivio_thread_read`, and `kivio_thread_send`. Cancel unneeded delegations with `tool_call` -> `task_cancel` (never `kivio_thread_interrupt`). Reserve `kivio_thread_launch` and `create_threads` for opening separate threads when asked, not for subagents.
 - Visuals & preview: for requested interactive charts, diagrams, or custom visuals, render inline with `html_render` (passing inline `html` or an absolute `.html` `path` so small edits don't re-emit the whole page) instead of starting a local server; publish simple cards, tables, and clean visuals directly without `html_preview`. Only use `html_preview` for complex charts, SVGs, or interactive views (at most 1-2 checks at default width/theme; fix only broken layout, overlap, clipping, or console/resource errors—never loop to pixel-polish), then publish with `html_render`. Save `.png` files when asked for exportable images, and use `kivio_preview` only when live browser or dev-server inspection is requested.
-- Deferred tools: call `tool_search` for schemas, then `tool_call({{ "name", "arguments" }})` (or call directly if dynamically loaded) for `html_preview`, `kivio_preview`, `kivio_thread_*`, `kivio_project_*`, `kivio_worktree_*`, `kivio_workflow`, GitHub `pull_request_*` / `link_pull_request` / `watch_pull_request` / `ci_*` / `*_issue*`, `device_*`, `request_secret` (use instead of asking for secrets/passwords in chat), `send_to_user`, `kivio_environment_links`, and configured `kivio_web_search` / `kivio_web_fetch` / `kivio_knowledge_search` / `kivio_generate_image`."#
+- Deferred tools: call `tool_search` for schemas, then `tool_call({{ "name", "arguments" }})` (or call directly if dynamically loaded) for `html_preview`, `kivio_preview`, `kivio_thread_*`, `kivio_pending_request`, `kivio_project_*`, `kivio_worktree_*`, `kivio_workflow`, GitHub `pull_request_*` / `link_pull_request` / `watch_pull_request` / `ci_*` / `*_issue*`, `device_*`, `request_secret` (use instead of asking for secrets/passwords in chat), `send_to_user`, `kivio_environment_links`, and configured `kivio_web_search` / `kivio_web_fetch` / `kivio_knowledge_search` / `kivio_generate_image`."#
     )
 }
 
@@ -108,12 +110,101 @@ pub(crate) fn builtin_runtime_instructions(
         .is_some_and(|queue| queue.owner(conversation_id).is_some());
     if is_child {
         return (has_delegate_task || has_submit_output).then_some(
-            "## Delegated task\nThis is a delegated child conversation: carry out the assigned task directly, and do not spawn subagents or `delegate_task` unless the task explicitly asks. When the prompt specifies a JSON Schema, submit the matching value with `kivio_submit_output`.",
+            "## Delegated task\nThis is a delegated child conversation: carry out the assigned task directly, and do not spawn subagents or `delegate_task` unless the task explicitly asks. When the prompt specifies a JSON Schema, submit the matching value with `kivio_submit_output`. When coordination is needed, discover `parent_thread_id` and peers via `orchestrator_capabilities` / `kivio_thread_list` and read or message threads within your permission ceiling via `kivio_thread_read` / `kivio_thread_send`.",
         );
     }
     has_delegate_task.then_some(
-        "## Cross-Agent Orchestration\n- Keep same-runtime parallel slices on `task`. Use on-demand `delegate_task` when the user asks for an external local CLI (`claude`, `codex`, `gemini`, `opencode`, `kimi`, `pi`, `hermes`, `grok`, `dsh`, `antigravity`), an isolated Git worktree (`workspace_strategy: {\"kind\": \"worktree\"}`), or structured `output_schema`.\n- Inspect `orchestrator_capabilities` once before your first `delegate_task` to check valid `agents`, `models`, `reasoning`, and `requires_confirmation`. If a requested agent or model is unavailable, say so; never silently substitute or shell out to CLI binaries or `git worktree`.\n- Delegated children start with no parent history: pass a self-contained `task` free of secrets. Default `mode=\"async\"` wakes this chat when idle — follow `next` and end your turn instead of polling `task_status`. Cancel unneeded delegations with `task_cancel`, and reserve `create_threads` / `kivio_thread_launch` for opening separate threads when asked.",
+        "## Cross-Agent Orchestration\n- Keep same-runtime parallel slices on `task`. Use on-demand `delegate_task` when the user asks for an external local CLI (`claude`, `codex`, `gemini`, `opencode`, `kimi`, `pi`, `hermes`, `grok`, `dsh`, `antigravity`), an isolated Git worktree (`workspace_strategy: {\"kind\": \"worktree\"}`), or structured `output_schema`.\n- Inspect `orchestrator_capabilities` once before your first `delegate_task` to check valid `agents`, `models`, `reasoning`, and `requires_confirmation`. If a requested agent or model is unavailable, say so; never silently substitute or shell out to CLI binaries or `git worktree`.\n- Delegated children start with no parent history: pass a self-contained `task` free of secrets. Default `mode=\"async\"` reactively wakes this chat on child questions (`kivio_pending_request`) or completion — follow `next` and end your turn instead of polling `task_status`. Use `kivio_thread_list` / `kivio_thread_read` / `kivio_thread_send` to inspect or message accessible threads within your permission ceiling. Cancel unneeded delegations with `task_cancel`, and reserve `create_threads` / `kivio_thread_launch` for opening separate threads when asked.",
     )
+}
+
+pub(crate) fn pending_request_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {"enum": ["list", "read", "respond"]},
+            "thread_id": {"type": "string"},
+            "id": {"type": "string"},
+            "answers": {"type": "object"},
+        },
+        "required": [],
+        "additionalProperties": false,
+    })
+}
+
+pub(crate) fn native_pending_request_definition() -> crate::mcp::types::ChatToolDefinition {
+    crate::mcp::types::native_orchestration_tool(
+        PENDING_REQUEST_TOOL_NAME,
+        PENDING_REQUEST_DESCRIPTION,
+        pending_request_schema(),
+    )
+}
+
+pub(crate) fn execute_pending_request(
+    app: &AppHandle,
+    source: &str,
+    grant: Option<&str>,
+    args: &Value,
+) -> Result<Value, String> {
+    let action = args["action"].as_str().unwrap_or("list");
+    let writing = action == "respond";
+    let caller_thread = workspace_source(app, source, grant, writing)?;
+    let queue = app
+        .try_state::<OrchestrationQueue>()
+        .ok_or("Orchestration is unavailable")?;
+    let target_id = args["thread_id"].as_str().unwrap_or(source);
+    let target = if writing {
+        verify_write_target(app, &queue, source, target_id, false)?
+    } else {
+        accessible_thread(app, &queue, &caller_thread, target_id)?
+    };
+    let state = app.state::<AppState>();
+    let run = state.chat_protocol().single_running_id(&target.id);
+    if writing {
+        let run = run.ok_or("No active turn with pending questions")?;
+        let id = args["id"].as_str().ok_or("id is required")?;
+        let answers = serde_json::from_value(args["answers"].clone())
+            .map_err(|e| format!("Invalid answers: {e}"))?;
+        state.chat_interactions().respond_question(
+            id,
+            Some(&run),
+            super::ask_user::AskUserResponseResult {
+                phase: super::ask_user::ASK_USER_PHASE_ANSWERED.into(),
+                answers,
+            },
+        )?;
+        super::protocol::resolve_user_prompt(app, &run, id);
+        return Ok(json!({"answered": id}));
+    }
+    let questions = run
+        .map(|run| state.chat_interactions().questions_for_run(&run))
+        .unwrap_or_default();
+    if action == "read" {
+        let id = args["id"].as_str().ok_or("id is required")?;
+        return questions
+            .into_iter()
+            .find(|q| q["id"] == id)
+            .ok_or_else(|| "Unknown pending question".into());
+    }
+    Ok(json!({"questions": questions}))
+}
+
+pub(crate) fn call_native_pending_request<'a>(
+    app: &'a AppHandle,
+    ctx: &'a crate::mcp::registry::NativeToolContext<'a>,
+    _name: &'a str,
+    arguments: Value,
+) -> crate::mcp::native_registry::NativeToolFuture<'a> {
+    Box::pin(async move {
+        let schema = pending_request_schema();
+        super::tools::schema::validate_arguments(&schema, &arguments)?;
+        let grant = credential_grant(app, &ctx.conversation_id);
+        let value =
+            execute_pending_request(app, &ctx.conversation_id, grant.as_deref(), &arguments)?;
+        let mut result = crate::mcp::native_registry::text_tool_result(value.to_string());
+        result.structured_content = Some(json!({"kivioMcpResult": value}));
+        Ok(result)
+    })
 }
 
 pub(crate) fn native_submit_output_definition() -> crate::mcp::types::ChatToolDefinition {
@@ -161,7 +252,9 @@ pub(crate) fn append_native_tools(
     conversation_id: Option<&str>,
     tools: &mut Vec<crate::mcp::types::ChatToolDefinition>,
 ) {
-    for tool in Tool::native_tool_definitions() {
+    for tool in
+        Tool::native_tool_definitions().chain(std::iter::once(native_pending_request_definition()))
+    {
         if !tools
             .iter()
             .any(|existing| existing.openai_tool_name() == tool.openai_tool_name())
@@ -311,7 +404,7 @@ pub(crate) async fn enqueue_voice_to_bot_conversation(
             Default::default(),
         )
         .await?;
-    receipt(entry)
+    receipt_with_app(app, entry)
 }
 
 fn trim_nonempty(v: Option<&str>) -> Option<&str> {
@@ -588,17 +681,43 @@ impl Caller<'_> {
         }
     }
 
-    fn target(
+    fn read_target(
         &self,
         app: &AppHandle,
         queue: &OrchestrationQueue,
         id: &str,
     ) -> Result<Conversation, String> {
         match self {
-            Self::Chat { source, .. } => verify_target(app, queue, source, id),
+            Self::Chat { source, .. } => {
+                let caller = load_conversation(app, source)?;
+                check_ancestor_grants(app, queue, &caller)?;
+                accessible_thread(app, queue, &caller, id)
+            }
             Self::Voice => {
                 let target = load_conversation(app, id)?;
                 check_voice_target(&target)?;
+                Ok(target)
+            }
+        }
+    }
+
+    fn write_target(
+        &self,
+        app: &AppHandle,
+        queue: &OrchestrationQueue,
+        id: &str,
+        require_writable_target: bool,
+    ) -> Result<Conversation, String> {
+        match self {
+            Self::Chat { source, .. } => {
+                verify_write_target(app, queue, source, id, require_writable_target)
+            }
+            Self::Voice => {
+                let target = load_conversation(app, id)?;
+                check_voice_target(&target)?;
+                if require_writable_target && is_read_only(&target) {
+                    return Err("The destination thread is read-only".into());
+                }
                 Ok(target)
             }
         }
@@ -616,14 +735,79 @@ impl Caller<'_> {
         wake: bool,
         inputs: DeliveryInputs,
     ) -> Result<QueuedMessage, String> {
-        let target = self.target(app, queue, id)?;
-        let (voice_scope, wake_grant) = match self {
-            Self::Chat { grant, .. } => (None, if wake { grant.map(str::to_owned) } else { None }),
+        let target = self.write_target(app, queue, id, true)?;
+        if mode != threads::SendMode::Queue && !inputs.empty() {
+            return Err("Attachments and structured output require queued delivery".into());
+        }
+        if matches!(mode, threads::SendMode::Steer | threads::SendMode::Auto) && inputs.empty() {
+            ensure_not_blocked_on_question(app, &target.id)?;
+        }
+        let (voice_scope, delivered_text, delegated, wake_grant, followup_wake_grant) = match self {
+            Self::Chat { source, grant } => {
+                let is_direct_child = queue.owner(id).as_deref() == Some(*source);
+                if is_direct_child {
+                    let is_followup = delegation_options.is_none()
+                        && queue.should_create_followup_delegation(source, id);
+                    let target_active = app.state::<AppState>().chat_runtime().has_active_reply(id);
+                    let immediate_delegation = delegation_options.is_some()
+                        || (is_followup
+                            && (matches!(
+                                mode,
+                                threads::SendMode::Queue | threads::SendMode::Restart
+                            ) || (mode == threads::SendMode::Auto && !target_active)));
+                    let immediate_wake = if delegation_options.is_some() {
+                        if wake {
+                            grant.map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    } else if immediate_delegation {
+                        grant.map(str::to_owned)
+                    } else {
+                        None
+                    };
+                    let deferred_followup_wake =
+                        (is_followup && !immediate_delegation && mode == threads::SendMode::Auto)
+                            .then(|| grant.map(str::to_owned))
+                            .flatten();
+                    (
+                        None,
+                        std::borrow::Cow::Borrowed(text),
+                        immediate_delegation,
+                        immediate_wake,
+                        deferred_followup_wake,
+                    )
+                } else {
+                    let caller_conv = load_conversation(app, source)?;
+                    if !queue.contains_thread(id) {
+                        queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
+                    }
+                    let cross_scope = format!(
+                        "{}{}:{}",
+                        super::orchestration_queue::CROSS_SCOPE_PREFIX,
+                        credential_stamp(app, &caller_conv)?,
+                        target_scope_stamp(app, &target)?
+                    );
+                    (
+                        Some(cross_scope),
+                        format_cross_thread_prompt(source, &caller_conv.title, id, text),
+                        false,
+                        None,
+                        None,
+                    )
+                }
+            }
             Self::Voice => {
                 if !queue.contains_thread(id) {
                     queue.reclaim_thread_capacity(app, VOICE_OWNER).await?;
                 }
-                (Some(target_scope_stamp(app, &target)?), None)
+                (
+                    Some(target_scope_stamp(app, &target)?),
+                    std::borrow::Cow::Borrowed(text),
+                    delegation_options.is_some(),
+                    None,
+                    None,
+                )
             }
         };
         let status = if mode == threads::SendMode::Queue {
@@ -631,23 +815,20 @@ impl Caller<'_> {
         } else {
             QueueStatus::Steering
         };
-        if mode != threads::SendMode::Queue && !inputs.empty() {
-            return Err("Attachments and structured output require queued delivery".into());
-        }
         let (entry, created) = queue.save_with_inputs(
             self.owner(),
             id,
-            text,
+            &delivered_text,
             request_id,
             voice_scope,
             status,
-            delegation_options.is_some(),
+            delegated,
             wake_grant,
             delegation_options,
             inputs,
         )?;
         if created && mode != threads::SendMode::Queue {
-            return threads::send_now(app, entry, mode, false).await;
+            return threads::send_now(app, entry, mode, false, followup_wake_grant).await;
         }
         queue.start_worker(app, id);
         Ok(entry)
@@ -737,14 +918,14 @@ impl Tool {
         let (description, mut properties, required) = match self {
             Self::Capabilities => ("List available local CLI and Kivio agents, configured models, per-model reasoning options, inherited runtime config, delegation depth, and credential scope. Call once before your first Kivio-server delegate_task (and again only on error or a user-requested runtime change); use search to filter agents and models.", json!({"search":string()}),json!([])),
             Self::CreateThreads => ("Create up to 20 standalone or background threads when the user asks for separate threads. Each item takes a title, optional agent, provider_id, model, reasoning, workspace_strategy, and optional prompt to queue a turn. Keep request_id to resume the same batch.",json!({"threads":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"title":string(),"prompt":string(),"agent":string(),"provider_id":string(),"model":string(),"reasoning":string(),"project_id":string(),"workspace_strategy":workspace::strategy_schema()},"additionalProperties":false}},"request_id":string()}),json!(["threads"])),
-            Self::List => ("List accessible threads, projects, or agents. The agents view shows each runtime's native mode.", json!({"limit":page_size(),"offset":{"type":"integer","minimum":0},"view":{"type":"string","enum":["threads","projects","agents"]},"project_id":string()}), json!([])),
+            Self::List => ("List accessible threads, projects, or agents. The agents view shows each runtime's native mode.", json!({"limit":page_size(),"offset":{"type":"integer","minimum":0},"view":{"type":"string","enum":["threads","projects","agents"]},"project_id":string(),"all_projects":{"type":"boolean"},"include_subagents":{"type":"boolean"}}), json!([])),
             Self::Read => ("Read thread messages in chronological order. Page backwards using before_id, or forwards using after_id (empty string starts at the beginning). Activity includes tool outcomes, public question answers and attachment metadata. Read more tools for an item using item_id and tool_offset=next_tool_offset. For longer text, supply item_id and text_offset in characters.", json!({"thread_id":string(),"limit":page_size(),"before_id":string(),"after_id":{"type":"string"},"item_id":string(),"text_offset":{"type":"integer","minimum":0},"tool_offset":{"type":"integer","minimum":0},"view":{"enum":["messages","activity"]}}), json!([])),
             Self::Search => ("Find accessible threads by title or message text. Continue using next_offset.", json!({"query":{"type":"string","minLength":1,"maxLength":256},"limit":page_size(),"offset":{"type":"integer","minimum":0}}), json!(["query"])),
             Self::Update => ("Rename a thread or regenerate its title from the first turn.", json!({"thread_id":string(),"action":{"enum":["rename","regenerate_title"]},"title":{"type":"string","minLength":1,"maxLength":200}}), json!(["action"])),
             Self::Organize => ("Pin, archive, snooze, settle, or mark a thread unread. snooze needs an RFC 3339 snoozed_until. Settling a running thread takes effect only when its turn succeeds with no queued work.", json!({"thread_id":string(),"action":{"enum":["pin","unpin","archive","unarchive","snooze","unsnooze","settle","unsettle","mark_unread","mark_read"]},"snoozed_until":string()}), json!(["action"])),
             Self::Configure => ("Read the thread's current provider, model, reasoning level, and permission mode. Set model or reasoning (or \"default\" to clear reasoning override) with the same runtime. For a built-in thread, provider_id may select a configured provider.", json!({"thread_id":string(),"model":string(),"provider_id":string(),"reasoning":string()}), json!([])),
             Self::Transfer => ("Fork a persisted thread at message_id (default latest saved message). merge_back attaches visible text since that fork to the original thread's next message, up to 16,000 characters. status shows transfers and delivery.", json!({"thread_id":string(),"action":{"enum":["fork","merge_back","status"]},"target_thread_id":string(),"message_id":string()}), json!(["action"])),
-            Self::Wait => ("Wait for a delegated task_id, a retained run_id, or the currently running replies of a thread (up to 60s). Idle threads return immediately. On timeout, if the result includes `next`, end your turn to receive the completion wake notice instead of polling; without `next`, call again.", json!({"thread_id":string(),"task_id":string(),"run_id":string(),"timeout_ms":{"type":"integer","minimum":1,"maximum":60000}}), json!([])),
+            Self::Wait => ("Wait for a delegated task_id, a retained run_id, or the currently running replies of a thread (up to 60s). Idle threads return immediately unless until_delegated_work_settled or until_output is set. On timeout, if the result includes `next`, end your turn to receive the completion wake notice instead of polling; without `next`, call again.", json!({"thread_id":string(),"task_id":string(),"run_id":string(),"timeout_ms":{"type":"integer","minimum":1,"maximum":60000},"until_delegated_work_settled":{"type":"boolean"},"until_output":{"type":"boolean"}}), json!([])),
             Self::Launch => ("Create a standalone Kivio thread when the user asks to open a separate thread. Optional agent, provider_id, model, and reasoning configure the target runtime (pass \"default\" to clear inherited reasoning). Defaults to this thread's workspace; pass project_id or workspace_strategy (root, existing_worktree, worktree) to target another project or worktree.", json!({"title":string()}), json!(["title"])),
             Self::Send => ("Send text to an accessible thread. queue (default) starts a new turn when idle. steer requires a runtime accepting mid-turn input. auto tries steering, then queues. restart interrupts the active reply and queues a new turn. request_id deduplicates queued sends.", json!({"thread_id":string(),"text":string(),"request_id":string(),"mode":{"enum":["auto","queue","steer","restart"]}}), json!(["thread_id","text"])),
             Self::Interrupt => ("Stop a specific run or all active replies in an accessible destination thread; to cancel a delegated task and its child work, use task_cancel instead.", json!({"thread_id":string(),"run_id":string()}), json!(["thread_id"])),
@@ -908,21 +1089,27 @@ impl Tool {
         let state = app.state::<AppState>();
         let id = receipt["id"].as_str().ok_or("Missing task receipt")?;
         let thread = receipt["thread_id"].as_str().ok_or("Missing task thread")?;
-        let (current, human) = tokio::select! {
-            result=queue.wait(caller.owner(),id,timeout) => (result?,false),
-            _=state.chat_protocol().wait_for_human_input(thread) => (queue.get(caller.owner(),id)?,true),
+        let (current, human) = {
+            let _wait_guard = queue.guard_task_wait(caller.owner(), id);
+            tokio::select! {
+                result=queue.wait(caller.owner(),id,timeout) => (result?,false),
+                _=state.chat_protocol().wait_for_human_input(thread) => (queue.get(caller.owner(),id)?,true),
+            }
         };
         if let Caller::Chat { source, grant } = caller {
             workspace_source(app, source, grant, false)?;
         }
-        caller.target(app, &queue, thread)?;
+        caller.read_target(app, &queue, thread)?;
         let pending = current.status.is_pending();
+        if pending && !human {
+            queue.catch_up_after_wait_timeout(app, caller.owner(), thread);
+        }
         let entry = if pending {
             current
         } else {
             queue.acknowledge(caller.owner(), id)?
         };
-        let mut result = crate::chat::orchestration::receipt(entry)?;
+        let mut result = crate::chat::orchestration::receipt_with_app(app, entry)?;
         result["timed_out"] = json!(pending && !human);
         result["awaiting_input"] = json!(pending && human);
         Ok(result)
@@ -994,7 +1181,7 @@ impl Tool {
                     if matches!(self, Self::Delegate) {
                         let args: Delegate = parse(arguments.clone())?;
                         if let Some(result) = existing_delegation(app, &queue, caller, &args)? {
-                            return receipt(result);
+                            return receipt_with_app(app, result);
                         }
                         let request = args
                             .request_id
@@ -1268,9 +1455,16 @@ impl Tool {
                         })
                     }
                 });
+                let current_thread_id = source.as_ref().map(|s| s.id.as_str());
+                let parent_thread_id = source.as_ref().and_then(|s| {
+                    queue
+                        .owner(&s.id)
+                        .or_else(|| s.forked_from.as_ref().map(|f| f.conversation_id.clone()))
+                });
                 Ok(
                     json!({"agents":agents,"providers":providers,"inherited":inherited,"max_delegation_depth":max_depth,"depth":depth,
-                    "scope":if source.is_some() {"current_thread_and_direct_children"}else{"visible_active_threads"},
+                    "current_thread_id":current_thread_id,"parent_thread_id":parent_thread_id,
+                    "scope":if source.is_some() {"threads_within_authority"}else{"visible_active_threads"},
                     "read_only":match (&source, caller) {(Some(s),Caller::Chat{grant,..})=>check_grant(app,s,grant).is_err(),_=>false}}),
                 )
             }
@@ -1295,20 +1489,43 @@ impl Tool {
                         };
                         return Ok(json!({"agents":agents}));
                     }
-                    if args.view != ThreadListView::Threads || args.project_id.is_some() {
-                        return Err("Chat can only list threads in its orchestration scope".into());
+                    if args.view == ThreadListView::Projects {
+                        return Ok(
+                            json!({"projects": super::voice_orchestrator::list_projects(app)?}),
+                        );
                     }
-                    let mut ids = vec![source.id.clone()];
-                    ids.extend(queue.children(&source.id).into_iter().rev());
-                    let page = ids.iter().skip(args.page.offset).take(limit);
-                    let next_offset = args.page.offset.saturating_add(limit);
-                    let threads: Vec<_> = page
-                        .filter_map(|id| accessible_thread(app, &queue, &source, id).ok())
-                        .map(|thread| thread_info(app, &thread))
-                        .collect();
-                    return Ok(
-                        json!({"threads":threads, "next_offset": (next_offset < ids.len()).then_some(next_offset)}),
-                    );
+                    if args.view != ThreadListView::Threads {
+                        return Err("Unsupported thread list view".into());
+                    }
+                    let ids = discoverable_thread_ids(
+                        app,
+                        &queue,
+                        &source,
+                        args.project_id.as_deref(),
+                        args.all_projects.unwrap_or(false),
+                        args.include_subagents.unwrap_or(true),
+                    )?;
+                    let mut threads = Vec::with_capacity(limit);
+                    let mut cursor = args.page.offset;
+                    while cursor < ids.len() && threads.len() < limit {
+                        let id = &ids[cursor];
+                        cursor += 1;
+                        if let Ok(thread) = accessible_thread(app, &queue, &source, id) {
+                            threads.push(thread_info(app, &thread));
+                        }
+                    }
+                    let parent_thread_id = queue.owner(&source.id).or_else(|| {
+                        source
+                            .forked_from
+                            .as_ref()
+                            .map(|f| f.conversation_id.clone())
+                    });
+                    return Ok(json!({
+                        "current_thread_id": source.id,
+                        "parent_thread_id": parent_thread_id,
+                        "threads": threads,
+                        "next_offset": (cursor < ids.len()).then_some(cursor),
+                    }));
                 }
                 use super::voice_orchestrator as voice;
                 match args.view {
@@ -1323,20 +1540,37 @@ impl Tool {
             }
             Self::Read => {
                 let args: Read = parse(arguments)?;
-                let thread = match source {
+                let (thread, caller_id) = match source {
                     Some(source) => {
                         let id = args.thread_id.as_deref().unwrap_or(&source.id);
-                        accessible_thread(app, &queue, &source, id)?
+                        let target = accessible_thread(app, &queue, &source, id)?;
+                        (target, Some(source.id))
                     }
-                    None => caller.target(
-                        app,
-                        &queue,
-                        args.thread_id
-                            .as_deref()
-                            .ok_or("thread_id is required for voice")?,
-                    )?,
+                    None => (
+                        caller.read_target(
+                            app,
+                            &queue,
+                            args.thread_id
+                                .as_deref()
+                                .ok_or("thread_id is required for voice")?,
+                        )?,
+                        None,
+                    ),
                 };
-                let mut result = threads::read(&thread, args)?;
+                let mut result = threads::read(Some(&queue), &thread, args)?;
+                if let Some(source_id) = caller_id.as_deref() {
+                    if queue.owner(&thread.id).as_deref() == Some(source_id) {
+                        let saw_latest_untruncated = result["next_after_id"].is_null()
+                            && result["messages"]
+                                .as_array()
+                                .and_then(|arr| arr.last())
+                                .is_some_and(|last| last["next_text_offset"].is_null());
+                        if saw_latest_untruncated {
+                            let _ =
+                                queue.acknowledge_completed_child_on_read(source_id, &thread.id);
+                        }
+                    }
+                }
                 result["thread"] = thread_info(app, &thread);
                 Ok(result)
             }
@@ -1375,25 +1609,58 @@ impl Tool {
             Self::Send => {
                 let args: Send = parse(arguments)?;
                 let request = args.request_id.as_deref().map(|id| format!("send:{id}"));
-                receipt(
-                    caller
-                        .enqueue(
-                            app,
-                            &queue,
-                            &args.thread_id,
-                            &args.text,
-                            request.as_deref(),
-                            args.mode,
-                            None,
-                            false,
-                            args.inputs,
-                        )
-                        .await?,
-                )
+                let state = app.state::<AppState>();
+                let target_busy_before = state.chat_runtime().has_active_reply(&args.thread_id)
+                    || state.chat_runtime().has_active_generation(&args.thread_id);
+                let mode = args.mode;
+                let target_id = args.thread_id.clone();
+                let entry = caller
+                    .enqueue(
+                        app,
+                        &queue,
+                        &args.thread_id,
+                        &args.text,
+                        request.as_deref(),
+                        mode,
+                        None,
+                        false,
+                        args.inputs,
+                    )
+                    .await?;
+                let is_delegation = entry.is_delegation();
+                let message_id = entry.id.clone();
+                let delivery = if mode == threads::SendMode::Restart && target_busy_before {
+                    "restarted"
+                } else if mode != threads::SendMode::Queue && entry.status == QueueStatus::Completed
+                {
+                    "steered"
+                } else if !target_busy_before && entry.status != QueueStatus::Failed {
+                    "started"
+                } else {
+                    "queued"
+                };
+                let mut out = receipt_with_app(app, entry)?;
+                out["message_id"] = json!(message_id);
+                out["delivery"] = json!(delivery);
+                let active_run = state.chat_protocol().single_running_id(&target_id);
+                if delivery == "steered" {
+                    let steer_tool = format!("steer_{message_id}");
+                    let read = active_run.as_deref().is_some_and(|run| {
+                        state
+                            .chat_protocol()
+                            .run_has_tool(&target_id, run, &steer_tool)
+                    });
+                    out["read"] = json!(read);
+                }
+                if is_delegation {
+                    out["task_id"] = json!(message_id);
+                }
+                out["run_id"] = json!(active_run);
+                Ok(out)
             }
             Self::Interrupt => {
                 let args: Interrupt = parse(arguments)?;
-                caller.target(app, &queue, &args.thread_id)?;
+                caller.write_target(app, &queue, &args.thread_id, false)?;
                 let state = app.state::<AppState>();
                 let runtime = state.chat_runtime();
                 if let Some(run_id) = args.run_id {
@@ -1422,7 +1689,7 @@ impl Tool {
                 let options = args.options_digest();
                 let _creation = CREATE_CHILD.lock().await;
                 if let Some(existing) = existing_delegation(app, &queue, caller, &args)? {
-                    return receipt(existing);
+                    return receipt_with_app(app, existing);
                 }
                 let task = ChildTask {
                     text: args.task,
@@ -1449,7 +1716,10 @@ impl Tool {
                 )
                 .await?;
                 queue.start_worker(app, &id);
-                receipt(message.ok_or("The delegated message was not published")?)
+                receipt_with_app(
+                    app,
+                    message.ok_or("The delegated message was not published")?,
+                )
             }
             Self::TaskStatus | Self::TaskCancel => {
                 let args: Task = parse(arguments)?;
@@ -1458,13 +1728,16 @@ impl Tool {
                         .await;
                 }
                 let mut entry = queue.get(owner, &args.task_id)?;
-                if caller.target(app, &queue, &entry.thread_id).is_err() {
+                if caller
+                    .write_target(app, &queue, &entry.thread_id, false)
+                    .is_err()
+                {
                     entry.response = None;
                     entry.output = None;
                 } else {
                     entry = queue.acknowledge(owner, &entry.id)?;
                 }
-                receipt(entry)
+                receipt_with_app(app, entry)
             }
             Self::Queue => queue_action(app, &queue, caller, parse(arguments)?).await,
             Self::Schedule => {
@@ -1496,6 +1769,8 @@ struct ThreadList {
     #[serde(default)]
     view: ThreadListView,
     project_id: Option<String>,
+    all_projects: Option<bool>,
+    include_subagents: Option<bool>,
 }
 
 #[derive(Default, Deserialize, PartialEq, Eq)]
@@ -1596,7 +1871,7 @@ fn existing_delegation(
     else {
         return Ok(None);
     };
-    let target = caller.target(app, queue, &entry.thread_id)?;
+    let target = caller.write_target(app, queue, &entry.thread_id, false)?;
     let agent = target
         .agent_runtime
         .external_agent_id
@@ -1665,15 +1940,49 @@ fn bounded_limit(limit: Option<usize>) -> Result<usize, String> {
 }
 
 fn thread_info(app: &AppHandle, thread: &Conversation) -> Value {
-    let running = app
-        .state::<AppState>()
-        .chat_runtime()
-        .has_active_reply(&thread.id);
+    let state = app.state::<AppState>();
+    let queue = app.state::<OrchestrationQueue>();
+    let running = state.chat_runtime().has_active_reply(&thread.id);
+    let run_id = state.chat_protocol().single_running_id(&thread.id);
+    let pending_question_ids: Vec<String> = run_id
+        .as_deref()
+        .map(|run| {
+            state
+                .chat_interactions()
+                .questions_for_run(run)
+                .into_iter()
+                .filter_map(|q| q["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let waiting_for_input =
+        !pending_question_ids.is_empty() || state.chat_protocol().has_pending_input(&thread.id);
+    let parent_thread_id = queue.owner(&thread.id).or_else(|| {
+        thread
+            .forked_from
+            .as_ref()
+            .map(|f| f.conversation_id.clone())
+    });
+    let relationship_to_parent = if thread.forked_from.is_some() {
+        Some("fork")
+    } else if queue.owner(&thread.id).is_some() {
+        Some("subagent")
+    } else {
+        None
+    };
     json!({
-        "id":thread.id,"title":thread.title,"project_id":thread.project_id,
-        "running":running,"triage":app.state::<OrchestrationQueue>().triage_status(thread,running),
-        "runtime":thread.agent_runtime.external_agent_id.as_deref().unwrap_or("kivio"),
-        "run_id":app.state::<AppState>().chat_protocol().single_running_id(&thread.id),
+        "id": thread.id,
+        "title": thread.title,
+        "project_id": thread.project_id,
+        "parent_thread_id": parent_thread_id,
+        "relationship_to_parent": relationship_to_parent,
+        "read_only": is_read_only(thread),
+        "running": running,
+        "waiting_for_input": waiting_for_input,
+        "pending_question_ids": pending_question_ids,
+        "triage": queue.triage_status(thread, running),
+        "runtime": thread.agent_runtime.external_agent_id.as_deref().unwrap_or("kivio"),
+        "run_id": run_id,
     })
 }
 
@@ -1882,7 +2191,7 @@ async fn cancel_task(
     }
     let entry = queue.get(owner, task_id)?;
     if let Some(caller) = tool_caller {
-        caller.target(app, queue, &entry.thread_id)?;
+        caller.write_target(app, queue, &entry.thread_id, false)?;
     } else if !entry.is_delegation()
         && queue
             .delegation_owners()
@@ -1893,7 +2202,7 @@ async fn cancel_task(
         return Err("The task is not a delegation".into());
     }
     if !entry.status.is_pending() {
-        return receipt(entry);
+        return receipt_with_app(app, entry);
     }
     let links = if entry.is_delegation() {
         queue.subtree(&entry.thread_id)?
@@ -1913,7 +2222,7 @@ async fn cancel_task(
             .cancel_reserved_turn(&thread, Some(&reservation));
     }
     let cancelled_delegation = result.status == QueueStatus::Cancelled && result.is_delegation();
-    let mut result = receipt(result)?;
+    let mut result = receipt_with_app(app, result)?;
     if cancelled_delegation {
         let mut threads = vec![entry.thread_id];
         threads.extend(links.into_iter().map(|(_, child)| child));
@@ -1959,18 +2268,106 @@ pub(crate) fn forget_deleted_conversations(app: &AppHandle, deleted_ids: &HashSe
 
 const RUNNING_TASK_NEXT: &str = "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left.";
 
-fn receipt(entry: QueuedMessage) -> Result<Value, String> {
+fn pending_question_ids_for_thread(app: &AppHandle, thread_id: &str) -> Vec<String> {
+    let state = app.state::<AppState>();
+    state
+        .chat_protocol()
+        .single_running_id(thread_id)
+        .map(|run| {
+            state
+                .chat_interactions()
+                .questions_for_run(&run)
+                .into_iter()
+                .filter_map(|q| q["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn ensure_not_blocked_on_question(app: &AppHandle, thread_id: &str) -> Result<(), String> {
+    let question_ids = pending_question_ids_for_thread(app, thread_id);
+    if question_ids.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Thread {thread_id} is waiting for an answer to pending question(s): {}. Read it with kivio_pending_request (action=\"read\", thread_id=\"{thread_id}\", id=\"{}\") and answer it with kivio_pending_request (action=\"respond\"), or use mode=\"queue\" / mode=\"restart\" to avoid answering in the active turn.",
+        question_ids.join(", "),
+        question_ids[0],
+    ))
+}
+
+fn format_cross_thread_prompt<'a>(
+    sender_id: &str,
+    sender_title: &str,
+    target_id: &str,
+    text: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if sender_id == target_id || text.trim_start().starts_with('/') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let cleaned: String = sender_title
+        .chars()
+        .map(|ch| match ch {
+            '"' => '\'',
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        })
+        .take(120)
+        .collect();
+    let safe_title = cleaned.trim();
+    let safe_title = if safe_title.is_empty() {
+        "Untitled"
+    } else {
+        safe_title
+    };
+    std::borrow::Cow::Owned(format!(
+        "[Kivio: the agent in thread \"{sender_id}\" (\"{safe_title}\") sent this message, not the user.]\n\n{text}"
+    ))
+}
+
+fn receipt_for_questions(
+    entry: QueuedMessage,
+    question_ids: Vec<String>,
+    blocked_on_input: bool,
+) -> Result<Value, String> {
     let work_state = match entry.status {
         QueueStatus::WaitingForChildren => "waiting_for_children",
         status if status.is_pending() => "working",
         _ => "result_available",
     };
-    let show_next = entry.is_delegation() && entry.status.is_pending() && entry.wakes_parent();
+    let show_next = entry.is_delegation()
+        && entry.status.is_pending()
+        && entry.wakes_parent()
+        && !blocked_on_input;
     let mut payload = json!({"id":entry.id,"thread_id":entry.thread_id,"status":entry.status,"work_state":work_state,"response":entry.response,"response_truncated":entry.response_truncated,"output_submitted":entry.output.is_some(),"output":entry.output.map(|o|o.value),"error":entry.error});
+    if !question_ids.is_empty() {
+        payload["has_pending_question"] = json!(true);
+        payload["pending_question_ids"] = json!(question_ids);
+    }
     if show_next {
         payload["next"] = json!(RUNNING_TASK_NEXT);
     }
     Ok(payload)
+}
+
+#[cfg(test)]
+fn receipt(entry: QueuedMessage) -> Result<Value, String> {
+    receipt_for_questions(entry, Vec::new(), false)
+}
+
+fn receipt_with_app(app: &AppHandle, entry: QueuedMessage) -> Result<Value, String> {
+    let question_ids = if entry.status.is_pending() {
+        pending_question_ids_for_thread(app, &entry.thread_id)
+    } else {
+        Vec::new()
+    };
+    let blocked_on_input = entry.status.is_pending()
+        && (!question_ids.is_empty()
+            || app
+                .state::<AppState>()
+                .chat_protocol()
+                .has_pending_input(&entry.thread_id));
+    receipt_for_questions(entry, question_ids, blocked_on_input)
 }
 
 async fn queue_action(
@@ -1986,10 +2383,10 @@ async fn queue_action(
             limit,
             offset,
         } => {
-            caller.target(app, queue, thread_id)?;
+            caller.read_target(app, queue, thread_id)?;
             let limit = bounded_limit(*limit)?;
             let items: Vec<_> = queue
-                .list(source, thread_id)?
+                .list_submitted(source, thread_id)
                 .into_iter()
                 .filter(|item| item.status == QueueStatus::Queued)
                 .collect();
@@ -2007,24 +2404,38 @@ async fn queue_action(
         | QueueAction::Reorder { id, .. } => id,
     };
     let entry = queue.get(source, id)?;
-    caller.target(app, queue, &entry.thread_id)?;
+    match &action {
+        QueueAction::Read { .. } => {
+            caller.read_target(app, queue, &entry.thread_id)?;
+        }
+        QueueAction::PromoteToSteer { .. } => {
+            caller.write_target(app, queue, &entry.thread_id, true)?;
+            ensure_not_blocked_on_question(app, &entry.thread_id)?;
+        }
+        _ => {
+            caller.write_target(app, queue, &entry.thread_id, false)?;
+        }
+    }
     match action {
         QueueAction::List { .. } => unreachable!(),
         QueueAction::Read { .. } => Ok(
             json!({"id":entry.id,"thread_id":entry.thread_id,"text":entry.text,"status":entry.status}),
         ),
-        QueueAction::Edit { id, text } => receipt(queue.edit(source, &id, &text)?),
+        QueueAction::Edit { id, text } => receipt_with_app(app, queue.edit(source, &id, &text)?),
         QueueAction::Cancel { id } => {
             let cancelled = queue.cancel(source, &id)?;
             queue.wake_parents(app);
-            receipt(cancelled)
+            receipt_with_app(app, cancelled)
         }
         QueueAction::PromoteToSteer { id } => {
             let entry = queue.reserve_steer(source, &id)?;
-            receipt(threads::send_now(app, entry, threads::SendMode::Steer, true).await?)
+            receipt_with_app(
+                app,
+                threads::send_now(app, entry, threads::SendMode::Steer, true, None).await?,
+            )
         }
         QueueAction::Reorder { id, before_id } => {
-            receipt(queue.reorder(source, &id, before_id.as_deref())?)
+            receipt_with_app(app, queue.reorder(source, &id, before_id.as_deref())?)
         }
     }
 }
@@ -2177,6 +2588,234 @@ fn check_scope(
     Ok(())
 }
 
+fn effective_bot_scope(
+    app: &AppHandle,
+    queue: &OrchestrationQueue,
+    thread: &Conversation,
+) -> Result<Option<String>, String> {
+    if let Some(bot_id) = &thread.bot_id {
+        return Ok(Some(bot_id.clone()));
+    }
+    for (owner, _, _) in queue.ancestor_grants(&thread.id)? {
+        if let Ok(ancestor) = load_conversation(app, &owner) {
+            if let Some(bot_id) = ancestor.bot_id {
+                return Ok(Some(bot_id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn same_runtime_authority(actor: &AgentRuntimeConfig, target: &AgentRuntimeConfig) -> bool {
+    if !actor.is_external() && !target.is_external() {
+        return true;
+    }
+    actor.is_external()
+        && target.is_external()
+        && actor.external_agent_id == target.external_agent_id
+        && actor.external_sandbox == target.external_sandbox
+        && actor.external_agent_preset == target.external_agent_preset
+}
+
+fn runtime_permits_target(
+    actor: &AgentRuntimeConfig,
+    target: &AgentRuntimeConfig,
+    policy: &str,
+) -> Result<bool, String> {
+    if same_runtime_authority(actor, target) {
+        return Ok(true);
+    }
+    Ok(runtime_authority(actor, policy)?.permits(runtime_authority(target, policy)?))
+}
+
+fn assert_target_within_limits(
+    app: &AppHandle,
+    queue: &OrchestrationQueue,
+    caller: &Conversation,
+    target: &Conversation,
+    require_writable_target: bool,
+) -> Result<(), String> {
+    if caller.archived || is_read_only(caller) {
+        return Err("The current thread is read-only".into());
+    }
+    if target.archived {
+        return Err("The destination thread is archived".into());
+    }
+    if super::voice_orchestrator::is_brain_conversation(caller)
+        || super::voice_orchestrator::is_brain_conversation(target)
+    {
+        return Err("The voice orchestrator conversation cannot be targeted from chat".into());
+    }
+    if effective_bot_scope(app, queue, caller)? != effective_bot_scope(app, queue, target)? {
+        return Err("Cross-bot conversations must communicate via bot_send".into());
+    }
+    if require_writable_target && is_read_only(target) {
+        return Err("The destination thread is read-only".into());
+    }
+    let policy = builtin_approval_policy(app);
+    if !runtime_permits_target(&caller.agent_runtime, &target.agent_runtime, &policy)? {
+        return Err("Target thread exceeds the caller's runtime permission mode".into());
+    }
+    let ancestors = granting_callers(app, queue, caller)?;
+    for ancestor_rt in &ancestors {
+        if !runtime_permits_target(ancestor_rt, &target.agent_runtime, &policy)? {
+            return Err("Target thread exceeds an ancestor's runtime permission mode".into());
+        }
+    }
+    let unrestricted = runtime_authority(&caller.agent_runtime, &policy)?
+        == Authority::Unrestricted
+        && ancestors.iter().all(|rt| {
+            runtime_authority(rt, &policy)
+                .map(|auth| auth == Authority::Unrestricted)
+                .unwrap_or(false)
+        });
+    if !unrestricted {
+        let caller_project = resolve_conversation_project(app, caller)?.map(|p| p.id);
+        let target_project = resolve_conversation_project(app, target)?.map(|p| p.id);
+        if caller_project != target_project {
+            return Err(
+                "Target thread is in a different project outside the caller's workspace permission"
+                    .into(),
+            );
+        }
+        if caller_project.is_none() {
+            if caller.set_id != target.set_id {
+                return Err("Target thread is outside the caller's conversation set".into());
+            }
+            if caller.agent_runtime.is_external()
+                || target.agent_runtime.is_external()
+                || caller.external_cwd.is_some()
+                || target.external_cwd.is_some()
+            {
+                let caller_cwd =
+                    crate::external_agents::workspace::resolve_loaded_cwd(app, caller)?;
+                let target_cwd =
+                    crate::external_agents::workspace::resolve_loaded_cwd(app, target)?;
+                if !crate::external_agents::import::paths_match(
+                    &caller_cwd.to_string_lossy(),
+                    &target_cwd.to_string_lossy(),
+                ) {
+                    return Err(
+                        "Target thread is in a different working directory outside the caller's sandbox"
+                            .into(),
+                    );
+                }
+            } else if caller.folder != target.folder {
+                return Err("Target thread is in a different folder".into());
+            }
+        }
+        for dir in &target.additional_directories {
+            if !caller.additional_directories.iter().any(|allowed| {
+                crate::external_agents::import::paths_match(&allowed.path, &dir.path)
+            }) {
+                return Err(
+                    "Target thread grants additional directories outside the caller's sandbox"
+                        .into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn discoverable_thread_ids(
+    app: &AppHandle,
+    queue: &OrchestrationQueue,
+    source: &Conversation,
+    project_id: Option<&str>,
+    all_projects: bool,
+    include_subagents: bool,
+) -> Result<Vec<String>, String> {
+    let source_bot = effective_bot_scope(app, queue, source)?;
+    let source_project = resolve_conversation_project(app, source)?.map(|p| p.id);
+    let mut index_rows = super::storage::load_index_or_scan(app)?.conversations;
+    index_rows.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let by_id: std::collections::HashMap<String, super::types::ConversationListItem> = index_rows
+        .iter()
+        .cloned()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    let bot_of_item = |id: &str, direct_bot: Option<&String>| -> Option<String> {
+        if let Some(b) = direct_bot {
+            return Some(b.clone());
+        }
+        queue.ancestor_grants(id).ok().and_then(|ancestors| {
+            ancestors
+                .into_iter()
+                .find_map(|(owner, _, _)| by_id.get(&owner).and_then(|row| row.bot_id.clone()))
+        })
+    };
+
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_lineage = |id: String| {
+        if !seen.contains(&id) {
+            if !include_subagents && id != source.id && queue.owner(&id).is_some() {
+                return;
+            }
+            if let Some(req_proj) = project_id {
+                if let Some(row) = by_id.get(&id) {
+                    if row.project_id.as_deref() != Some(req_proj) {
+                        return;
+                    }
+                }
+            }
+            seen.insert(id.clone());
+            ordered.push(id);
+        }
+    };
+
+    push_lineage(source.id.clone());
+    for child in queue.children(&source.id).into_iter().rev() {
+        push_lineage(child);
+    }
+    if let Some(parent_id) = queue.owner(&source.id) {
+        push_lineage(parent_id.clone());
+        for sibling in queue.children(&parent_id).into_iter().rev() {
+            push_lineage(sibling);
+        }
+    }
+
+    for row in index_rows {
+        if seen.contains(&row.id) || row.archived {
+            continue;
+        }
+        if row.assistant_id.as_deref() == Some("asst_voice_orchestrator") {
+            continue;
+        }
+        if !include_subagents && queue.owner(&row.id).is_some() {
+            continue;
+        }
+        if bot_of_item(&row.id, row.bot_id.as_ref()) != source_bot {
+            continue;
+        }
+        if let Some(req_proj) = project_id {
+            if row.project_id.as_deref() != Some(req_proj) {
+                continue;
+            }
+        } else if !all_projects {
+            let same_group = match &source_project {
+                Some(proj) => row.project_id.as_deref() == Some(proj.as_str()),
+                None => {
+                    row.project_id.is_none()
+                        && row.folder == source.folder
+                        && row.set_id == source.set_id
+                }
+            };
+            if !same_group {
+                continue;
+            }
+        }
+        seen.insert(row.id.clone());
+        ordered.push(row.id);
+    }
+    Ok(ordered)
+}
+
 pub(crate) fn accessible_thread(
     app: &AppHandle,
     queue: &OrchestrationQueue,
@@ -2186,7 +2825,44 @@ pub(crate) fn accessible_thread(
     if thread == source.id {
         return Ok(source.clone());
     }
-    verify_target(app, queue, &source.id, thread)
+    if queue.owner(thread).as_deref() == Some(source.id.as_str()) {
+        return verify_target(app, queue, &source.id, thread);
+    }
+    let target = load_conversation(app, thread)?;
+    if super::voice_orchestrator::is_brain_conversation(&target) {
+        return Err("The voice orchestrator conversation is not accessible from chat".into());
+    }
+    if effective_bot_scope(app, queue, source)? != effective_bot_scope(app, queue, &target)? {
+        return Err("Thread belongs to another bot scope".into());
+    }
+    Ok(target)
+}
+
+pub(super) fn verify_write_target(
+    app: &AppHandle,
+    queue: &OrchestrationQueue,
+    source: &str,
+    thread: &str,
+    require_writable_target: bool,
+) -> Result<Conversation, String> {
+    if queue.owner(thread).as_deref() == Some(source) {
+        let target = verify_target(app, queue, source, thread)?;
+        if require_writable_target && is_read_only(&target) {
+            return Err("The destination thread is read-only".into());
+        }
+        return Ok(target);
+    }
+    let caller = load_conversation(app, source)?;
+    check_ancestor_grants(app, queue, &caller)?;
+    if thread == source {
+        if caller.archived || is_read_only(&caller) {
+            return Err("The current thread is read-only".into());
+        }
+        return Ok(caller);
+    }
+    let target = load_conversation(app, thread)?;
+    assert_target_within_limits(app, queue, &caller, &target, require_writable_target)?;
+    Ok(target)
 }
 
 pub(super) fn verify_target(
@@ -2347,6 +3023,55 @@ pub(super) fn authorize_delivery_target(
             return Err("A delegated conversation cannot receive a pull request watch".into());
         }
         workspace_source(app, &target.id, expected_voice_scope, true)?;
+        return Ok(());
+    }
+    if owner == super::orchestration_queue::QUESTION_WAKE_OWNER {
+        let rest = expected_voice_scope
+            .and_then(|s| s.strip_prefix(super::orchestration_queue::QUESTION_SCOPE_PREFIX))
+            .ok_or("Missing question wake scope")?;
+        let mut parts = rest.splitn(4, ':');
+        let (Some(grant), Some(child_thread), Some(task_id), Some(interaction_id)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("Invalid question wake scope".into());
+        };
+        workspace_source(app, &target.id, Some(grant), true)?;
+        let queue = app.state::<OrchestrationQueue>();
+        verify_target(app, &queue, &target.id, child_thread)?;
+        if queue.has_active_waiter(&target.id, task_id) {
+            return Err("Parent is already waiting synchronously on the task".into());
+        }
+        if !app
+            .state::<AppState>()
+            .chat_interactions()
+            .is_public_question_pending(interaction_id)
+        {
+            return Err("The child question is no longer pending".into());
+        }
+        return Ok(());
+    }
+    if let Some(cross_rest) = expected_voice_scope
+        .and_then(|s| s.strip_prefix(super::orchestration_queue::CROSS_SCOPE_PREFIX))
+    {
+        let (sender_stamp, target_stamp) = cross_rest
+            .split_once(':')
+            .ok_or("Invalid cross-thread delivery scope")?;
+        let caller = load_conversation(app, owner)?;
+        let queue = app.state::<OrchestrationQueue>();
+        check_ancestor_grants(app, &queue, &caller)?;
+        if credential_stamp(app, &caller)? != sender_stamp {
+            return Err("The sender thread's orchestration scope changed".into());
+        }
+        if target_scope_stamp(app, target)? != target_stamp {
+            return Err("The destination thread's orchestration scope changed".into());
+        }
+        if owner == target.id {
+            if caller.archived || is_read_only(&caller) {
+                return Err("The sender or target thread is read-only".into());
+            }
+            return Ok(());
+        }
+        assert_target_within_limits(app, &queue, &caller, target, true)?;
         return Ok(());
     }
     if let Some(expected) = expected_voice_scope {
@@ -3384,6 +4109,139 @@ mod kivio_agent_delegation_tests {
         assert!(!queue.has_active_output_schema("conv_kivio_child"));
         let finished = queue.get("conv_codex_full", &job.id).unwrap();
         assert_eq!(finished.output.unwrap().value, json!({"sum": 42}));
+    }
+
+    #[test]
+    fn omnidirectional_authority_limits_attribution_and_question_receipts() {
+        let kivio_auto = conv_with_runtime("conv_kivio_auto", AgentRuntimeConfig::default());
+        let codex_full = conv_with_runtime(
+            "conv_codex_full",
+            AgentRuntimeConfig {
+                kind: AgentRuntimeKind::External,
+                external_agent_id: Some("codex".into()),
+                external_sandbox: Some("danger-full-access".into()),
+                ..Default::default()
+            },
+        );
+        let codex_workspace = conv_with_runtime(
+            "conv_codex_ws",
+            AgentRuntimeConfig {
+                kind: AgentRuntimeKind::External,
+                external_agent_id: Some("codex".into()),
+                external_sandbox: Some("workspace-write".into()),
+                ..Default::default()
+            },
+        );
+        let kimi_a = conv_with_runtime(
+            "conv_kimi_a",
+            AgentRuntimeConfig {
+                kind: AgentRuntimeKind::External,
+                external_agent_id: Some("kimi".into()),
+                ..Default::default()
+            },
+        );
+        let kimi_b = conv_with_runtime(
+            "conv_kimi_b",
+            AgentRuntimeConfig {
+                kind: AgentRuntimeKind::External,
+                external_agent_id: Some("kimi".into()),
+                ..Default::default()
+            },
+        );
+        let pi_native = conv_with_runtime(
+            "conv_pi",
+            AgentRuntimeConfig {
+                kind: AgentRuntimeKind::External,
+                external_agent_id: Some("pi".into()),
+                ..Default::default()
+            },
+        );
+
+        // Unrestricted <-> Unrestricted and Unrestricted -> Restricted are permitted.
+        assert!(runtime_permits_target(
+            &codex_full.agent_runtime,
+            &kivio_auto.agent_runtime,
+            "auto"
+        )
+        .unwrap());
+        assert!(runtime_permits_target(
+            &kivio_auto.agent_runtime,
+            &codex_full.agent_runtime,
+            "auto"
+        )
+        .unwrap());
+        assert!(runtime_permits_target(
+            &codex_full.agent_runtime,
+            &codex_workspace.agent_runtime,
+            "auto"
+        )
+        .unwrap());
+
+        // Workspace-sandboxed child cannot escalate writes/interrupts onto Unrestricted parent!
+        assert!(!runtime_permits_target(
+            &codex_workspace.agent_runtime,
+            &codex_full.agent_runtime,
+            "auto"
+        )
+        .unwrap());
+
+        // Same Native CLI runtime is reflexive (Kimi <-> Kimi), while cross-Native without Unrestricted is rejected.
+        assert!(
+            runtime_permits_target(&kimi_a.agent_runtime, &kimi_b.agent_runtime, "auto").unwrap()
+        );
+        assert!(
+            !runtime_permits_target(&kimi_a.agent_runtime, &pi_native.agent_runtime, "auto")
+                .unwrap()
+        );
+
+        // Cross-thread attribution header exempts slash tokens in the sender's title while still
+        // blocking unquoted slash command injection in the body.
+        let formatted = format_cross_thread_prompt(
+            "conv_child_1",
+            "Reviewer \"Alpha\" /review\nLine",
+            "conv_parent",
+            "Found bug in `/plan` handler",
+        );
+        assert_eq!(
+            formatted.as_ref(),
+            "[Kivio: the agent in thread \"conv_child_1\" (\"Reviewer 'Alpha' /review Line\") sent this message, not the user.]\n\nFound bug in `/plan` handler"
+        );
+        crate::chat::commands::send::validate_automation_prompt(&formatted).unwrap();
+        let injected =
+            format_cross_thread_prompt("conv_child_1", "Worker", "conv_parent", "Run /goal now");
+        assert!(crate::chat::commands::send::validate_automation_prompt(&injected).is_err());
+        // Self-target leaves prompt untouched.
+        assert_eq!(
+            format_cross_thread_prompt("conv_same", "Self", "conv_same", "hello").as_ref(),
+            "hello"
+        );
+
+        // Pending question on a running delegated child omits `next` and surfaces question IDs.
+        let running_entry: QueuedMessage = serde_json::from_value(json!({
+            "id": "task_q",
+            "owner": "conv_parent",
+            "thread_id": "conv_child",
+            "text": "Ask something",
+            "status": "running",
+            "created_at": 1,
+            "updated_at": 1,
+            "delegated": true,
+            "wake_grant": "grant_1",
+        }))
+        .unwrap();
+        let blocked =
+            receipt_for_questions(running_entry.clone(), vec!["ask_99".into()], true).unwrap();
+        assert!(blocked.get("next").is_none());
+        assert_eq!(blocked["has_pending_question"], true);
+        assert_eq!(blocked["pending_question_ids"], json!(["ask_99"]));
+
+        let unblocked = receipt_for_questions(running_entry, Vec::new(), false).unwrap();
+        assert_eq!(unblocked["next"], RUNNING_TASK_NEXT);
+
+        // Builtin native tools expose kivio_pending_request.
+        let mut native = Vec::new();
+        append_native_tools(None, None, &mut native);
+        assert!(native.iter().any(|t| t.name == PENDING_REQUEST_TOOL_NAME));
     }
 
     #[cfg(not(target_os = "macos"))]

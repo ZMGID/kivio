@@ -1221,7 +1221,8 @@ fn kivio_server_orchestration_runs_threads_queues_delegates_and_schedules() {
             assert_eq!(inline["timed_out"], false);
             let capabilities =
                 mcp_successful(&client, &owner, "orchestrator_capabilities", json!({})).await;
-            assert_eq!(capabilities["scope"], "current_thread_and_direct_children");
+            assert_eq!(capabilities["scope"], "threads_within_authority");
+            assert_eq!(capabilities["current_thread_id"], OWNER);
             assert_eq!(capabilities["read_only"], false);
             let batch = json!({"threads":[{"title":"Batch one"},{"title":"Batch two"}],"request_id":"batch-fixture"});
             let created = mcp_successful(&client, &owner, "create_threads", batch.clone()).await;
@@ -1862,6 +1863,16 @@ fn kivio_server_voice_and_chat_share_orchestration_and_durable_fifo() {
                     &chat,
                     "kivio_thread_read",
                     json!({"thread_id":routed_id})
+                )
+                .await["isError"],
+                false
+            );
+            assert_eq!(
+                mcp_call(
+                    &client,
+                    &chat,
+                    "kivio_thread_send",
+                    json!({"thread_id":routed_id,"text":"cross-project write blocked"})
                 )
                 .await["isError"],
                 true

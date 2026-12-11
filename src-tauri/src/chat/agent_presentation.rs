@@ -339,16 +339,44 @@ pub(crate) fn build_web_search_record(
     }
 }
 
+fn display_steer_text(raw: &str) -> String {
+    if !raw.contains("<delegated_task_result") {
+        return raw.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(start) = rest.find("<delegated_task_result") {
+        out.push_str(rest[..start].trim_end());
+        match rest[start..].find("</delegated_task_result>") {
+            Some(end) => {
+                rest = &rest[start + end + "</delegated_task_result>".len()..];
+                if !out.is_empty() && !rest.trim().is_empty() {
+                    out.push('\n');
+                }
+            }
+            None => return out.trim().to_string(),
+        }
+    }
+    out.push_str(rest.trim_start());
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        raw.lines().next().unwrap_or(raw).to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn build_steer_record(message: &SteeringMessage, round: u32) -> ToolCallRecord {
+    let display = display_steer_text(&message.text);
     ToolCallRecord {
         id: format!("steer_{}", message.id),
         name: STEER_TOOL_NAME.to_string(),
         source: "native".to_string(),
         server_id: None,
-        arguments: serde_json::json!({ "text": message.text }).to_string(),
+        arguments: serde_json::json!({ "text": display }).to_string(),
         status: ToolCallStatus::Success,
         // 纯文本兜底：不识别 structured 的旧前端仍能看到这句话，而不是一张空卡。
-        result_preview: Some(message.text.clone()),
+        result_preview: Some(display.clone()),
         error: None,
         duration_ms: None,
         started_at: None,
@@ -361,7 +389,7 @@ pub fn build_steer_record(message: &SteeringMessage, round: u32) -> ToolCallReco
         structured_content: Some(serde_json::json!({
             "type": "user_steer",
             "steer_id": message.id,
-            "text": message.text,
+            "text": display,
         })),
     }
 }
@@ -691,5 +719,19 @@ mod tests {
                 matches!(&live[1], crate::chat::protocol::ChatRunEvent::ToolUpdated { tool } if tool.id == records[0].id && tool.structured_content == records[0].structured_content)
             );
         }
+    }
+
+    #[test]
+    fn steer_record_strips_inline_delegated_task_result_from_display_card() {
+        let prompt = "Kivio task completion notification. Delegated task msg_1 has ended.\n\nDelegated task msg_1 (Worker) in child thread conv_1 [completed]:\n<delegated_task_result task_id=\"msg_1\">\nFull body line 1\nFull body line 2\n</delegated_task_result>";
+        let msg = SteeringMessage::new("wake_1".into(), prompt).unwrap();
+        let record = build_steer_record(&msg, 0);
+        assert_eq!(record.id, "steer_wake_1");
+        let text = record.structured_content.as_ref().unwrap()["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("Kivio task completion notification"));
+        assert!(!text.contains("Full body line 1"));
+        assert!(!text.contains("<delegated_task_result"));
     }
 }

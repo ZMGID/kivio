@@ -75,7 +75,7 @@ pub(super) enum ReadView {
     Activity,
 }
 
-#[derive(Default, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum SendMode {
     #[default]
@@ -90,6 +90,7 @@ pub(super) async fn send_now(
     entry: QueuedMessage,
     mode: SendMode,
     promoted: bool,
+    followup_wake_grant: Option<String>,
 ) -> Result<QueuedMessage, String> {
     // A disconnected MCP client must not strand the reserved message in Steering.
     let app = app.clone();
@@ -143,7 +144,13 @@ pub(super) async fn send_now(
         } else {
             QueueStatus::Failed
         });
-        let result = queue.settle_steer(&entry.owner, &entry.id, status, error.clone())?;
+        let result = queue.settle_steer(
+            &entry.owner,
+            &entry.id,
+            status,
+            error.clone(),
+            followup_wake_grant,
+        )?;
         queue.start_worker(&app, &entry.thread_id);
         if promoted {
             if let Some(error) = error {
@@ -156,7 +163,18 @@ pub(super) async fn send_now(
     .map_err(|error| error.to_string())?
 }
 
-pub(super) fn read(thread: &Conversation, args: Read) -> Result<Value, String> {
+fn parse_attributed_sender_thread_id(content: &str) -> Option<String> {
+    let rest = content.strip_prefix("[Kivio: the agent in thread \"")?;
+    let end = rest.find("\" (\"")?;
+    let id = &rest[..end];
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+pub(super) fn read(
+    queue: Option<&OrchestrationQueue>,
+    thread: &Conversation,
+    args: Read,
+) -> Result<Value, String> {
     let limit = bounded_limit(args.limit)?;
     let mut messages = thread
         .messages
@@ -210,6 +228,14 @@ pub(super) fn read(thread: &Conversation, args: Read) -> Result<Value, String> {
             let text: String = chars.by_ref().take(2_000).collect();
             let mut item = json!({"id":m.id, "role":m.role, "text":text,
             "next_text_offset":chars.next().map(|_| offset + 2_000)});
+            if m.role == "user" {
+                if let Some(sender) = queue
+                    .and_then(|q| q.sender_thread_id(&thread.id, &m.id))
+                    .or_else(|| parse_attributed_sender_thread_id(&m.content))
+                {
+                    item["sender_thread_id"] = json!(sender);
+                }
+            }
             if args.view == ReadView::Activity {
                 item["outcome"] = json!(m.stream_outcome);
                 item["attachments"] = json!(m
@@ -307,8 +333,9 @@ fn thread_activity_can_read_beyond_the_first_fifty_calls() {
         "messages":[{"role":"assistant","id":"m","content":"","timestamp":0,"tool_calls":tools}]}),
     )
     .unwrap();
-    let page =
-        |args| read(&thread, serde_json::from_value(args).unwrap()).unwrap()["messages"][0].clone();
+    let page = |args| {
+        read(None, &thread, serde_json::from_value(args).unwrap()).unwrap()["messages"][0].clone()
+    };
     let first = page(json!({"view":"activity"}));
     assert_eq!(first["tools"].as_array().unwrap().len(), 50);
     let second =
@@ -357,17 +384,16 @@ pub(super) async fn search(
     };
     let mut scanned = 0;
     let next = if let Some(source) = source {
-        let ids = std::iter::once(source.id.clone())
-            .chain(queue.children(&source.id))
-            .collect::<Vec<_>>();
+        let ids = discoverable_thread_ids(app, queue, source, None, false, true)?;
         for id in ids.iter().skip(offset) {
             offset += 1;
+            scanned += 1;
             matches.extend(
                 accessible_thread(app, queue, source, id)
                     .ok()
                     .and_then(&search_thread),
             );
-            if matches.len() == limit {
+            if matches.len() == limit || scanned >= 100 {
                 break;
             }
         }
@@ -417,7 +443,7 @@ pub(super) enum Update {
     },
 }
 
-fn target(
+fn read_target(
     app: &AppHandle,
     queue: &OrchestrationQueue,
     caller: Caller<'_>,
@@ -426,8 +452,22 @@ fn target(
 ) -> Result<Conversation, String> {
     match source {
         Some(source) => accessible_thread(app, queue, source, id.unwrap_or(&source.id)),
-        None => caller.target(app, queue, id.ok_or("thread_id is required")?),
+        None => caller.read_target(app, queue, id.ok_or("thread_id is required")?),
     }
+}
+
+fn write_target(
+    app: &AppHandle,
+    queue: &OrchestrationQueue,
+    caller: Caller<'_>,
+    source: Option<&Conversation>,
+    id: Option<&str>,
+    require_writable_target: bool,
+) -> Result<Conversation, String> {
+    let target_id = id
+        .or_else(|| source.map(|s| s.id.as_str()))
+        .ok_or("thread_id is required")?;
+    caller.write_target(app, queue, target_id, require_writable_target)
 }
 
 pub(super) async fn update(
@@ -442,7 +482,7 @@ pub(super) async fn update(
             thread_id.as_deref()
         }
     };
-    let thread = target(app, queue, caller, source, id)?;
+    let thread = write_target(app, queue, caller, source, id, false)?;
     let title = match args {
         Update::Rename { title, .. } => {
             let title = title.trim();
@@ -481,6 +521,8 @@ pub(super) struct Wait {
     run_id: Option<String>,
     thread_id: Option<String>,
     timeout_ms: Option<u64>,
+    until_delegated_work_settled: Option<bool>,
+    until_output: Option<bool>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -520,14 +562,18 @@ pub(super) async fn organize(
         let mut candidate = load_conversation(app, id)?;
         candidate.archived = false;
         if let Some(parent) = source {
-            check_scope(app, queue, parent, id)?;
-            verify_workspace(app, parent, &candidate, queue.target_scope(id).as_deref())?;
+            if queue.owner(id).as_deref() == Some(parent.id.as_str()) {
+                check_scope(app, queue, parent, id)?;
+                verify_workspace(app, parent, &candidate, queue.target_scope(id).as_deref())?;
+            } else {
+                assert_target_within_limits(app, queue, parent, &candidate, false)?;
+            }
         } else {
             check_voice_target(&candidate)?;
         }
         candidate
     } else {
-        target(app, queue, caller, source, args.thread_id.as_deref())?
+        write_target(app, queue, caller, source, args.thread_id.as_deref(), false)?
     };
     let pinned = match args.action {
         Organization::Pin => Some(true),
@@ -939,7 +985,12 @@ pub(super) async fn configure(
     source: Option<&Conversation>,
     args: Configure,
 ) -> Result<Value, String> {
-    let mut thread = target(app, queue, caller, source, args.thread_id.as_deref())?;
+    let writing = args.provider_id.is_some() || args.model.is_some() || args.reasoning.is_some();
+    let mut thread = if writing {
+        write_target(app, queue, caller, source, args.thread_id.as_deref(), false)?
+    } else {
+        read_target(app, queue, caller, source, args.thread_id.as_deref())?
+    };
     if let Some(selection) = select_runtime_config(
         app,
         &thread,
@@ -1050,14 +1101,19 @@ pub(super) async fn transfer(
         | Transfer::MergeBack { thread_id, .. }
         | Transfer::Status { thread_id } => thread_id.as_deref(),
     };
-    let thread = target(app, queue, caller, source, id)?;
+    let thread = match &args {
+        Transfer::Fork { .. } => write_target(app, queue, caller, source, id, false)?,
+        Transfer::MergeBack { .. } | Transfer::Status { .. } => {
+            read_target(app, queue, caller, source, id)?
+        }
+    };
     if let Transfer::MergeBack {
         target_thread_id,
         message_id,
         ..
     } = args
     {
-        let destination = target(app, queue, caller, source, Some(&target_thread_id))?;
+        let destination = write_target(app, queue, caller, source, Some(&target_thread_id), true)?;
         let origin = thread
             .forked_from
             .as_ref()
@@ -1137,10 +1193,10 @@ pub(super) async fn transfer(
     }
     let Transfer::Fork { message_id, .. } = args else {
         let origin = thread.forked_from.as_ref().filter(|origin| {
-            target(app, queue, caller, source, Some(&origin.conversation_id)).is_ok()
+            read_target(app, queue, caller, source, Some(&origin.conversation_id)).is_ok()
         });
         let transfers=queue.transfers(&thread.id).into_iter().filter(|t|
-            target(app,queue,caller,source,Some(&t.source)).is_ok() && target(app,queue,caller,source,Some(&t.target)).is_ok())
+            read_target(app,queue,caller,source,Some(&t.source)).is_ok() && read_target(app,queue,caller,source,Some(&t.target)).is_ok())
             .map(|t|json!({"id":t.id,"source_thread_id":t.source,"target_thread_id":t.target,"message_id":t.message_id,"delivered_to":t.delivered_to})).collect::<Vec<_>>();
         return Ok(json!({"thread_id":thread.id,"forked_from":origin,"transfers":transfers}));
     };
@@ -1216,62 +1272,170 @@ pub(super) async fn wait(
     args: Wait,
 ) -> Result<Value, String> {
     let timeout = Duration::from_millis(args.timeout_ms.unwrap_or(10_000).clamp(1, 60_000));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let wait_delegated = args.until_delegated_work_settled.unwrap_or(false);
+    let wait_output = args.until_output.unwrap_or(false);
+    let state = app.state::<AppState>();
+
     if let Some(id) = args.task_id {
         if args.run_id.is_some() {
             return Err("Choose task_id or run_id".into());
         }
-        let entry = queue.get(caller.owner(), &id)?;
+        let initial = queue.get(caller.owner(), &id)?;
         if args
             .thread_id
             .as_deref()
-            .is_some_and(|thread| thread != entry.thread_id)
+            .is_some_and(|thread| thread != initial.thread_id)
         {
             return Err("Task does not belong to the requested thread".into());
         }
-        caller.target(app, queue, &entry.thread_id)?;
-        let entry = queue.wait(caller.owner(), &id, timeout).await?;
+        let thread_id = initial.thread_id.clone();
+        caller.read_target(app, queue, &thread_id)?;
+        let (mut entry, mut human) = {
+            let _wait_guard = queue.guard_task_wait(caller.owner(), &id);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let (mut current, mut awaiting) = tokio::select! {
+                result = queue.wait(caller.owner(), &id, remaining) => (result?, false),
+                _ = state.chat_protocol().wait_for_human_input(&thread_id) => (queue.get(caller.owner(), &id)?, true),
+            };
+            if !awaiting
+                && !current.status.is_pending()
+                && (wait_delegated || wait_output)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::select! {
+                    _ = queue.wait_until(deadline, || {
+                        (!wait_delegated || !queue.has_pending_delegated_work(&thread_id))
+                            && (!wait_output || !queue.owes_structured_output(&thread_id))
+                    }) => {}
+                    _ = state.chat_protocol().wait_for_human_input(&thread_id) => {
+                        awaiting = true;
+                    }
+                }
+                current = queue.get(caller.owner(), &id)?;
+            }
+            (current, awaiting)
+        };
         if let Caller::Chat { source, grant } = caller {
             workspace_source(app, source, grant, false)?;
         }
-        caller.target(app, queue, &entry.thread_id)?;
-        let timed_out = entry.status.is_pending();
-        let entry = if timed_out {
-            entry
-        } else {
-            queue.acknowledge(caller.owner(), &id)?
-        };
-        let mut result = receipt(entry)?;
+        caller.read_target(app, queue, &thread_id)?;
+        if state.chat_protocol().has_pending_input(&thread_id) {
+            human = true;
+        }
+        let extra_unsettled = (wait_delegated && queue.has_pending_delegated_work(&thread_id))
+            || (wait_output && queue.owes_structured_output(&thread_id));
+        let timed_out = (entry.status.is_pending() || extra_unsettled) && !human;
+        if timed_out {
+            queue.catch_up_after_wait_timeout(app, caller.owner(), &thread_id);
+        } else if !entry.status.is_pending() && !human {
+            entry = queue.acknowledge(caller.owner(), &id)?;
+        }
+        let mut result = receipt_with_app(app, entry)?;
         result["timed_out"] = json!(timed_out);
+        result["awaiting_input"] = json!(human);
         return Ok(result);
     }
-    let thread = target(app, queue, caller, source, args.thread_id.as_deref())?;
-    let state = app.state::<AppState>();
+
+    let thread = read_target(app, queue, caller, source, args.thread_id.as_deref())?;
+    let owned_pending = queue.pending_owned_delegation(caller.owner(), &thread.id);
     let runtime = state.chat_runtime();
-    if let Some(run) = args
-        .run_id
-        .or_else(|| state.chat_protocol().single_running_id(&thread.id))
-    {
-        let result =
-            tokio::time::timeout(timeout, state.chat_protocol().wait_run(&thread.id, &run)).await;
-        let timed_out = result.is_err();
-        let (status, message_id) = match result {
-            Ok(result) => result?,
-            Err(_) => state
-                .chat_protocol()
-                .run_status(&thread.id, &run)
-                .ok_or("Run no longer retained")?,
-        };
-        return Ok(
-            json!({"thread_id":thread.id,"run_id":run,"message_id":message_id,"status":status,"timed_out":timed_out}),
-        );
+    let mut human = false;
+    let mut timed_out;
+    let mut base_payload = {
+        let _wait_guard = owned_pending
+            .as_ref()
+            .map(|(task_id, _)| queue.guard_task_wait(caller.owner(), task_id));
+        if let Some(run) = args
+            .run_id
+            .or_else(|| state.chat_protocol().single_running_id(&thread.id))
+        {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let outcome = tokio::select! {
+                res = tokio::time::timeout(remaining, state.chat_protocol().wait_run(&thread.id, &run)) => Some(res),
+                _ = state.chat_protocol().wait_for_human_input(&thread.id) => {
+                    human = true;
+                    None
+                }
+            };
+            timed_out = matches!(outcome, Some(Err(_)));
+            let (status, message_id) = match outcome {
+                Some(Ok(result)) => result?,
+                _ => state
+                    .chat_protocol()
+                    .run_status(&thread.id, &run)
+                    .ok_or("Run no longer retained")?,
+            };
+            json!({"thread_id":thread.id,"run_id":run,"message_id":message_id,"status":status})
+        } else {
+            let replies = runtime.active_reply_ids(&thread.id);
+            let idle = replies.is_empty();
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let outcome = tokio::select! {
+                res = tokio::time::timeout(remaining, runtime.wait_for_replies(&thread.id, &replies)) => Some(res),
+                _ = state.chat_protocol().wait_for_human_input(&thread.id) => {
+                    human = true;
+                    None
+                }
+            };
+            timed_out = matches!(outcome, Some(Err(_)));
+            let status = if timed_out || human {
+                "running"
+            } else if idle {
+                "idle"
+            } else {
+                "ended"
+            };
+            json!({"thread_id":thread.id,"status":status})
+        }
+    };
+
+    if !timed_out && !human && (wait_delegated || wait_output) {
+        let _wait_guard = owned_pending
+            .as_ref()
+            .map(|(task_id, _)| queue.guard_task_wait(caller.owner(), task_id));
+        tokio::select! {
+            settled = queue.wait_until(deadline, || {
+                (!wait_delegated || !queue.has_pending_delegated_work(&thread.id))
+                    && (!wait_output || !queue.owes_structured_output(&thread.id))
+            }) => {
+                if !settled {
+                    timed_out = true;
+                }
+            }
+            _ = state.chat_protocol().wait_for_human_input(&thread.id) => {
+                human = true;
+            }
+        }
     }
-    let replies = runtime.active_reply_ids(&thread.id);
-    let idle = replies.is_empty();
-    let timed_out = tokio::time::timeout(timeout, runtime.wait_for_replies(&thread.id, &replies))
-        .await
-        .is_err();
-    Ok(json!({"thread_id":thread.id,"timed_out":timed_out,
-        "status": if timed_out {"running"} else if idle {"idle"} else {"ended"}}))
+
+    if state.chat_protocol().has_pending_input(&thread.id) {
+        human = true;
+        timed_out = false;
+    }
+    if timed_out && owned_pending.is_some() {
+        queue.catch_up_after_wait_timeout(app, caller.owner(), &thread.id);
+    }
+    let question_ids = super::pending_question_ids_for_thread(app, &thread.id);
+    base_payload["timed_out"] = json!(timed_out);
+    base_payload["awaiting_input"] = json!(human || !question_ids.is_empty());
+    if !question_ids.is_empty() {
+        base_payload["has_pending_question"] = json!(true);
+        base_payload["pending_question_ids"] = json!(question_ids);
+    }
+    if let Some(output) = queue.latest_submitted_output(&thread.id) {
+        base_payload["output"] = output;
+    } else if wait_output {
+        base_payload["output"] = Value::Null;
+    }
+    if timed_out
+        && !human
+        && question_ids.is_empty()
+        && owned_pending.is_some_and(|(_, wakes)| wakes)
+    {
+        base_payload["next"] = json!(super::RUNNING_TASK_NEXT);
+    }
+    Ok(base_payload)
 }
 
 #[cfg(test)]

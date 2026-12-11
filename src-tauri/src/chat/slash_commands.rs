@@ -25,6 +25,7 @@ fn peer_envelope_closing_tag(rest: &str) -> Option<&'static str> {
     for (open, close) in [
         ("<peer_bot_message", "</peer_bot_message>"),
         ("<peer_bot_reply", "</peer_bot_reply>"),
+        ("<delegated_task_result", "</delegated_task_result>"),
     ] {
         if rest.starts_with(open)
             && rest[open.len()..]
@@ -98,6 +99,7 @@ pub(crate) fn command_ranges(content: &str) -> Vec<Range<usize>> {
         if line_prefix.starts_with('>')
             || line_prefix.starts_with("[工作会话协同请求 · ")
             || line_prefix.starts_with("[工作会话咨询回执 · ")
+            || line_prefix.starts_with("[Kivio: the agent in thread ")
         {
             continue;
         }

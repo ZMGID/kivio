@@ -1234,10 +1234,41 @@ pub(crate) async fn request_user_response(
         },
     );
 
+    struct QuestionWakeCleanup<'a> {
+        app: &'a AppHandle,
+        interaction_id: &'a str,
+        active: bool,
+    }
+    impl Drop for QuestionWakeCleanup<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                if let Some(queue) = self
+                    .app
+                    .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+                {
+                    queue.on_child_question_resolved(self.app, self.interaction_id);
+                }
+            }
+        }
+    }
+    let is_public_question = !prompt.questions.iter().any(|q| q.is_secret);
+    if is_public_question {
+        if let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+        {
+            queue.on_child_question_requested(app, conversation_id, run_id, interaction_id);
+        }
+    }
+    let mut question_wake_cleanup = QuestionWakeCleanup {
+        app,
+        interaction_id,
+        active: is_public_question,
+    };
+
     let result = tokio::select! {
         result = timeout(Duration::from_secs(600), rx) => result,
         _ = wait_for_chat_cancel(state, conversation_id, generation) => {
             state.chat_interactions().cancel_user_prompt(interaction_id);
+            question_wake_cleanup.active = false;
             crate::chat::protocol::resolve_user_prompt(app, run_id, interaction_id);
             return crate::chat::ask_user::cancelled_response();
         }
@@ -1253,6 +1284,7 @@ pub(crate) async fn request_user_response(
             crate::chat::ask_user::timeout_response()
         }
     };
+    question_wake_cleanup.active = false;
     crate::chat::protocol::resolve_user_prompt(app, run_id, interaction_id);
     response
 }

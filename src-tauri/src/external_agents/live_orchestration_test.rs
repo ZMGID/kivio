@@ -124,7 +124,7 @@ fn installed_claude_and_pi_delegate_with_direct_tools() {
 #[ignore = "requires the installed, configured CLI selected by KIVIO_TEST_MCP_AGENT"]
 fn installed_chat_cli_calls_direct_capabilities() {
     let agent = std::env::var("KIVIO_TEST_MCP_AGENT").expect("select an installed CLI");
-    verify_direct_tools(&agent, "Call the directly listed Kivio-server orchestrator_capabilities tool with search=codex. Reply with just the scope string returned by the tool. Use no shell, files or other tools.", &["orchestrator_capabilities"], "current_thread_and_direct_children");
+    verify_direct_tools(&agent, "Call the directly listed Kivio-server orchestrator_capabilities tool with search=codex. Reply with just the scope string returned by the tool. Use no shell, files or other tools.", &["orchestrator_capabilities"], "threads_within_authority");
 }
 
 #[test]

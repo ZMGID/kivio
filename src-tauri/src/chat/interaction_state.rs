@@ -222,6 +222,12 @@ impl ChatInteractionState {
             .map(|pending| pending.run_id)
     }
 
+    pub(crate) fn is_public_question_pending(&self, interaction_id: &str) -> bool {
+        Self::lock(&self.pending_user_prompts)
+            .get(interaction_id)
+            .is_some_and(|pending| !pending.prompt.questions.iter().any(|q| q.is_secret))
+    }
+
     pub(crate) fn questions_for_run(&self, run: &str) -> Vec<serde_json::Value> {
         Self::lock(&self.pending_user_prompts)
             .iter()

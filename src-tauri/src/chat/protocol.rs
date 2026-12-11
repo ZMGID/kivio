@@ -1284,6 +1284,48 @@ impl ChatProtocolState {
         }
     }
 
+    pub(crate) fn run_has_tool(&self, conversation_id: &str, run_id: &str, tool_id: &str) -> bool {
+        let hub = self.hub();
+        hub.runs
+            .get(run_id)
+            .filter(|run| run.snapshot.conversation_id == conversation_id)
+            .is_some_and(|run| run.snapshot.tools.iter().any(|tool| tool.id == tool_id))
+    }
+
+    pub(crate) async fn wait_for_steer_or_run_end(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+        steer_tool_id: &str,
+    ) -> bool {
+        loop {
+            let changed = self.wait_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (has_tool, still_running) = {
+                let hub = self.hub();
+                match hub
+                    .runs
+                    .get(run_id)
+                    .filter(|r| r.snapshot.conversation_id == conversation_id)
+                {
+                    Some(run) => (
+                        run.snapshot.tools.iter().any(|t| t.id == steer_tool_id),
+                        run.snapshot.status == ChatRunStatus::Running,
+                    ),
+                    None => (false, false),
+                }
+            };
+            if has_tool {
+                return true;
+            }
+            if !still_running {
+                return false;
+            }
+            changed.await;
+        }
+    }
+
     pub(crate) async fn wait_run(
         &self,
         conversation_id: &str,
@@ -2842,6 +2884,11 @@ pub fn emit_run_event<R: tauri::Runtime>(app: &AppHandle<R>, run_id: &str, event
             ChatRunEvent::SessionConsentRequested
                 | ChatRunEvent::ToolApprovalRequested { .. }
                 | ChatRunEvent::UserPromptRequested { .. }
+        )
+        || matches!(
+            &event,
+            ChatRunEvent::ToolUpdated { tool }
+                if tool.name == crate::chat::agent_presentation::STEER_TOOL_NAME
         );
     let mut schedule = false;
     {
@@ -3443,6 +3490,10 @@ pub fn resolve_user_prompt(app: &AppHandle, run_id: &str, interaction_id: &str) 
         if let Some(event) = hub.resolve_user_prompt(run_id, interaction_id) {
             emit_protocol(app, ChatProtocolEvent::Run(event));
         }
+    }
+    state.chat_protocol().wait_changed.notify_waiters();
+    if let Some(queue) = app.try_state::<crate::chat::orchestration_queue::OrchestrationQueue>() {
+        queue.on_child_question_resolved(app, interaction_id);
     }
     crate::desktop_pet::resolve_interaction(app, run_id, Some(interaction_id));
 }
