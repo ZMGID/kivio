@@ -1,0 +1,768 @@
+/*
+ * Remote Web shell & mobile responsive layout (<= 767px).
+ * Desktop viewports (>= 768px) keep their original layout untouched.
+ * Uses light semantic tokens and never overrides shared control visual skins.
+ */
+
+/* ===== 远程 Web 基础外壳 ===== */
+[data-remote-web="1"] :is(.chat-win-controls, .chat-traffic) {
+  display: none;
+}
+
+[data-remote-web="1"] .chat-window-shell--native-titlebar .chat-titlebar-row {
+  padding-left: 12px;
+}
+
+[data-remote-web="1"] .settings-embedded--traffic-safe .settings-embedded-nav {
+  padding-top: 16px;
+}
+
+.remote-web-login {
+  --theme-surface: #fdfcfa;
+  --theme-surface-soft: #f9f8f6;
+  --theme-surface-border: #e2e1df;
+  --theme-surface-border-strong: #d2d1cf;
+  --text: #1d1d1f;
+  --text-muted: #62626a;
+  --accent: #2f6ff0;
+  --accent-hover: #2960d8;
+  --danger: #c4341c;
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 24px;
+  background: var(--theme-surface-soft);
+  color: var(--text);
+  color-scheme: light;
+}
+
+.remote-web-login-card {
+  width: min(100%, 380px);
+  padding: 24px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 12px;
+  background: var(--theme-surface);
+}
+
+.remote-web-login-card header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.remote-web-login-card h1 {
+  font-size: 19px;
+  font-weight: 600;
+}
+
+.remote-web-login-card form,
+.remote-web-login-retry {
+  display: grid;
+  gap: 14px;
+}
+
+.remote-web-login-card p,
+.remote-web-status {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.remote-web-login-card label {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+}
+
+.remote-web-login-card .remote-web-error,
+.remote-web-status .remote-web-error {
+  color: var(--danger);
+}
+
+.remote-web-status {
+  position: fixed;
+  z-index: 60;
+  inset-inline-start: max(8px, env(safe-area-inset-left));
+  inset-block-end: max(8px, env(safe-area-inset-bottom));
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 3px 1px 9px;
+  border: 1px solid var(--theme-surface-border);
+  border-radius: 999px;
+  background: var(--theme-surface);
+}
+
+.remote-web-status [role="status"] {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.remote-web-status i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.remote-web-status i[data-status="connected"] {
+  background: #16a34a;
+}
+
+/* ===== 移动端抽屉遮罩层 ===== */
+.chat-mobile-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 64;
+  background: rgba(15, 23, 42, 0.22);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+@media (max-width: 767px) {
+  /* 0. 移动端触控交互基础：消除高亮闪烁与双击缩放延迟 */
+  * {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  a,
+  input,
+  textarea,
+  [role="button"] {
+    touch-action: manipulation;
+  }
+
+  /* 1. App-Shell 视口锁死 + visualViewport 动态贴合软键盘（防止 iOS Safari 整页橡皮筋回弹与顶栏顶飞） */
+  html,
+  body {
+    overflow: hidden;
+    overscroll-behavior: none;
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    max-width: 100vw;
+    height: 100%;
+  }
+
+  #root {
+    position: fixed;
+    top: var(--kv-vvt, 0px);
+    left: 0;
+    right: 0;
+    height: var(--kv-vvh, 100dvh);
+    min-height: 0;
+    max-height: var(--kv-vvh, 100dvh);
+    width: 100%;
+    max-width: 100vw;
+    overflow: hidden;
+  }
+
+  .chat-window-shell {
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+    width: 100%;
+    max-width: 100vw;
+    overflow: hidden;
+  }
+
+  /* 2. 侧栏变为全高左侧滑出抽屉，绝不挤压主聊天区 */
+  .chat-sidebar-shell {
+    position: fixed !important;
+    top: var(--kv-vvt, 0px);
+    bottom: auto;
+    inset-inline-start: 0;
+    z-index: 70;
+    width: min(84vw, 308px) !important;
+    min-width: 0 !important;
+    max-width: 84vw;
+    height: var(--kv-vvh, 100dvh);
+    border-right: 1px solid var(--theme-surface-border);
+    box-shadow: 0 12px 36px rgba(15, 23, 42, 0.14);
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  [data-keyboard-open="1"] .chat-sidebar-shell {
+    padding-bottom: 0;
+  }
+
+  .chat-sidebar-shell.is-collapsed {
+    display: none !important;
+  }
+
+  .chat-sidebar-resize {
+    display: none !important;
+  }
+
+  .chat-sidebar-titlebar-row {
+    padding-left: 12px !important;
+    padding-right: 10px !important;
+  }
+
+  /* 3. 顶栏紧凑单行布局：取消侧栏预留宽度，防止标题与按钮挤压溢出 */
+  .chat-titlebar-strip {
+    height: calc(48px + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+    padding-inline: 6px;
+    border-bottom: 1px solid var(--theme-surface-border);
+    background: var(--theme-surface);
+  }
+
+  .chat-titlebar-strip .chat-model-selector-label,
+  .chat-titlebar-row .chat-model-selector-label {
+    display: inline-block !important;
+    max-width: 112px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 通知浮条在手机上贴合左右安全边距，不贴边截断 */
+  .kv-notice-host {
+    inset-inline: 12px !important;
+    width: auto !important;
+    max-width: calc(100vw - 24px) !important;
+  }
+
+  .chat-titlebar-strip-nav,
+  .chat-titlebar-strip-nav--reserve {
+    width: auto !important;
+    min-width: 0 !important;
+    padding-inline: 4px;
+    background: transparent;
+  }
+
+  .chat-titlebar-panel-bg {
+    display: none !important;
+  }
+
+  .chat-titlebar-strip-content {
+    padding-left: 4px;
+    padding-right: 4px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .chat-titlebar-strip-dock {
+    width: auto !important;
+  }
+
+  .chat-titlebar-row:not(.chat-sidebar-titlebar-row) {
+    min-height: calc(48px + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+    padding-left: 10px !important;
+    padding-right: 10px !important;
+    border-bottom: 1px solid var(--theme-surface-border);
+  }
+
+  /* 4. 远程状态胶囊移至顶栏右上安全区，绝不遮挡底部输入栏左下角按钮 */
+  [data-remote-web="1"] .chat-titlebar-strip,
+  [data-remote-web="1"] .chat-titlebar-row:not(.chat-sidebar-titlebar-row) {
+    padding-right: 78px !important;
+  }
+
+  .remote-web-status {
+    position: fixed;
+    z-index: 55;
+    inset-inline-start: auto;
+    inset-block-end: auto;
+    inset-inline-end: max(8px, env(safe-area-inset-right));
+    inset-block-start: calc(var(--kv-vvt, 0px) + env(safe-area-inset-top) + 9px);
+    gap: 4px;
+    padding: 2px 3px 2px 8px;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+  }
+
+  .remote-web-status-label {
+    display: none;
+  }
+
+  /* 登录页手机端舒适留白与安全区 */
+  .remote-web-login {
+    top: var(--kv-vvt, 0px);
+    bottom: auto;
+    height: var(--kv-vvh, 100dvh);
+    padding: calc(16px + env(safe-area-inset-top)) 16px calc(20px + env(safe-area-inset-bottom));
+    align-content: center;
+  }
+
+  .remote-web-login-card {
+    padding: 20px 18px;
+    border-radius: 14px;
+    box-shadow: 0 4px 20px rgba(15, 23, 42, 0.05);
+  }
+
+  /* 5. 主聊天区：释放左右边距，严格杜绝横向滚动条 */
+  .chat-main-pane {
+    --chat-details-inset: 0px !important;
+  }
+
+  .chat-main-pane .chat-scroll-viewport {
+    padding-inline: 12px !important;
+    scrollbar-gutter: auto;
+  }
+
+  .chat-reading-content {
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .chat-message-list-inner,
+  .chat-message-list {
+    max-width: 100%;
+    overflow-x: hidden;
+  }
+
+  /* 消息正文、代码块、表格、图片、工具卡片防撑破 360px 屏幕 */
+  .chat-message-list pre,
+  .chat-message-list table,
+  .chat-message-list .markdown-body pre,
+  .chat-message-list .markdown-body table {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .chat-message-list img,
+  .chat-message-list iframe {
+    max-width: 100%;
+  }
+
+  .chat-message-list p,
+  .chat-message-list li,
+  .chat-message-list code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  /* 手机端取消多列并排，改为单列堆叠阅读 */
+  .chat-message-group-wrap[data-view-mode='columns'] {
+    max-width: 100% !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  /* 6. 空态欢迎页手机端精简留白 */
+  .chat-empty-hero {
+    padding-inline: 14px !important;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom)) !important;
+  }
+
+  .chat-empty-hero-heading {
+    gap: 10px;
+  }
+
+  .chat-empty-hero-title {
+    font-size: clamp(20px, 6vw, 26px) !important;
+    line-height: 1.28;
+    text-align: center;
+  }
+
+  /* 7. 底部输入栏：安全区留白 + 16px 防止 iOS 自动缩放 + 紧凑工具行 */
+  .chat-composer-footer {
+    padding-inline: 10px !important;
+    padding-top: 6px !important;
+    padding-bottom: calc(10px + env(safe-area-inset-bottom)) !important;
+  }
+
+  [data-keyboard-open="1"] .chat-composer-footer {
+    padding-bottom: 6px !important;
+  }
+
+  .chat-composer-shell {
+    border-radius: 16px;
+    padding: 10px 10px 8px !important;
+  }
+
+  .chat-composer-shell textarea {
+    font-size: 16px !important;
+    line-height: 1.45;
+  }
+
+  .chat-composer-tools {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    column-gap: 4px;
+  }
+
+  .chat-composer-tool-group {
+    min-width: 0;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .chat-composer-tool-actions {
+    gap: 6px;
+  }
+
+  .chat-composer-send-slot {
+    width: 36px;
+    height: 36px;
+  }
+
+  .chat-composer-status {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding-inline: 4px;
+  }
+
+  /* 8. 右侧工作区 Dock：手机端打开时全屏覆盖，不把对话区挤成一条缝 */
+  aside.chat-dock-shell {
+    position: fixed !important;
+    top: var(--kv-vvt, 0px);
+    bottom: auto;
+    left: 0;
+    right: 0;
+    z-index: 68;
+    width: 100vw !important;
+    min-width: 100vw !important;
+    max-width: 100vw !important;
+    height: var(--kv-vvh, 100dvh);
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  /* 9. 嵌入式设置页：左右双栏自动转为「顶部返回栏 + 横向胶囊分类条 + 全宽内容区」 */
+  .settings-embedded.kv {
+    flex-direction: column !important;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .settings-embedded-nav {
+    width: 100% !important;
+    max-width: 100% !important;
+    --nav-pad-x: 12px;
+    border-right: none !important;
+    border-bottom: 1px solid var(--border);
+    background: var(--theme-surface-soft);
+    padding: calc(8px + env(safe-area-inset-top)) 12px 10px !important;
+    flex-shrink: 0;
+    gap: 8px;
+  }
+
+  /* 覆盖 settings-01-embedded.css 在 820px 容器查询里隐藏导航文字的桌面窄轨规则 */
+  .settings-embedded-nav .kv-sidebar-nav-item {
+    justify-content: flex-start !important;
+    gap: 6px !important;
+    padding: 7px 11px !important;
+    border-radius: 999px;
+    font-size: 13px;
+    line-height: 1.25;
+  }
+
+  .settings-embedded-nav .kv-sidebar-nav-item > span:not(.kv-sidebar-nav-icon),
+  .settings-embedded-nav .kv-sidebar-nav-label {
+    display: inline !important;
+  }
+
+  .settings-embedded-nav .kv-sidebar-nav-icon {
+    width: 16px;
+    height: 16px;
+  }
+
+  .settings-embedded-nav .kv-sidebar-nav-icon svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .settings-embedded-nav-list--header {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin-bottom: 0 !important;
+    min-height: 36px;
+  }
+
+  [data-remote-web="1"] .settings-embedded-nav-list--header {
+    padding-right: 72px;
+  }
+
+  .settings-embedded-nav-list--header .kv-sidebar-nav-item {
+    width: auto !important;
+    padding: 6px 10px 6px 6px !important;
+    border-radius: 10px;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .settings-embedded-nav-list:not(.settings-embedded-nav-list--header) {
+    display: flex;
+    flex-direction: row !important;
+    align-items: center;
+    gap: 6px;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    -webkit-overflow-scrolling: touch;
+    white-space: nowrap;
+    padding: 2px 0;
+  }
+
+  .settings-embedded-nav-list .settings-nav-group {
+    display: contents;
+  }
+
+  .settings-embedded-nav-list .settings-nav-group + .settings-nav-group {
+    margin-top: 0 !important;
+  }
+
+  .settings-embedded-nav-list .settings-nav-group-title {
+    display: none !important;
+    height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .settings-embedded-nav-list:not(.settings-embedded-nav-list--header) button,
+  .settings-embedded-nav-list:not(.settings-embedded-nav-list--header) a {
+    flex-shrink: 0;
+    width: auto !important;
+    border: 1px solid transparent;
+    background: var(--theme-surface);
+    color: var(--text-muted);
+  }
+
+  .settings-embedded-nav-list:not(.settings-embedded-nav-list--header) .kv-sidebar-nav-item[aria-current="page"] {
+    background: var(--text);
+    border-color: var(--text);
+    color: var(--theme-surface);
+    font-weight: 500;
+  }
+
+  .settings-embedded-nav-list:not(.settings-embedded-nav-list--header) .kv-sidebar-nav-item[aria-current="page"] .kv-sidebar-nav-icon,
+  .settings-embedded-nav-list:not(.settings-embedded-nav-list--header) .kv-sidebar-nav-item[aria-current="page"] svg {
+    color: var(--theme-surface);
+  }
+
+  .settings-embedded-nav-footer {
+    display: none;
+  }
+
+  .settings-embedded-header {
+    padding: 14px 16px 8px !important;
+  }
+
+  .settings-embedded-header .kv-page-title {
+    font-size: 18px;
+  }
+
+  .settings-embedded-header .kv-page-sub {
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+
+  .settings-embedded-scroll {
+    padding: 8px 14px calc(28px + env(safe-area-inset-bottom)) !important;
+  }
+
+  /* 手机端设置项：纯开关行保持原生左右单行对齐，输入/下拉等复杂行纵向堆叠防裁切 */
+  .settings-embedded .kv-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding-block: 11px;
+  }
+
+  .settings-embedded .kv-row:has(> .kv-row-control > .kv-toggle:only-child),
+  .settings-embedded .kv-row:has(> .kv-toggle:only-child) {
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 12px;
+  }
+
+  .settings-embedded .kv-row:has(> .kv-row-control > .kv-toggle:only-child) > .kv-row-control {
+    width: auto !important;
+    flex-shrink: 0;
+  }
+
+  .settings-embedded .kv-row-control {
+    width: 100%;
+    min-width: 0;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .settings-embedded .kv-ctl {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .settings-embedded .kv-providers {
+    flex-direction: column !important;
+  }
+
+  .settings-embedded .kv-provider-list {
+    width: 100% !important;
+    min-height: 0 !important;
+  }
+
+  /* 10. 弹窗（kv-modal）与下拉菜单（kv-menu）手机视口自适应 */
+  .kv-menu,
+  .chat-model-selector-menu {
+    max-width: calc(100vw - 16px) !important;
+  }
+
+  .kv-modal-backdrop {
+    padding: calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom)) !important;
+  }
+
+  .kv-modal-backdrop > .kv-modal,
+  .kv-modal {
+    width: calc(100vw - 24px) !important;
+    max-width: calc(100vw - 24px) !important;
+    max-height: calc(var(--kv-vvh, 100dvh) - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) !important;
+  }
+
+  /* 11. 中心页（Tasks / Assistants / Knowledge / Notes / Media / Extensions）移动端顶栏避让与排版收敛 */
+  .chat-center-page.pt-12 {
+    padding-top: calc(48px + env(safe-area-inset-top)) !important;
+  }
+
+  .chat-center-page > .absolute.inset-x-0.top-0 {
+    height: calc(48px + env(safe-area-inset-top));
+    background: var(--theme-surface);
+  }
+
+  .chat-center-page .kv-tasks-header,
+  .chat-center-page .kv-ext-header,
+  .chat-center-page .kv-media-top {
+    padding: 12px 14px 10px !important;
+  }
+
+  .chat-center-page .kv-tasks-scroll,
+  .chat-center-page .kv-ext-scroll,
+  .chat-center-page .kv-market-scroll,
+  .chat-center-page .kv-notes-editor-shell {
+    padding: 10px 14px calc(24px + env(safe-area-inset-bottom)) !important;
+    scrollbar-gutter: auto;
+  }
+
+  .chat-center-page .kv-tasks-heading h1,
+  .chat-center-page .kv-ext-heading h1,
+  .chat-center-page .kv-media-head-title h1,
+  .chat-center-page .kv-market-heading h1 {
+    font-size: 20px;
+    line-height: 1.25;
+  }
+
+  .chat-center-page .kv-tasks-heading-title,
+  .chat-center-page .kv-ext-heading-title,
+  .chat-center-page .kv-media-head-title {
+    gap: 8px 10px;
+    max-width: 100%;
+  }
+
+  .kv-plugin-segments {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    flex-shrink: 1;
+  }
+
+  /* 任务页工具栏与卡片防重叠（360–390px 窄屏搜索栏独占一行、长倒计时胶囊不穿透右侧开关） */
+  .kv-tasks-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .kv-tasks-toolbar-left,
+  .kv-tasks-toolbar-right {
+    width: 100%;
+    flex: none;
+    justify-content: flex-start;
+  }
+
+  .kv-tasks-search-wrap {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .kv-tasks-sort-wrap {
+    flex: 1 1 132px;
+    width: auto;
+    min-width: 0;
+  }
+
+  .kv-task-card {
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .kv-task-card-main {
+    align-items: flex-start;
+    overflow: hidden;
+  }
+
+  .kv-schedule-fact-next {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .kv-workspace-board {
+    --board-gutter: 14px;
+    --board-col-width: min(304px, calc(100vw - 36px));
+  }
+
+  .kv-workspace-toolbar-left {
+    flex: 1 1 100%;
+  }
+
+  .kv-workspace-search {
+    max-width: none;
+  }
+
+  .kv-center-tabs {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    white-space: nowrap;
+  }
+
+  .kv-center-tab {
+    flex-shrink: 0;
+  }
+
+  .kv-notes-folders {
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  }
+
+  .kv-media-dock {
+    padding: 6px 12px calc(10px + env(safe-area-inset-bottom)) !important;
+  }
+
+  .kv-media-composer textarea {
+    font-size: 16px !important;
+  }
+
+  .kv-media-workspace {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-inline: 14px;
+  }
+
+  .kv-media-stage {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .kv-media-scenes {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+
+  /* 扩展中心卡片在 360–390px 避免固定 min-w-48 挤压换行错位 */
+  .kv-market .min-w-48 {
+    min-width: 0 !important;
+  }
+}
+
+/* 触控屏下免 hover 显示轻量消息操作条（桌面鼠标保持原样 hover 渐显） */
+@media (hover: none), (max-width: 767px) {
+  .chat-message-list .group .opacity-0.group-hover\:opacity-100 {
+    opacity: 0.78;
+  }
+}

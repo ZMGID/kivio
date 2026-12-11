@@ -6,6 +6,7 @@ import { useT } from '../components/i18n'
 import type { ConversationMenuAnchor } from './ConversationContextMenu'
 import { useCloseAnimation } from './useCloseAnimation'
 import { useClampedMenuPosition } from './useClampedMenuPosition'
+import { isRemoteWebSession } from '../api/remoteBridge'
 
 interface ProjectContextMenuProps {
   anchor: ConversationMenuAnchor
@@ -27,6 +28,7 @@ export function ProjectContextMenu({
   onClose: onCloseProp,
 }: ProjectContextMenuProps) {
   const t = useT()
+  const remoteWeb = isRemoteWebSession()
   const menuRef = useRef<HTMLDivElement>(null)
   const pos = useClampedMenuPosition(menuRef, anchor)
   const { closing, startClose, onAnimationEnd } = useCloseAnimation(onCloseProp)
@@ -69,21 +71,23 @@ export function ProjectContextMenu({
         <Pencil strokeWidth={1.75} />
         {t.chatRename}
       </button>
-      <button
-        type="button"
-        role="menuitem"
-        disabled={!hasRootFolder}
-        title={hasRootFolder ? undefined : t.chatPickFolderFirst}
-        className="kv-menu-item"
-        onClick={() => {
-          if (!hasRootFolder) return
-          onOpenFolder()
-          onClose()
-        }}
-      >
-        <FolderOpen open />
-        {t.chatOpenProjectFolder}
-      </button>
+      {!remoteWeb && (
+        <button
+          type="button"
+          role="menuitem"
+          disabled={!hasRootFolder}
+          title={hasRootFolder ? undefined : t.chatPickFolderFirst}
+          className="kv-menu-item"
+          onClick={() => {
+            if (!hasRootFolder) return
+            onOpenFolder()
+            onClose()
+          }}
+        >
+          <FolderOpen open />
+          {t.chatOpenProjectFolder}
+        </button>
+      )}
       <button
         type="button"
         role="menuitem"

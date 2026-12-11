@@ -21,6 +21,7 @@ import type { ChatHookPayload } from '../api/tauri'
 import type { Lang } from '../components/i18n'
 import { i18n } from '../components/i18n'
 import { VoiceComposerOrb } from './voice/VoiceTrigger'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import { scheduleIdleTask } from './idleTask'
 
 let warmedTimeline: typeof import('./MessageList').MessageList | undefined
@@ -288,7 +289,9 @@ export const ChatConversationPane = memo(function ChatConversationPane({
 
             {pendingSlot}
 
-            <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
+            {!isRemoteWebSession() && (
+              <VoiceComposerOrb lang={lang} conversationId={currentConversationId} />
+            )}
             <InputBar {...inputBarProps} goalSlot={goalSlot} onStopBackgroundWait={stopBackgroundWait} />
           </>
         )}

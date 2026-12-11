@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import routeContract from './routeContract.json'
+import { chatSettingsHash, getChatSettingsRoute } from './chatSettingsRoute'
 import {
   chatRouteKind,
   decodeChatRouteId,
@@ -37,6 +38,12 @@ describe('chat route codec', () => {
     expect(decodeChatRouteId('chat/', 'chat/a%2Fb')).toBe('a/b')
     expect(decodeChatRouteId('chat/', 'chat/a/b')).toBeNull()
     expect(decodeChatRouteId('chat/', 'chat/%E0%A4%A')).toBeNull()
+  })
+
+  it('opens Remote Access from its settings deep link', () => {
+    const hash = '#chat/settings?tab=remote'
+    expect(getChatSettingsRoute(hash)).toEqual({ tab: 'remote' })
+    expect(chatSettingsHash({ tab: 'remote' })).toBe(hash)
   })
 
   it.each([

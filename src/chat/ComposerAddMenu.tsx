@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import { ChevronLeft, ChevronRight, FolderPlus, Folders, Paperclip, Plus, SlidersHorizontal, X } from 'lucide-react'
 import { IconButton } from '../components/Button'
 import { ComposerAddMenuCloseContext } from './composerAddMenuContext'
@@ -56,6 +57,7 @@ export function ComposerAddMenu({
   const viewRef = useRef<AddMenuView>('root')
   viewRef.current = view
   const canAttachDirs = Boolean(onChangeAdditionalDirectories)
+  const canPickDirs = canAttachDirs && !isRemoteWebSession()
   const atLimit = directories.length >= MAX_ADDITIONAL_DIRECTORIES
   const promptOnly = Boolean(externalAgentId && PROMPT_ONLY_AGENTS.has(externalAgentId))
   const primaryNorm = primaryRootPath ? normalizeDirPath(primaryRootPath) : ''
@@ -189,7 +191,7 @@ export function ComposerAddMenu({
                   </span>
                   <span className="min-w-0 flex-1 truncate">{t.chatAddAttachment}</span>
                 </button>
-                {canAttachDirs && (
+                {canPickDirs && (
                   <>
                     <button
                       type="button"

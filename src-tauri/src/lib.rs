@@ -46,6 +46,7 @@ pub mod provider_request;
 pub mod rapidocr;
 #[path = "../../extensions/study/native/mod.rs"]
 pub mod reading;
+pub mod remote_web;
 pub mod replace_translation;
 pub mod scheduled_tasks;
 #[cfg(target_os = "macos")]
@@ -233,7 +234,11 @@ pub fn run() {
                         .app_handle()
                         .state::<AppState>()
                         .settings_read()
-                        .keep_chat_window_alive;
+                        .keep_chat_window_alive
+                        || window
+                            .app_handle()
+                            .try_state::<std::sync::Arc<remote_web::RemoteWebGateway>>()
+                            .is_some_and(|gateway| gateway.is_running());
                     if keep_alive {
                         api.prevent_close();
                         chat::notification_viewing::clear_window(window.label());
@@ -419,6 +424,9 @@ pub fn run() {
                     .map_err(|err| format!("app_data_dir unavailable: {err}"))?
                     .join("im"),
             )?);
+            app.manage(std::sync::Arc::new(remote_web::RemoteWebGateway::load(
+                app.path().app_data_dir()?.join("remote_web"),
+            )?));
             app.manage(chat::media_station::MediaStation::default());
             app.manage(connectors::OAuthFlows::default());
             app.manage(voice_codex::VoiceCodexService::default());
@@ -477,6 +485,7 @@ pub fn run() {
             }
             crate::bots::peer::spawn_delivery_worker(app.handle().clone());
             crate::im::start_all(app.handle());
+            crate::remote_web::install(app.handle());
             if let Err(err) = setup_tray(&app.handle()) {
                 eprintln!("Failed to setup tray: {err}");
             }
@@ -1031,6 +1040,12 @@ pub fn run() {
             im::commands::im_poll_feishu_qr,
             im::commands::im_start_qq_qr,
             im::commands::im_poll_qq_qr,
+            remote_web::commands::remote_web_snapshot,
+            remote_web::commands::remote_web_update_config,
+            remote_web::commands::remote_web_create_pairing,
+            remote_web::commands::remote_web_reveal_master_token,
+            remote_web::commands::remote_web_revoke_session,
+            remote_web::commands::remote_web_reset_master_token,
         ];
             handler(invoke)
         })
@@ -1125,6 +1140,7 @@ pub fn run() {
             // 和子进程清理未完成时都会 prevent_exit，那种路径进程还活着。
             tauri::RunEvent::Exit => {
                 crate::im::shutdown(app_handle);
+                crate::remote_web::shutdown(app_handle);
                 desktop_pet::shutdown(app_handle);
             }
             #[cfg(target_os = "macos")]

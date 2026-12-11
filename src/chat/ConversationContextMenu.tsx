@@ -6,6 +6,7 @@ import { i18n, type Lang } from '../components/i18n'
 import type { ChatProject, ChatSet } from './types'
 import { useCloseAnimation } from './useCloseAnimation'
 import { useClampedMenuPosition } from './useClampedMenuPosition'
+import { isRemoteWebSession } from '../api/remoteBridge'
 
 export interface ConversationMenuAnchor {
   left: number
@@ -80,6 +81,7 @@ export function ConversationContextMenu({
   onClose: onCloseProp,
 }: ConversationContextMenuProps) {
   const t = i18n[lang]
+  const remoteWeb = isRemoteWebSession()
   const menuRef = useRef<HTMLDivElement>(null)
   const pos = useClampedMenuPosition(menuRef, anchor)
   const submenuRef = useRef<HTMLDivElement>(null)
@@ -131,7 +133,7 @@ export function ConversationContextMenu({
         {t.chatRegenerateTitle}
       </button>
 
-      {onOpenInPopout && (
+      {onOpenInPopout && !remoteWeb && (
         <button
           type="button"
           role="menuitem"
@@ -272,18 +274,20 @@ export function ConversationContextMenu({
       </div>
       )}
 
-      <button
-        type="button"
-        role="menuitem"
-        className="kv-menu-item"
-        onClick={() => {
-          onExport()
-          onClose()
-        }}
-      >
-        <Download strokeWidth={1.75} />
-        {t.chatExport}
-      </button>
+      {!remoteWeb && (
+        <button
+          type="button"
+          role="menuitem"
+          className="kv-menu-item"
+          onClick={() => {
+            onExport()
+            onClose()
+          }}
+        >
+          <Download strokeWidth={1.75} />
+          {t.chatExport}
+        </button>
+      )}
 
       <div className="my-1 border-t border-neutral-200/80" />
 

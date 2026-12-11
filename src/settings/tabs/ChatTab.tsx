@@ -1,6 +1,7 @@
 import { FolderIcon as FolderOpen } from '../../components/FileIcon'
 import { RefreshCw } from 'lucide-react'
 import { open } from '@tauri-apps/plugin-dialog'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 import { homeDir, join } from '@tauri-apps/api/path'
 import { Select, Input } from '../public/controls'
 import { SettingRow, SettingsGroup } from '../components'
@@ -77,6 +78,7 @@ export function ChatTab({
         </div>
       </SettingsGroup>
 
+      {!isRemoteWebSession() && (
       <SettingsGroup title={t.voiceTitle}>
         <SettingRow label={t.voiceChannel}>
           <Select
@@ -123,8 +125,9 @@ export function ChatTab({
           />
         </SettingRow>
       </SettingsGroup>
+      )}
 
-      <LinkedEnvironments zh={lang === 'zh'} />
+      {!isRemoteWebSession() && <LinkedEnvironments zh={lang === 'zh'} />}
 
       {/* ─── Kivio Agent ─── */}
       <SettingsGroup title={t.kivioAgentSection} description={t.kivioAgentSectionHint || undefined}>
@@ -142,37 +145,41 @@ export function ChatTab({
                 placeholder={lang === 'zh' ? '默认：~/Kivio/workspace' : 'Default: ~/Kivio/workspace'}
                 onChange={(workingDirectory) => onUpdateNativeTools({ workingDirectory })}
               />
-              <Button
-                className="shrink-0"
-                onClick={async () => {
-                  try {
-                    const selected = await open({ directory: true, multiple: false })
-                    if (!selected || typeof selected !== 'string') return
-                    onUpdateNativeTools({ workingDirectory: selected })
-                  } catch (err) {
-                    notifyError(err instanceof Error ? err.message : String(err))
-                  }
-                }}
-                data-tauri-drag-region="false"
-              >
-                <FolderOpen open size={11} />
-                {lang === 'zh' ? '选择' : 'Choose'}
-              </Button>
-              <Button
-                className="shrink-0"
-                onClick={async () => {
-                  try {
-                    const defaultPath = await join(await homeDir(), 'Kivio', 'workspace')
-                    onUpdateNativeTools({ workingDirectory: defaultPath })
-                  } catch (err) {
-                    notifyError(err instanceof Error ? err.message : String(err))
-                  }
-                }}
-                data-tauri-drag-region="false"
-              >
-                <RefreshCw size={11} />
-                {lang === 'zh' ? '恢复默认' : 'Reset'}
-              </Button>
+              {!isRemoteWebSession() && (
+                <>
+                  <Button
+                    className="shrink-0"
+                    onClick={async () => {
+                      try {
+                        const selected = await open({ directory: true, multiple: false })
+                        if (!selected || typeof selected !== 'string') return
+                        onUpdateNativeTools({ workingDirectory: selected })
+                      } catch (err) {
+                        notifyError(err instanceof Error ? err.message : String(err))
+                      }
+                    }}
+                    data-tauri-drag-region="false"
+                  >
+                    <FolderOpen open size={11} />
+                    {lang === 'zh' ? '选择' : 'Choose'}
+                  </Button>
+                  <Button
+                    className="shrink-0"
+                    onClick={async () => {
+                      try {
+                        const defaultPath = await join(await homeDir(), 'Kivio', 'workspace')
+                        onUpdateNativeTools({ workingDirectory: defaultPath })
+                      } catch (err) {
+                        notifyError(err instanceof Error ? err.message : String(err))
+                      }
+                    }}
+                    data-tauri-drag-region="false"
+                  >
+                    <RefreshCw size={11} />
+                    {lang === 'zh' ? '恢复默认' : 'Reset'}
+                  </Button>
+                </>
+              )}
             </div>
         </SettingRow>
 

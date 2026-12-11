@@ -8,6 +8,7 @@ import { PermissionPicker } from './PermissionPicker'
 import { ExternalCliAccount } from './ExternalCliAccount'
 import type { CliAccountConversation } from './useChatCliAccountScope'
 import { SidebarToggleIcon } from './SidebarToggleIcon'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import { chatTitlebarPillButtonClass, usesNativeTitlebar } from './platform'
 import { WorkspaceActionsMenu, type WorkspaceEnvironment } from './dock/WorkspaceActionsMenu'
 import { ConversationHistoryBranches, type HistoryBranchActions } from './ConversationHistoryBranches'
@@ -189,7 +190,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
       </div>
       <div className="min-w-5 flex-1" data-tauri-drag-region />
       <div className="flex min-w-0 shrink items-center justify-end gap-1">
-        {conversationId && (
+        {conversationId && !isRemoteWebSession() && (
           <div className="shrink-0" data-tauri-drag-region="false">
             <IconButton
               label={i18n[uiLang].chatOpenInNewWindow}

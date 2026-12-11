@@ -1245,6 +1245,26 @@ impl ChatProtocolState {
         })
     }
 
+    pub(crate) fn running_ids(&self) -> Vec<(String, String)> {
+        self.hub().runs.values()
+            .filter(|run| run.snapshot.status == ChatRunStatus::Running)
+            .map(|run| (run.snapshot.conversation_id.clone(), run.snapshot.run_id.clone()))
+            .collect()
+    }
+
+    pub(crate) fn has_pending_interaction(
+        &self,
+        conversation_id: &str,
+        matches: impl Fn(&ChatPendingInteractionSnapshot) -> bool,
+    ) -> bool {
+        self.hub().runs.values().any(|run| {
+            let snapshot = &run.snapshot;
+            snapshot.conversation_id == conversation_id
+                && snapshot.status == ChatRunStatus::Running
+                && snapshot.pending_interactions.iter().any(&matches)
+        })
+    }
+
     pub(crate) async fn wait_for_human_input(&self, thread: &str) {
         loop {
             let changed = self.wait_changed.notified();
@@ -2510,6 +2530,7 @@ fn emit_protocol<R: tauri::Runtime>(app: &AppHandle<R>, event: ChatProtocolEvent
     crate::desktop_pet::observe_protocol(app, &event);
     crate::chat::turn_diff::observe_protocol(&event);
     crate::im::observe_protocol(app, &event);
+    crate::remote_web::observe_protocol(app, &event);
     #[cfg(debug_assertions)]
     notify_protocol_debug_sink(&event);
     let conversation_id = event.conversation_id().to_string();

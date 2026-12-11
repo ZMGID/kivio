@@ -80,8 +80,10 @@ rmcp = { version = "=3.9.0", default-features = false, features = [
 # MCP 子进程生命周期：独立进程组 / Windows Job，复用 SDK 同一包装器。
 process-wrap = { version = "10.0.1", features = ["tokio1"] }
 
-# Study Word add-in: loopback HTTPS, packaged with the desktop app.
-axum = "0.8"
+# Local HTTP services: Study Word add-in HTTPS and Remote Web.
+axum = { version = "0.8", features = ["ws"] }
+mime_guess = "2"
+percent-encoding = "2"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rcgen = "0.13"
 
@@ -97,7 +99,7 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 tokio = { version = "1", features = ["time", "process", "io-std", "io-util", "net", "sync", "rt-multi-thread", "macros", "fs"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 quick-xml = { version = "0.41", features = ["serialize"] }
-tokio-util = { version = "0.7", features = ["codec", "io"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 scraper = "0.23"
 html-escape = "0.2"
 regex = "1"

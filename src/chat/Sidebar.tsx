@@ -22,6 +22,7 @@ import { SetContextMenu } from './SetContextMenu'
 import { SetDialog } from './SetDialog'
 import { SidebarAccountMenu } from './SidebarAccountMenu'
 import { VoiceTrigger } from './voice/VoiceTrigger'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import { getSettingsCached, peekSettingsSnapshot } from '../api/settingsCache'
 import { IconButton } from '../components/Button'
 import { Select } from '../settings/public/controls'
@@ -330,7 +331,7 @@ function SidebarUserFooter({
             <CircleArrowUp strokeWidth={1.75} color="var(--accent)" />
           </IconButton>
         )}
-        <VoiceTrigger lang={lang} />
+        {!isRemoteWebSession() && <VoiceTrigger lang={lang} />}
         <IconButton
           size="xs"
           label={`${t.settings} (${isMac ? '⌘,' : 'Ctrl+,'})`}

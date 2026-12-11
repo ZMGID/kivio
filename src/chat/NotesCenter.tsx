@@ -4,6 +4,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useWindowStore } from '../utils/windowStore'
 import { ArrowLeft, Check, ChevronLeft, FolderInput, FolderPlus, NotebookPen, Pencil, Plus, Trash2 } from 'lucide-react'
 import { api, isTauriRuntime, type NoteMeta } from '../api/tauri'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import { Button, IconButton } from '../components/Button'
 import { SearchInput } from '../settings/public/controls'
 import { workspaceActivity } from './dock/workspaceActivity'
@@ -491,10 +492,12 @@ export function NotesCenter() {
               <Button variant="ghost" onClick={() => void openTrash()}>
                 <Trash2 size={14} />{t.chatNotesTrash}
               </Button>
-              <Button variant="ghost" onClick={() => void openNotesFolder()}>
-                <FolderOpen open size={14} />
-                {t.chatNotesOpenFolder}
-              </Button>
+              {!isRemoteWebSession() && (
+                <Button variant="ghost" onClick={() => void openNotesFolder()}>
+                  <FolderOpen open size={14} />
+                  {t.chatNotesOpenFolder}
+                </Button>
+              )}
               {atRoot && (
                 <Button variant="ghost" onClick={() => void createFolder()}>
                   <FolderPlus size={14} />

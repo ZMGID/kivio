@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Mutex, RwLock};
 
 use super::{
@@ -12,6 +12,8 @@ use super::{
     ChatMessage, Conversation, ConversationContextState, ConversationListItem, ModelRef,
     WebSearchMode,
 };
+
+const CONVERSATIONS_CHANGED_EVENT: &str = "chat-conversations-changed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConversationRepositoryError {
@@ -364,7 +366,7 @@ impl ConversationRepository {
             .await
             {
                 Ok(true) => {
-                    let _ = tauri::Emitter::emit(app, "chat-conversations-changed", ());
+                    let _ = app.emit(CONVERSATIONS_CHANGED_EVENT, ());
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -786,6 +788,7 @@ impl ConversationRepository {
         let _index = self.index_lock.lock().await;
         let warnings = super::storage::delete_conversation(app, id)?;
         super::artifacts::forget_conversation(app, id);
+        let _ = app.emit(CONVERSATIONS_CHANGED_EVENT, ());
         Ok(warnings)
     }
 
@@ -856,6 +859,7 @@ impl ConversationRepository {
         }
         if changed > 0 {
             super::storage::save_index(app, &index)?;
+            let _ = app.emit(CONVERSATIONS_CHANGED_EVENT, ());
         }
         Ok(changed)
     }
@@ -1217,6 +1221,7 @@ impl ConversationRepository {
                 move || {
                     let mut index = super::storage::load_index_or_scan(&app_for_index)?;
                     let mut delegation_metadata_changed = None;
+                    let catalog_changed;
                     if let Some(position) = index
                         .conversations
                         .iter()
@@ -1233,11 +1238,22 @@ impl ConversationRepository {
                         {
                             delegation_metadata_changed = Some(item.id.clone());
                         }
+                        catalog_changed = delegation_metadata_changed.is_some()
+                            || current.pinned != item.pinned
+                            || current.archived != item.archived
+                            || current.project_id != item.project_id
+                            || current.folder != item.folder
+                            || current.set_id != item.set_id
+                            || current.bot_id != item.bot_id;
                         index.conversations[position] = item;
                     } else {
+                        catalog_changed = true;
                         index.conversations.insert(0, item);
                     }
                     super::storage::save_index(&app_for_index, &index)?;
+                    if catalog_changed {
+                        let _ = app_for_index.emit(CONVERSATIONS_CHANGED_EVENT, ());
+                    }
                     if let Some(id) = delegation_metadata_changed {
                         if let Some(queue) = app_for_index
                             .try_state::<super::orchestration_queue::OrchestrationQueue>(

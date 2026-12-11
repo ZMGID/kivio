@@ -78,6 +78,7 @@ import {
   normalizeAgentRuntime,
 } from './api'
 import { loadLastAgentRuntime } from './lastAgentRuntime'
+import { isRemoteWebSession } from '../api/remoteBridge'
 import { loadLastModel, resolvePreferredChatModel } from '../data/chatModelPreference'
 import {
   loadLastThinkingLevel,
@@ -397,6 +398,8 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     setCollapsed: setSidebarCollapsedPersisted,
     collapse: handleCollapseSidebar,
     setWidth: handleSidebarWidthChange,
+    isMobileViewport,
+    closeMobileDrawer,
   } = useSidebarLayout()
   const [searchOpen, setSearchOpen] = useState(false)
   const createProjectRef = useRef<() => void>(null)
@@ -2498,18 +2501,21 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [currentConversation?.id, draftSkillDirectory, loadSkills])
 
   const handleSidebarSelectProject = useCallback((project: ChatProject | null) => {
+    closeMobileDrawer()
     runAfterLeavingEditors(() => handleSelectProject(project))
-  }, [handleSelectProject, runAfterLeavingEditors])
+  }, [closeMobileDrawer, handleSelectProject, runAfterLeavingEditors])
 
   const handleSidebarSelectSet = useCallback((set: ChatSet | null) => {
+    closeMobileDrawer()
     runAfterLeavingEditors(() => handleSelectSet(set))
-  }, [handleSelectSet, runAfterLeavingEditors])
+  }, [closeMobileDrawer, handleSelectSet, runAfterLeavingEditors])
 
   const handleSidebarSelectConversation = useCallback((
     id: string,
     conversation?: ConversationListItem | ConversationSearchHit,
     scope?: ConversationSelectionScope,
   ) => {
+    closeMobileDrawer()
     const focusMessageId =
       conversation && 'match_message_id' in conversation
         ? conversation.match_message_id ?? conversation.matchMessageId ?? undefined
@@ -2542,7 +2548,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
         focusReasoning,
       })
     }, { restoreCurrentRoute: false })
-  }, [handleSelectConversation, markConversationRead, occupyConversationInMain, popoutOwner, runAfterLeavingEditors, warmConversationCache])
+  }, [closeMobileDrawer, handleSelectConversation, markConversationRead, occupyConversationInMain, popoutOwner, runAfterLeavingEditors, warmConversationCache])
 
   const handleTimelineOpenConversation = useCallback((id: string, focusMessageId?: string) => {
     if (!focusMessageId) {
@@ -2562,8 +2568,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   })
 
   const handleSidebarNewConversation = useCallback(() => {
+    closeMobileDrawer()
     runAfterLeavingEditors(() => void handleNewConversation())
-  }, [handleNewConversation, runAfterLeavingEditors])
+  }, [closeMobileDrawer, handleNewConversation, runAfterLeavingEditors])
 
   const handleSidebarConversationDeleted = useCallback(() => {
     forgetRememberedChatRoute()
@@ -2608,12 +2615,14 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   const settingsPanelActive = chatView === 'settings'
 
   const handleSidebarOpenExtensionsItem = useCallback((item: ExtensionsNavItem) => {
+    closeMobileDrawer()
     // 设置页开着时点扩展项：先走退场（会 flush 自动保存），否则设置页被硬切走、动画不播。
     // 侧栏在设置页下常驻可点（见下方 collapsed 注释）后这条路径才可达。
     runAfterLeavingEditors(() => openExtensionsItem(item))
-  }, [openExtensionsItem, runAfterLeavingEditors])
+  }, [closeMobileDrawer, openExtensionsItem, runAfterLeavingEditors])
 
   const handleSidebarOpenSettings = useCallback((tab?: 'about' | 'sessions') => {
+    closeMobileDrawer()
     if (settingsPanelActive && !tab) {
       if (settingsRef.current) {
         settingsRef.current.requestClose()
@@ -2625,7 +2634,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     runAfterLeavingEditors(() => {
       openEmbeddedSettings(tab ?? 'chat')
     })
-  }, [settingsPanelActive, handleSettingsClose, openEmbeddedSettings, runAfterLeavingEditors])
+  }, [closeMobileDrawer, settingsPanelActive, handleSettingsClose, openEmbeddedSettings, runAfterLeavingEditors])
 
   // 侧栏账户菜单：语言切换 / 用量。都是全局行为，所以留在 Chat 这层，
   // 侧栏只负责触发（它拿不到 settings 也不该自己全量保存）。
@@ -2641,10 +2650,11 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   }, [])
 
   const handleSidebarOpenUsage = useCallback(() => {
+    closeMobileDrawer()
     runAfterLeavingEditors(() => {
       openEmbeddedSettings('usage')
     })
-  }, [openEmbeddedSettings, runAfterLeavingEditors])
+  }, [closeMobileDrawer, openEmbeddedSettings, runAfterLeavingEditors])
 
   const handleSidebarSearchOpenChange = useCallback((open: boolean) => {
     if (open) {
@@ -2819,8 +2829,9 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
     else handleCollapseSidebar()
   }, [handleCollapseSidebar, setSidebarCollapsedPersisted, sidebarCollapsed])
   const handleTitlebarNewConversation = useCallback(() => {
+    closeMobileDrawer()
     runAfterLeavingEditors(() => void handleNewConversation())
-  }, [handleNewConversation, runAfterLeavingEditors])
+  }, [closeMobileDrawer, handleNewConversation, runAfterLeavingEditors])
   const handleDismissHookWarning = useCallback(() => setHookWarning(null), [])
   const handleCloseImageViewer = useCallback(() => setImageViewer(null), [])
 
@@ -3063,11 +3074,87 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
   // 切往设置页或中心页时保留已挂载的 RightDock（折叠态不渲染工具栏、暂停轮询，且不强杀正在运行的 PTY 终端）。
   const [dockMounted, setDockMounted] = useState(showConversationDock)
   if (showConversationDock && !dockMounted) setDockMounted(true)
+  const mobileDrawerVisible = isMobileViewport && !sidebarCollapsed && !settingsPanelActive && chatView !== 'onboarding'
+  const remoteWeb = isRemoteWebSession()
+  useEffect(() => {
+    if (!mobileDrawerVisible) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') closeMobileDrawer()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [closeMobileDrawer, mobileDrawerVisible])
+  useEffect(() => {
+    if (!isMobileViewport || settingsPanelActive || chatView === 'onboarding' || (showConversationDock && dockOpen) || Boolean(activeImageViewerItem)) {
+      return
+    }
+    let startX = 0
+    let startY = 0
+    let tracking = false
+    const onTouchStart = (event: TouchEvent) => {
+      if (event.touches.length !== 1) {
+        tracking = false
+        return
+      }
+      const target = event.target as HTMLElement | null
+      if (target?.closest('pre, table, input, textarea, [data-swipe-ignore]')) {
+        tracking = false
+        return
+      }
+      const touch = event.touches[0]
+      if (!touch) return
+      if (!mobileDrawerVisible && touch.clientX > 26) {
+        tracking = false
+        return
+      }
+      startX = touch.clientX
+      startY = touch.clientY
+      tracking = true
+    }
+    const onTouchEnd = (event: TouchEvent) => {
+      if (!tracking) return
+      tracking = false
+      const touch = event.changedTouches[0]
+      if (!touch) return
+      const dx = touch.clientX - startX
+      const dy = touch.clientY - startY
+      if (Math.abs(dx) < 56 || Math.abs(dx) <= Math.abs(dy) * 1.5) return
+      if (!mobileDrawerVisible && dx > 56) {
+        setSidebarCollapsedPersisted(false)
+      } else if (mobileDrawerVisible && dx < -56) {
+        closeMobileDrawer()
+      }
+    }
+    const onTouchCancel = () => {
+      tracking = false
+    }
+    window.addEventListener('touchstart', onTouchStart, { passive: true })
+    window.addEventListener('touchend', onTouchEnd, { passive: true })
+    window.addEventListener('touchcancel', onTouchCancel, { passive: true })
+    return () => {
+      window.removeEventListener('touchstart', onTouchStart)
+      window.removeEventListener('touchend', onTouchEnd)
+      window.removeEventListener('touchcancel', onTouchCancel)
+    }
+  }, [
+    activeImageViewerItem,
+    chatView,
+    closeMobileDrawer,
+    dockOpen,
+    isMobileViewport,
+    mobileDrawerVisible,
+    setSidebarCollapsedPersisted,
+    settingsPanelActive,
+    showConversationDock,
+  ])
   // 侧栏 / 右侧面板开合时，主区内容平移到新位置（只动 transform，不逐帧重排）。
+  // 手机端侧栏和右侧 Dock 都是覆盖抽屉，不需要平移底层主区。
   const [panelRow, setPanelRow] = useState<HTMLDivElement | null>(null)
   usePanelShiftMotion(
     panelRow,
-    `${sidebarCollapsed || settingsPanelActive ? 0 : 1}${showConversationDock && dockOpen ? 1 : 0}`,
+    isMobileViewport
+      ? '00'
+      : `${sidebarCollapsed || settingsPanelActive ? 0 : 1}${showConversationDock && dockOpen ? 1 : 0}`,
     chatView,
   )
   return (
@@ -3080,6 +3167,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
       onOpen={dockOpen ? dock.close : undefined} onOpenTopic={handleTimelineOpenConversation}>
       <div
         className={`chat-window-shell${usesNativeTitlebar ? ' chat-window-shell--native-titlebar' : ''}`}
+        data-mobile-drawer-open={mobileDrawerVisible ? '1' : undefined}
       >
       {/* 引导页整窗铺满：不渲染标题栏带，窗口三键由引导页自己的顶栏承载。 */}
       {!usesNativeTitlebar && chatView !== 'onboarding' && (
@@ -3128,7 +3216,7 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           onSelectSet={handleSidebarSelectSet}
           onSelectConversation={handleSidebarSelectConversation}
           onNewConversation={handleSidebarNewConversation}
-          onOpenInPopout={handleOpenConversationPopout}
+          onOpenInPopout={remoteWeb ? undefined : handleOpenConversationPopout}
           onConversationDeleted={handleSidebarConversationDeleted}
           onForceDropConversation={handleSidebarForceDropConversation}
           onConversationsLoaded={handleSidebarConversationsLoaded}
@@ -3149,6 +3237,13 @@ export default function Chat({ onSettingsChange, onContentReady }: ChatProps) {
           onSearchOpenChange={handleSidebarSearchOpenChange}
         />
         ) : null}
+        {mobileDrawerVisible && (
+          <div
+            className="chat-mobile-drawer-backdrop"
+            onClick={closeMobileDrawer}
+            aria-hidden="true"
+          />
+        )}
 
         <ChatRouteKeepAlive
           activeKey={chatView === 'conversation' || chatView === 'settings' ? chatView : 'center'}

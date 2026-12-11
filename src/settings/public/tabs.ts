@@ -1,5 +1,5 @@
 const settingsTabs = [
-  'general', 'themes', 'hotkeys', 'translate', 'lens', 'chat', 'memory', 'mixer', 'externalAgents', 'im',
+  'general', 'themes', 'hotkeys', 'translate', 'lens', 'chat', 'memory', 'mixer', 'externalAgents', 'im', 'remote',
   'computerControl', 'hooks', 'plugins', 'webSearch', 'sessions', 'usage', 'providers', 'backup', 'about',
 ] as const
 

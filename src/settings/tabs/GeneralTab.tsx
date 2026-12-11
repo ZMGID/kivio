@@ -150,37 +150,41 @@ export function BehaviorGroup({
   t,
   lang,
   onUpdateSettings,
+  hideStartupWindow = false,
 }: {
   settings: SettingsData
   t: I18n
   lang: Lang
   onUpdateSettings: (updates: Partial<SettingsData>) => void
+  hideStartupWindow?: boolean
 }) {
   return (
     <>
-    <SettingsGroup title={lang === 'zh' ? '启动与窗口' : 'Startup & window'}>
-      <SettingRow label={t.launchAtStartup}>
-        <Toggle
-          checked={settings.launchAtStartup}
-          onChange={(v) => onUpdateSettings({ launchAtStartup: v })}
-          ariaLabel={t.launchAtStartup}
-        />
-      </SettingRow>
-      <SettingRow label={t.launchMinimizedToTray} description={t.launchMinimizedToTrayDesc}>
-        <Toggle
-          checked={settings.launchMinimizedToTray}
-          onChange={(v) => onUpdateSettings({ launchMinimizedToTray: v })}
-          ariaLabel={t.launchMinimizedToTray}
-        />
-      </SettingRow>
-      <SettingRow label={t.keepChatWindowAlive} description={t.keepChatWindowAliveDesc}>
-        <Toggle
-          checked={settings.keepChatWindowAlive ?? false}
-          onChange={(v) => onUpdateSettings({ keepChatWindowAlive: v })}
-          ariaLabel={t.keepChatWindowAlive}
-        />
-      </SettingRow>
-    </SettingsGroup>
+    {!hideStartupWindow && (
+      <SettingsGroup title={lang === 'zh' ? '启动与窗口' : 'Startup & window'}>
+        <SettingRow label={t.launchAtStartup}>
+          <Toggle
+            checked={settings.launchAtStartup}
+            onChange={(v) => onUpdateSettings({ launchAtStartup: v })}
+            ariaLabel={t.launchAtStartup}
+          />
+        </SettingRow>
+        <SettingRow label={t.launchMinimizedToTray} description={t.launchMinimizedToTrayDesc}>
+          <Toggle
+            checked={settings.launchMinimizedToTray}
+            onChange={(v) => onUpdateSettings({ launchMinimizedToTray: v })}
+            ariaLabel={t.launchMinimizedToTray}
+          />
+        </SettingRow>
+        <SettingRow label={t.keepChatWindowAlive} description={t.keepChatWindowAliveDesc}>
+          <Toggle
+            checked={settings.keepChatWindowAlive ?? false}
+            onChange={(v) => onUpdateSettings({ keepChatWindowAlive: v })}
+            ariaLabel={t.keepChatWindowAlive}
+          />
+        </SettingRow>
+      </SettingsGroup>
+    )}
 
     <SettingsGroup title={lang === 'zh' ? '对话' : 'Conversations'}>
       <SettingRow label={t.chatCompletionNotifications} description={t.chatCompletionNotificationsDesc}>

@@ -20,3 +20,5 @@
 @import "./settings-02-pages.css";
 /* Former index.css 8275-8401: Chat-owned selection and loading overlays. */
 @import "./chat-03-overlays.css";
+/* Remote Web & mobile responsive layout (single owner for remote shell + <= 767px rules). */
+@import "./remote-mobile.css";

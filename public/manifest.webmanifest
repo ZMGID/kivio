@@ -1,0 +1,19 @@
+{
+  "name": "Kivio",
+  "short_name": "Kivio",
+  "description": "AI agent workspace and remote workbench",
+  "start_url": "/#chat",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#fdfcfa",
+  "theme_color": "#fdfcfa",
+  "icons": [
+    {
+      "src": "/icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

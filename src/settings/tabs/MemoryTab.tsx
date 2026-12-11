@@ -10,6 +10,7 @@ import {
 } from '../memoryLayers'
 import type { Lang } from '../../components/i18n'
 import type { ChatMemoryConfig } from '../../api/tauri'
+import { isRemoteWebSession } from '../../api/remoteBridge'
 
 /**
  * 单层记忆编辑器。原本在 SettingsShell 模块作用域，只被记忆标签页使用，
@@ -163,14 +164,16 @@ export function MemoryTab({
             <RefreshCw size={10} className={memoryLoading ? 'animate-spin' : ''} />
             {lang === 'zh' ? '刷新' : 'Refresh'}
           </Button>
-          <Button
-            size="sm"
-            onClick={onOpenFolder}
-            data-tauri-drag-region="false"
-          >
-            <FolderOpen open size={11} />
-            {lang === 'zh' ? '打开文件夹' : 'Open folder'}
-          </Button>
+          {!isRemoteWebSession() && (
+            <Button
+              size="sm"
+              onClick={onOpenFolder}
+              data-tauri-drag-region="false"
+            >
+              <FolderOpen open size={11} />
+              {lang === 'zh' ? '打开文件夹' : 'Open folder'}
+            </Button>
+          )}
         </SettingRow>
         {memoryError && <ErrorNotice message={memoryError} />}
         {memorySuccess && (

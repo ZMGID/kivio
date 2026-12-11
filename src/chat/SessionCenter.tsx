@@ -630,7 +630,7 @@ export function SessionCenter({
         <div className="flex shrink-0 flex-wrap items-center gap-2 pb-3">
           <SearchInput
             ref={searchInputRef}
-            className="min-w-[180px] flex-1"
+            className="min-w-[180px] flex-[1_1_240px]"
             type="search"
             value={searchInput}
             onChange={setSearchInput}

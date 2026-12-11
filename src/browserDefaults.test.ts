@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
-import './browserDefaults'
+import { ensureRandomUuid } from './browserDefaults'
 
 describe('native browser defaults', () => {
   it.each([
@@ -40,8 +40,34 @@ describe('native browser defaults', () => {
   })
 
   it('keeps the native context menu disabled', () => {
+    delete document.documentElement.dataset.remoteWeb
     const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
     document.dispatchEvent(event)
     expect(event.defaultPrevented).toBe(true)
+  })
+
+  it('allows the native context menu in Remote Web browser mode', () => {
+    document.documentElement.dataset.remoteWeb = '1'
+    try {
+      const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+      document.dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(false)
+    } finally {
+      delete document.documentElement.dataset.remoteWeb
+    }
+  })
+
+  it('polyfills crypto.randomUUID on non-secure LAN HTTP origins', () => {
+    const mockCrypto = {
+      getRandomValues(arr: Uint8Array) {
+        for (let i = 0; i < arr.length; i += 1) arr[i] = i + 1
+        return arr
+      },
+    } as unknown as Crypto
+    ensureRandomUuid(mockCrypto)
+    expect(typeof mockCrypto.randomUUID).toBe('function')
+    expect(mockCrypto.randomUUID()).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    )
   })
 })

@@ -110,10 +110,32 @@ function chunkCycleGuard(): Plugin {
   }
 }
 
+/** Prevent WKWebView from pinning dev-only Vite prebundled deps in disk cache across rebuilds. */
+function noImmutableDevDepsCache(): Plugin {
+  return {
+    name: 'no-immutable-dev-deps-cache',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use((request, response, next) => {
+        if (request.url?.includes('/node_modules/.vite/deps/')) {
+          const origSetHeader = response.setHeader.bind(response)
+          response.setHeader = ((name: string, value: number | string | readonly string[]) => {
+            if (name.toLowerCase() === 'cache-control') {
+              return origSetHeader(name, 'no-store')
+            }
+            return origSetHeader(name, value)
+          }) as typeof response.setHeader
+        }
+        next()
+      })
+    },
+  }
+}
+
 // https://vitejs.dev/config/
 export default defineConfig({
   base: './',
-  plugins: [chatProtocolValidators(), pdfResources(), react(), chunkCycleGuard()],
+  plugins: [chatProtocolValidators(), pdfResources(), noImmutableDevDepsCache(), react(), chunkCycleGuard()],
   build: {
     target: 'esnext',
   },

@@ -12,7 +12,7 @@
     "protocol:generate": "cargo run --quiet --manifest-path src-tauri/Cargo.toml --bin export-chat-protocol",
     "protocol:check": "cargo run --quiet --manifest-path src-tauri/Cargo.toml --bin export-chat-protocol -- --check",
     "dev": "npm run build:word && (npm run build:swift || true) && tauri dev --config src-tauri/tauri.dev.conf.json",
-    "dev:ui": "vite --port 5713",
+    "dev:ui": "vite --host 127.0.0.1 --port 5713",
     "build": "npm run package:check && npm run icons:check && npm run build:swift && npm run protocol:check && tauri build",
     "tauri": "tauri",
     "build:ui": "npm run build:word && vite build",

@@ -5,6 +5,7 @@
 // Generated at Vite load time from the authoritative Rust-exported schemas.
 declare module 'virtual:chat-protocol-validators' {
   import type { ValidateFunction } from 'ajv'
-  export const validateEvent: ValidateFunction
-  export const validateSync: ValidateFunction
+  import type { ChatProtocolEvent, ChatSyncResult } from './generated/chatProtocol'
+  export const validateEvent: ValidateFunction<ChatProtocolEvent>
+  export const validateSync: ValidateFunction<ChatSyncResult>
 }
