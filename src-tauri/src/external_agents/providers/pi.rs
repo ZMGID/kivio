@@ -92,7 +92,7 @@ pub const PI_AGENT_DEF: RuntimeAgentDef = RuntimeAgentDef {
     reasoning_options: REASONING,
     delegation: crate::external_agents::delegation::NATIVE,
     sandbox_options: &[],
-    list_models_args: Some(&["--list-models"]),
+    list_models_args: Some(&["--offline", "--list-models"]),
     list_models_timeout_secs: Some(20),
     models_from_stderr: true,
     model_probe: Some(super::super::types::ModelProbeStrategy::PiRpc),

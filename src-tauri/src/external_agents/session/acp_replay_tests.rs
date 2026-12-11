@@ -457,7 +457,10 @@ async fn offline_replay_grok_subagent_finishes_in_the_launching_turns_card() {
     let mut session = AcpSession {
         stdin,
         reader,
-        stderr_tail: crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take()),
+        stderr_tail: Some(crate::external_agents::spawn::spawn_stderr_tail(
+            child.stderr.take(),
+        )),
+        live_stderr: Default::default(),
         child,
         agent_id: "grok".into(),
         session_id: "00000000-0000-4000-8000-000000000001".into(),
@@ -686,4 +689,257 @@ async fn grok_handshake_model_notifications_supply_usage_only_prompt_capacity() 
             if usage.context_tokens == Some(16000) && usage.context_window_tokens == Some(expected))
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_a_hermes_reads_background_output_after_end_turn() {
+    let (host, mut peer) = tokio::io::duplex(8192);
+    let (read, mut write) = tokio::io::split(host);
+    let mut reader = BufReader::new(read).lines();
+    let (events, mut output) = mpsc::channel(24);
+    let (_commands, mut control) = mpsc::channel(1);
+    let tools = ManagedAcpTools::default();
+    let mut catalog = AcpModelCatalog::default();
+    let live = acp_read_prompt(
+        &mut reader,
+        &mut write,
+        None,
+        7,
+        "ours",
+        AcpPromptTail::HermesWake,
+        Some(PermissionFallback::Hermes),
+        &tools,
+        &mut catalog,
+        None,
+        &events,
+        &mut control,
+        None,
+    );
+    let replay = async {
+        let notification = |update: Value| {
+            json!({"jsonrpc":"2.0","method":"session/update",
+                "params":{"sessionId":"ours","update":update}})
+        };
+        write_rpc_line(&mut peer, notification(json!({
+            "sessionUpdate":"tool_call","toolCallId":"command","status":"in_progress","kind":"execute"
+        }))).await.unwrap();
+        write_rpc_result(&mut peer, &json!(7), json!({"stopReason":"end_turn"}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for update in [
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"command","status":"completed",
+                "content":[{"type":"diff","path":"notes.txt","newText":"new"}],
+                "rawOutput":{"Result":{"stdout":"part 1","stderr":"part 2"},
+                    "metadata":{"exit":2}}}),
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Background finished"}}),
+            json!({"sessionUpdate":"notice","message":"Background results received"}),
+        ] {
+            write_rpc_line(&mut peer, notification(update))
+                .await
+                .unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(live, replay);
+    result.unwrap();
+    let observed: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+    assert!(observed.iter().any(
+        |event| matches!(event, UnifiedAgentEvent::ToolUse { input, .. }
+        if input["content"][0]["path"] == "notes.txt")
+    ));
+    assert!(observed.iter().any(
+        |event| matches!(event, UnifiedAgentEvent::ToolResult { content, is_error: true, .. }
+        if content == "part 1\npart 2")
+    ));
+    assert!(observed.iter().any(
+        |event| matches!(event, UnifiedAgentEvent::TextDelta { delta }
+        if delta == "Background finished")
+    ));
+    assert!(observed.iter().any(
+        |event| matches!(event, UnifiedAgentEvent::StatusNote { text }
+        if text == "Background results received")
+    ));
+}
+
+#[tokio::test]
+async fn batch_a_grok_cancel_discards_a_session_even_when_prompt_acknowledges() {
+    let (host, peer) = tokio::io::duplex(4096);
+    let (read, mut write) = tokio::io::split(host);
+    let (peer_read, mut peer_write) = tokio::io::split(peer);
+    let mut reader = BufReader::new(read).lines();
+    let mut peer_lines = BufReader::new(peer_read).lines();
+    let (events, _output) = mpsc::channel(8);
+    let (commands, mut control) = mpsc::channel(1);
+    let tools = ManagedAcpTools::default();
+    let mut catalog = AcpModelCatalog {
+        grok: true,
+        ..Default::default()
+    };
+    let live = acp_read_prompt(
+        &mut reader,
+        &mut write,
+        None,
+        7,
+        "ours",
+        AcpPromptTail::None,
+        None,
+        &tools,
+        &mut catalog,
+        None,
+        &events,
+        &mut control,
+        None,
+    );
+    let replay = async {
+        commands.send(SessionCommand::Cancel).await.unwrap();
+        let cancel: Value =
+            serde_json::from_str(&peer_lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(cancel["method"], "session/cancel");
+        write_rpc_result(
+            &mut peer_write,
+            &json!(7),
+            json!({"stopReason":"cancelled"}),
+        )
+        .await
+        .unwrap();
+    };
+    let (result, ()) = timeout(DEADLINE, async { tokio::join!(live, replay) })
+        .await
+        .unwrap();
+    assert_eq!(
+        result.unwrap_err(),
+        crate::external_agents::session::live::CANCELLED_SESSION_LOST
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn batch_a_live_acp_eof_includes_redacted_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("agent.sh");
+    std::fs::write(
+        &script,
+        r#"
+IFS= read -r request
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+IFS= read -r request
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture"}}'
+IFS= read -r request
+printf '%s\n' 'provider.quota: balance exhausted' 'Authorization: Bearer fixture-secret' >&2
+"#,
+    )
+    .unwrap();
+    let mut session = AcpSession::connect(
+        "opencode",
+        Path::new("/bin/sh"),
+        &[script.to_string_lossy().into_owned()],
+        dir.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let (events, _output) = mpsc::channel(8);
+    let (_commands, mut control) = mpsc::channel(1);
+    let result = session
+        .run_turn(
+            "hello",
+            None,
+            None,
+            &[],
+            &[],
+            &events,
+            &mut control,
+            &mut None,
+            None,
+            &TurnDelivery::default(),
+        )
+        .await;
+    let error = result.unwrap_err();
+    assert!(error.contains("ACP session exited mid-turn"), "{error}");
+    assert!(
+        error.contains("provider.quota: balance exhausted"),
+        "{error}"
+    );
+    assert!(!error.contains("fixture-secret"));
+    session.close().await;
+}
+
+#[tokio::test]
+async fn batch_a_acp_rpc_failure_uses_structured_provider_error() {
+    let receipt = r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"Internal error",
+        "data":{"message":"Model temporarily overloaded","statusCode":529,"responseBody":{"type":"serverOverloaded"}}}}"#;
+    let frame = decode_acp_frame(receipt).unwrap_or_else(|error| panic!("{error}"));
+    let AcpFrame::Response {
+        result: Err(error), ..
+    } = frame
+    else {
+        panic!("expected provider error")
+    };
+    assert!(error.contains("Model temporarily overloaded"));
+    assert!(error.contains("529"));
+    assert!(error.contains("serverOverloaded"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn batch_a_opencode_model_switch_skips_variant_absent_from_new_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("agent.sh");
+    std::fs::write(&script, r#"
+IFS= read -r request
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+IFS= read -r request
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"fixture","configOptions":[{"id":"model","category":"model","currentValue":"a","options":[{"value":"a"},{"value":"b"}]},{"id":"variant","currentValue":"high","options":[{"value":"high"},{"value":"default"}]}]}}'
+IFS= read -r request
+case "$request" in *'"configId":"model"'*'"value":"b"'*) ;; *) exit 3 ;; esac
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","category":"model","currentValue":"b","options":[{"value":"a"},{"value":"b"}]},{"id":"variant","currentValue":"low","options":[{"value":"low"},{"value":"default"}]}]}}}'
+echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+IFS= read -r request
+case "$request" in *'"method":"session/prompt"'*) ;; *) exit 4 ;; esac
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture","update":{"sessionUpdate":"available_commands_update","available_commands":[{"name":"compact"}]}}}'
+echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"max_tokens"}}'
+"#).unwrap();
+    let mut session = AcpSession::connect(
+        "opencode",
+        Path::new("/bin/sh"),
+        &[script.to_string_lossy().into_owned()],
+        dir.path(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    let (events, mut output) = mpsc::channel(8);
+    let (_commands, mut control) = mpsc::channel(1);
+    session
+        .run_turn(
+            "hello",
+            Some("b"),
+            Some("high"),
+            &[],
+            &[],
+            &events,
+            &mut control,
+            &mut None,
+            None,
+            &TurnDelivery::default(),
+        )
+        .await
+        .unwrap();
+    let commands = session.model_catalog.slash_commands.snapshot().unwrap();
+    assert_eq!(commands[0].slash, "/compact");
+    assert!(
+        matches!(output.try_recv().unwrap(), UnifiedAgentEvent::StatusNote { text }
+        if text.contains("输出长度上限"))
+    );
+    session.close().await;
 }

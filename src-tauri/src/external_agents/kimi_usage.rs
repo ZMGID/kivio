@@ -4,6 +4,7 @@
 //! Shared workspaces require a native session id. Old conversations can also
 //! identify their dedicated conversation directory.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -77,17 +78,54 @@ fn read_measurement(
         .find_map(|(path, _)| last_measurement_in_wire(&path, since_ms))
 }
 
-/// Only a record from this prompt may advance a sequenced context snapshot.
-pub(super) async fn completed_turn_context(
+pub(super) async fn wire_offsets(cwd: PathBuf) -> HashMap<PathBuf, u64> {
+    tokio::task::spawn_blocking(move || {
+        let Some(home) = kimi_home() else {
+            return HashMap::new();
+        };
+        wire_paths_for_work_dir(&home, &cwd, None)
+            .into_iter()
+            .filter_map(|(path, _)| {
+                let length = std::fs::metadata(&path).ok()?.len();
+                Some((path, length))
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Inspect the current native session even if ACP already published context usage.
+pub(super) async fn completed_turn(
     app: tauri::AppHandle,
     conversation_id: String,
     cwd: PathBuf,
-    since_ms: i64,
-) -> Option<super::types::UnifiedAgentEvent> {
+    offsets: HashMap<PathBuf, u64>,
+    usage_since_ms: Option<i64>,
+) -> Result<Option<super::types::UnifiedAgentEvent>, String> {
     tokio::task::spawn_blocking(move || {
-        let id = super::session::bound_native_session_id(&app, &conversation_id)?;
-        let reading = read_measurement(&kimi_home()?, &cwd, Some(&id), Some(since_ms))?;
-        Some(match reading {
+        let Some((home, id)) = kimi_home().zip(super::session::bound_native_session_id(
+            &app,
+            &conversation_id,
+        )) else {
+            return Ok(None);
+        };
+        let Some((path, _)) = wire_paths_for_work_dir(&home, &cwd, Some(&id))
+            .into_iter()
+            .max_by_key(|(_, modified)| *modified)
+        else {
+            return Ok(None);
+        };
+        if let Some(failure) = turn_failure_in_wire(&path, offsets.get(&path).copied().unwrap_or(0))
+        {
+            return Err(failure);
+        }
+        let Some(reading) =
+            usage_since_ms.and_then(|since| last_measurement_in_wire(&path, Some(since)))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(match reading {
             WireMeasurement::Compacted { before, after } => {
                 super::types::UnifiedAgentEvent::CliCompacted {
                     trigger: "auto".into(),
@@ -103,11 +141,39 @@ pub(super) async fn completed_turn_context(
                     ..Default::default()
                 },
             },
-        })
+        }))
     })
     .await
-    .ok()
-    .flatten()
+    .unwrap_or(Ok(None))
+}
+
+fn turn_failure_in_wire(path: &Path, offset: u64) -> Option<String> {
+    let tail = wire_tail(path, offset)?;
+    let record = tail
+        .split(|byte| *byte == b'\n')
+        .rev()
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|record| record["type"] == "turn.ended" && record["agentId"] == "main")?;
+    if record["reason"] != "failed" {
+        return None;
+    }
+    let error = &record["error"];
+    let code = error["code"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| error["code"].as_i64().map(|code| code.to_string()));
+    let message = error["message"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty());
+    let detail = code
+        .as_deref()
+        .into_iter()
+        .chain(message)
+        .collect::<Vec<_>>()
+        .join(": ");
+    Some(super::spawn::redact_stderr_secrets(&format!(
+        "Kimi 请求失败: {detail}"
+    )))
 }
 
 /// 扫 `session_index.jsonl`，返回 workDir 匹配的会话的 `(wire.jsonl 路径, mtime)`。
@@ -153,19 +219,31 @@ fn wire_paths_for_work_dir(
     out
 }
 
-fn last_measurement_in_wire(path: &Path, since_ms: Option<i64>) -> Option<WireMeasurement> {
+fn wire_tail(path: &Path, offset: u64) -> Option<Vec<u8>> {
     let mut file = std::fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    let offset = length.saturating_sub(MAX_WIRE_FILE_BYTES);
-    // Include the previous byte so a partial first line cannot become a record.
+    let offset = offset.max(length.saturating_sub(MAX_WIRE_FILE_BYTES));
+    if offset > length {
+        return None;
+    }
     let start = offset.saturating_sub(1);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut tail = Vec::new();
     file.take(length - start).read_to_end(&mut tail).ok()?;
-    let mut lines = tail.split(|byte| *byte == b'\n');
     if offset > 0 {
-        lines.next();
+        // If the offset lands inside a record, only inspect complete subsequent lines.
+        let first_complete = tail
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(tail.len(), |index| index + 1);
+        tail.drain(..first_complete);
     }
+    Some(tail)
+}
+
+fn last_measurement_in_wire(path: &Path, since_ms: Option<i64>) -> Option<WireMeasurement> {
+    let tail = wire_tail(path, 0)?;
+    let lines = tail.split(|byte| *byte == b'\n');
     lines.rev().find_map(|line| {
         let record: Value = serde_json::from_slice(line).ok()?;
         if let Some(since) = since_ms {
@@ -291,6 +369,61 @@ mod tests {
 
     /// 本机实测样本（`conv_2c0108ea.../agents/main/wire.jsonl` 末条，2026-07-26）。
     const REAL_RECORD: &str = r#"{"type":"usage.record","model":"kimi-code/k3-256k","usage":{"inputOther":565,"output":228,"inputCacheRead":23040,"inputCacheCreation":0},"usageScope":"turn","time":1784987956825}"#;
+
+    #[test]
+    fn batch_a_wire_failure_uses_only_the_new_main_agent_turn_end() {
+        use std::io::Write;
+        let mut wire = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            wire,
+            "{}",
+            serde_json::json!({
+                "type":"turn.ended", "agentId":"main", "reason":"failed",
+                "error":{"code":"old_failure","message":"previous turn"},
+            })
+        )
+        .unwrap();
+        let offset = wire.as_file().metadata().unwrap().len();
+        writeln!(
+            wire,
+            "{}",
+            serde_json::json!({
+                "type":"turn.ended", "agentId":"worker", "reason":"failed",
+                "error":{"message":"worker failed"},
+            })
+        )
+        .unwrap();
+        assert!(turn_failure_in_wire(wire.path(), offset).is_none());
+        writeln!(
+            wire,
+            "{}",
+            serde_json::json!({
+                "type":"turn.ended", "agentId":"main", "reason":"failed",
+                "error":{"code":"provider.quota", "message":"Budget exhausted"},
+            })
+        )
+        .unwrap();
+        writeln!(
+            wire,
+            "{}",
+            serde_json::json!({
+                "type":"usage.record", "usageScope":"turn", "usage":{"inputOther":42},
+            })
+        )
+        .unwrap();
+        assert!(turn_failure_in_wire(wire.path(), offset)
+            .unwrap()
+            .contains("provider.quota: Budget exhausted"));
+        writeln!(
+            wire,
+            "{}",
+            serde_json::json!({
+                "type":"turn.ended", "agentId":"main", "reason":"completed",
+            })
+        )
+        .unwrap();
+        assert!(turn_failure_in_wire(wire.path(), offset).is_none());
+    }
 
     #[test]
     fn bound_turn_ignores_other_sessions_and_usage_predating_the_prompt() {

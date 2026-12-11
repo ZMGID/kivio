@@ -2408,5 +2408,96 @@ describe('ToolCallBlock', () => {
       expect(screen.queryByText(/项待完成/)).not.toBeInTheDocument()
       expect(screen.getByText(/Fix login crash on empty token/)).toBeVisible()
     })
+
+    it('renders Codex/Pi/OpenCode command exit codes, ANSI-cleaned streaming, unified diffs, and OpenCode read XML cleanly', () => {
+      // 1. Codex/Pi command with structured exitCode renders monospace output & exit badge
+      const { unmount: unmountCmd } = render(
+        <LangContext.Provider value="zh">
+          <ToolCallBlock
+            defaultOpen
+            toolCall={buildToolCall({
+              toolName: 'Bash',
+              source: 'external_cli',
+              status: 'error',
+              arguments: {
+                command: 'cargo test',
+                commandActions: [{ type: 'unknown', command: 'cargo test' }, { type: 'unknown', command: 'echo done' }],
+              },
+              structured_content: { exitCode: 101 },
+              result_preview: 'running 2 tests\ntest auth ... FAILED\nfailures:\n    auth',
+            })}
+          />
+        </LangContext.Provider>,
+      )
+      expect(screen.getByText('退出码 101')).toBeVisible()
+      expect(screen.getByText(/test auth \.\.\. FAILED/)).toBeVisible()
+      expect(screen.queryByText(/commandActions/)).not.toBeInTheDocument()
+      unmountCmd()
+
+      // 2. StreamingToolOutput strips raw ANSI and CR redraw noise
+      const { unmount: unmountStream } = render(
+        <ToolCallBlock
+          defaultOpen
+          toolCall={buildToolCall({
+            toolName: 'Bash',
+            source: 'external_cli',
+            status: 'running',
+            arguments: { command: 'npm run build' },
+            result_preview: '\u001b[32mBuilding\u001b[0m\rDone compiling',
+          })}
+        />,
+      )
+      expect(screen.getByText('Done compiling')).toBeVisible()
+      unmountStream()
+
+      // 3. Pi edit (oldText/newText + structured diff) & OpenCode edit (oldString/newString) render +N -N
+      const { unmount: unmountPiEdit } = render(
+        <ToolCallBlock
+          defaultOpen
+          toolCall={buildToolCall({
+            toolName: 'edit',
+            source: 'external_cli',
+            status: 'completed',
+            arguments: { path: '@src/main.ts', edits: [{ oldText: 'old()', newText: 'newA()\nnewB()' }] },
+            structured_content: { diff: '--- a/src/main.ts\n+++ b/src/main.ts\n@@ -1 +1,2 @@\n-old()\n+newA()\n+newB()' },
+          })}
+        />,
+      )
+      expect(screen.getAllByText('+2')[0]).toBeVisible()
+      expect(screen.getAllByText('-1')[0]).toBeVisible()
+      unmountPiEdit()
+
+      // 4. OpenCode read XML envelope unwraps cleanly & recognizes directory reads
+      const { unmount: unmountOcRead } = render(
+        <ToolCallBlock
+          defaultOpen
+          toolCall={buildToolCall({
+            toolName: 'read',
+            source: 'external_cli',
+            status: 'completed',
+            arguments: { filePath: '/repo/src/index.ts' },
+            result_preview: '<path>/repo/src/index.ts</path>\n<type>file</type>\n<content>export const x = 1\nexport const y = 2</content>\n(End of file)',
+          })}
+        />,
+      )
+      expect(screen.queryByText(/<path>/)).not.toBeInTheDocument()
+      expect(screen.getByText(/export const x = 1/)).toBeVisible()
+      expect(screen.getByText(/\(End of file\)/)).toBeVisible()
+      unmountOcRead()
+
+      // 5. Claude SendMessage with recipient/summary renders Send message target
+      render(
+        <ToolCallBlock
+          toolCall={buildToolCall({
+            toolName: 'SendMessage',
+            source: 'external_cli',
+            status: 'completed',
+            arguments: { to: 'reviewer', summary: 'Check auth diff' },
+          })}
+        />,
+      )
+      expect(screen.getByText('Send message')).toBeVisible()
+      expect(screen.getByText(/reviewer · Check auth diff/)).toBeVisible()
+    })
   })
 })

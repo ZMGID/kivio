@@ -10,13 +10,24 @@ const TOOL_APPROVAL_VERBS: Record<string, { verb: string; path?: boolean }> = {
   write_file: { verb: '写入', path: true },
   edit: { verb: '修改', path: true },
   edit_file: { verb: '修改', path: true },
+  apply_patch: { verb: '应用补丁到', path: true },
   notebookedit: { verb: '修改', path: true },
   read: { verb: '读取', path: true },
   read_file: { verb: '读取', path: true },
   bash: { verb: '执行' },
+  shell: { verb: '执行' },
+  powershell: { verb: '执行' },
   run_command: { verb: '执行' },
   write_stdin: { verb: '向终端输入' },
   open_url: { verb: '在浏览器中打开' },
+  webfetch: { verb: '抓取网页' },
+  web_fetch: { verb: '抓取网页' },
+  websearch: { verb: '联网搜索' },
+  web_search: { verb: '联网搜索' },
+  codesearch: { verb: '检索代码' },
+  code_search: { verb: '检索代码' },
+  external_directory: { verb: '访问外部目录', path: true },
+  doom_loop: { verb: '继续执行循环中的' },
 }
 
 const SECURITY_WARNING_PREFIX = 'Security warning:'
@@ -42,9 +53,10 @@ export function toolApprovalTitle(payload: ChatToolConfirmPayload): string {
   const name = (payload.name || '').toLowerCase()
   const target = payload.target?.trim()
   if (name === delegatedRuntimeApproval) return `允许 ${target || '目标 CLI'} 使用自己的运行权限？`
-  if (name === 'exitplanmode') return '批准这份计划，开始执行？'
+  if (name === 'exitplanmode' || name === 'plan_exit') return '批准这份计划，开始执行？'
   if (name === 'cursor/create_plan' || name === 'create_plan') return '批准这份计划？'
-  if (name === 'enterplanmode') return '让 claude 先出方案，暂不改动代码？'
+  if (name === 'enterplanmode' || name === 'plan_enter') return '让助手先出方案，暂不改动代码？'
+  if (name === 'mcp tool approval') return target ? `允许 MCP 工具 ${target}？` : '允许执行该 MCP 工具操作？'
   if (name === 'request_permissions' || name === 'permissions') {
     const wantsNetwork = (payload.argumentsPreview || '').includes('Network access')
     if (wantsNetwork && target) return `允许 Codex 联网并使用工作区 ${target}？`

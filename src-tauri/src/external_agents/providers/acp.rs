@@ -54,7 +54,7 @@ pub(super) const fn acp_def(
         image_input: CapabilitySupport::Native,
         rewind: RewindStrategy::Replay,
         account: None,
-        image_mime_whitelist: &[],
+        image_mime_whitelist: &["image/jpeg", "image/png", "image/gif", "image/webp"],
         build_args,
     }
 }

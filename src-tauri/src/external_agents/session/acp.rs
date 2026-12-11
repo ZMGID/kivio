@@ -315,15 +315,29 @@ fn acp_initialize_params(mode: AcpClientMode) -> Value {
 
 fn format_rpc_error_message(error: &Value) -> Option<String> {
     let message = error.get("message").and_then(Value::as_str)?;
-    let detail = error
-        .get("data")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|detail| !detail.is_empty() && *detail != message);
-    Some(match detail {
-        Some(detail) => format!("{message}: {detail}"),
-        None => message.to_owned(),
-    })
+    let data = &error["data"];
+    let body = &data["responseBody"];
+    let status = &data["statusCode"];
+    let body_json = (!body.is_null() && !body.is_string()).then(|| body.to_string());
+    let status_json = (!status.is_null() && !status.is_string()).then(|| status.to_string());
+    let mut parts = vec![message];
+    for part in [
+        data.as_str(),
+        data["message"].as_str(),
+        status.as_str().or(status_json.as_deref()),
+        body.as_str().or(body_json.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    {
+        if !part.is_empty() && !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    Some(crate::external_agents::spawn::redact_stderr_secrets(
+        &parts.join(": "),
+    ))
 }
 
 fn rpc_error_message(value: &Value) -> Option<String> {
@@ -467,6 +481,7 @@ struct AcpModelCatalog {
     models: Vec<RuntimeModelOption>,
     indices: HashMap<String, usize>,
     current_model: Option<String>,
+    live_config: serde_json::Map<String, Value>,
 }
 
 impl AcpModelCatalog {
@@ -668,6 +683,7 @@ enum AcpModelNotice<'a> {
     Commands(&'a str, &'a serde_json::Map<String, Value>),
     Available(&'a Value),
     Config(&'a str, &'a serde_json::Map<String, Value>),
+    Mode(&'a str, &'a str),
     Selected(&'a str, &'a str),
 }
 
@@ -688,7 +704,9 @@ impl<'a> AcpModelNotice<'a> {
             "session/update"
                 if update.get("sessionUpdate").and_then(Value::as_str)
                     == Some("available_commands_update")
-                    && update.get("availableCommands").is_some_and(Value::is_array) =>
+                    && ["availableCommands", "available_commands"]
+                        .iter()
+                        .any(|key| update.get(*key).is_some_and(Value::is_array)) =>
             {
                 Some(Self::Commands(session, update))
             }
@@ -696,6 +714,9 @@ impl<'a> AcpModelNotice<'a> {
                 if update.contains_key("models") || update.contains_key("configOptions") =>
             {
                 Some(Self::Config(session, update))
+            }
+            "session/update" if update.get("sessionUpdate")?.as_str()? == "current_mode_update" => {
+                Some(Self::Mode(session, update.get("currentModeId")?.as_str()?))
             }
             "_x.ai/session_notification"
                 if update.get("sessionUpdate")?.as_str()? == "model_changed" =>
@@ -715,7 +736,26 @@ impl<'a> AcpModelNotice<'a> {
                 }
             }
             Self::Available(models) => catalog.merge_available_models(models),
-            Self::Config(id, config) if Some(id) == session_id => catalog.merge(config),
+            Self::Config(id, config) if Some(id) == session_id => {
+                catalog.merge(config);
+                if let Some(options) = config.get("configOptions") {
+                    catalog
+                        .live_config
+                        .insert("configOptions".into(), options.clone());
+                    if options.as_array().is_some_and(|options| {
+                        options.iter().any(|option| {
+                            option["category"] == "mode" && option["currentValue"].is_string()
+                        })
+                    }) {
+                        catalog.live_config.remove("currentModeId");
+                    }
+                }
+            }
+            Self::Mode(id, mode) if Some(id) == session_id => {
+                catalog
+                    .live_config
+                    .insert("currentModeId".into(), json!(mode));
+            }
             Self::Selected(id, model) if Some(id) == session_id => {
                 catalog.current_model = normalize_opt(Some(model))
             }
@@ -814,6 +854,18 @@ fn sort_acp_reasoning_options(options: &mut [RuntimeModelOption]) {
     }
 }
 
+fn is_reasoning_config(id: &str, category: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    ["reasoning", "thought", "thinking", "effort"]
+        .iter()
+        .any(|part| id.contains(part))
+        || id == "variant"
+        || matches!(
+            category,
+            "reasoning" | "thought" | "thought_level" | "variant"
+        )
+}
+
 fn extract_acp_reasoning(value: &Value) -> (Vec<RuntimeModelOption>, Option<String>) {
     let Some(config_options) = value.get("configOptions").and_then(|v| v.as_array()) else {
         return (Vec::new(), None);
@@ -833,14 +885,7 @@ fn extract_acp_reasoning(value: &Value) -> (Vec<RuntimeModelOption>, Option<Stri
             .get("category")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let is_reasoning = id_l.contains("reasoning")
-            || id_l.contains("thought")
-            || id_l.contains("thinking")
-            || id_l.contains("effort")
-            || category == "reasoning"
-            || category == "thought"
-            || category == "thought_level";
-        if !is_reasoning {
+        if !is_reasoning_config(&id_l, category) {
             continue;
         }
         let mut out = Vec::new();
@@ -1846,15 +1891,52 @@ fn acp_is_terminal_success(status: &str) -> bool {
 fn acp_is_terminal_failure(status: &str) -> bool {
     matches!(
         status,
-        "failed" | "failure" | "error" | "cancelled" | "canceled"
+        "failed" | "failure" | "error" | "cancelled" | "canceled" | "aborted" | "interrupted"
     )
 }
 
 pub(crate) fn acp_raw_exit_code(update: &serde_json::Map<String, Value>) -> Option<i64> {
     let raw = update.get("rawOutput")?;
-    raw.get("exit_code")
-        .or_else(|| raw.get("exitCode"))
-        .and_then(Value::as_i64)
+    let metadata = &raw["metadata"];
+    let codes = [
+        &raw["exit_code"],
+        &raw["exitCode"],
+        &raw["exit"],
+        &metadata["exit"],
+        &metadata["exitCode"],
+    ];
+    let running = matches!(
+        acp_update_status(update).as_deref(),
+        Some("pending" | "in_progress" | "running")
+    );
+    codes
+        .iter()
+        .filter_map(|code| code.as_i64())
+        .find(|code| *code != 0)
+        .or_else(|| (!running && codes.iter().any(|code| code.as_i64() == Some(0))).then_some(0))
+}
+
+pub(crate) fn acp_update_is_terminal(update: &serde_json::Map<String, Value>) -> bool {
+    acp_update_status(update)
+        .as_deref()
+        .is_some_and(|status| acp_is_terminal_success(status) || acp_is_terminal_failure(status))
+}
+
+fn acp_result_interrupted(update: &serde_json::Map<String, Value>, content: Option<&str>) -> bool {
+    update
+        .get("rawOutput")
+        .is_some_and(|raw| raw["metadata"]["interrupted"] == true)
+        || content.is_some_and(|text| {
+            text.lines().any(|line| {
+                matches!(
+                    line.trim()
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "tool execution aborted" | "task cancelled" | "task canceled"
+                )
+            })
+        })
 }
 
 pub(crate) fn acp_has_nonzero_exit(update: &serde_json::Map<String, Value>) -> bool {
@@ -1892,7 +1974,10 @@ fn strip_ansi_escapes(text: &str) -> String {
                 }
                 continue;
             }
-            i = (i + 2).min(bytes.len());
+            i += 1;
+            if bytes.get(i).is_some_and(|byte| byte.is_ascii()) {
+                i += 1;
+            }
             continue;
         }
         let ch = text[i..].chars().next().unwrap();
@@ -1959,23 +2044,54 @@ pub(crate) fn acp_result_content(
             }
         }
     }
-    update
-        .get("content")
-        .or_else(|| update.get("output"))
-        .or_else(|| update.get("result"))
+    ["content", "output", "result"]
+        .into_iter()
+        .filter_map(|key| update.get(key))
         .map(|value| flatten_acp_tool_blocks(value, terminals))
-        .filter(|text| !text.is_empty())
-        .or_else(|| {
-            let raw = update.get("rawOutput")?;
-            ["output", "combinedOutput", "combined_output", "text"]
-                .into_iter()
-                .filter_map(|key| raw.get(key).and_then(Value::as_str))
-                .find(|text| !text.is_empty())
-                .map(str::to_owned)
-        })
+        .find(|text| !text.is_empty())
+        .or_else(|| acp_raw_output_text(update.get("rawOutput")?, terminals, 0))
         .map(sanitize_acp_terminal_output)
         .filter(|text| !text.is_empty())
         .map(explain_acp_agent_policy_error)
+}
+
+fn acp_raw_output_text(
+    raw: &Value,
+    terminals: Option<&AcpTerminalHost>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    let text = flatten_acp_tool_blocks(raw, terminals);
+    if !text.trim().is_empty() {
+        return Some(text);
+    }
+    for key in [
+        "output",
+        "combinedOutput",
+        "combined_output",
+        "text",
+        "content",
+        "Content",
+        "output_for_prompt",
+        "Result",
+        "result",
+    ] {
+        if let Some(text) = raw
+            .get(key)
+            .and_then(|value| acp_raw_output_text(value, terminals, depth + 1))
+        {
+            return Some(text);
+        }
+    }
+    let streams: Vec<_> = ["stdout", "stderr"]
+        .iter()
+        .filter_map(|key| raw.get(*key))
+        .map(|value| flatten_acp_tool_blocks(value, terminals))
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    (!streams.is_empty()).then(|| streams.join("\n"))
 }
 
 fn flatten_acp_tool_blocks(content: &Value, terminals: Option<&AcpTerminalHost>) -> String {
@@ -2007,7 +2123,20 @@ fn acp_tool_block_text(block: &Value, terminals: Option<&AcpTerminalHost>) -> Op
         }
         "content" => block
             .get("content")
-            .and_then(|inner| acp_tool_block_text(inner, terminals)),
+            .map(|inner| flatten_acp_tool_blocks(inner, terminals)),
+        "resource" | "resource_link" | "resourceLink" => {
+            let resource = block.get("resource").unwrap_or(block);
+            if let Some(text) = resource["text"].as_str().filter(|text| !text.is_empty()) {
+                return Some(text.to_owned());
+            }
+            let uri = resource["uri"].as_str()?;
+            let mime = resource["mimeType"].as_str().unwrap_or("unknown MIME");
+            Some(format!("[ACP resource ({mime}): {uri}]"))
+        }
+        kind @ ("image" | "audio") => {
+            let mime = block["mimeType"].as_str().unwrap_or("unknown MIME");
+            Some(format!("[ACP {kind} ({mime})]"))
+        }
         "diff" => None,
         _ => block
             .get("text")
@@ -2095,6 +2224,10 @@ fn apply_acp_session_update_ex(
                             .or_else(|| output.get("model"))
                     })
                     .is_some()
+                || update
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "diff"))
                 || acp_raw_exit_code(update).is_some()
                 || ["title", "toolName", "name"].iter().any(|key| {
                     update
@@ -2111,23 +2244,51 @@ fn apply_acp_session_update_ex(
             }
             let status = acp_update_status(update);
             let terminal_success = status.as_deref().is_some_and(acp_is_terminal_success);
+            let content = acp_result_content(update, terminals);
+            let interrupted = acp_result_interrupted(update, content.as_deref());
+            let still_running = matches!(
+                status.as_deref(),
+                Some("pending" | "in_progress" | "running")
+            );
             let is_error = status.as_deref().is_some_and(acp_is_terminal_failure)
+                || (!still_running && interrupted)
                 || (terminal_success && acp_has_nonzero_exit(update));
             if is_error || terminal_success {
                 sink(UnifiedAgentEvent::ToolResult {
                     tool_use_id: id,
-                    content: acp_result_content(update, terminals)
-                        .unwrap_or_else(|| acp_tool_name(update)),
-                    structured_content: None,
+                    content: content.unwrap_or_else(|| {
+                        if interrupted {
+                            "Tool execution aborted".into()
+                        } else {
+                            acp_tool_name(update)
+                        }
+                    }),
+                    structured_content: interrupted.then(|| json!({"interrupted": true})),
                     is_error,
                 });
             } else if session_update == "tool_call_update" {
-                if let Some(output) = acp_result_content(update, terminals) {
+                if let Some(output) = content {
                     sink(UnifiedAgentEvent::ToolPartialOutput {
                         tool_use_id: id,
                         output,
                     });
                 }
+            }
+            true
+        }
+        "notice" | "compaction_update" => {
+            let note = ["message", "text", "title", "content"]
+                .iter()
+                .filter_map(|key| update.get(*key))
+                .find_map(|value| value.as_str().or_else(|| value["text"].as_str()))
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            if let Some(note) = note.or_else(|| {
+                (session_update == "compaction_update").then_some("CLI 正在更新上下文压缩状态。")
+            }) {
+                sink(UnifiedAgentEvent::StatusNote {
+                    text: note.to_owned(),
+                });
             }
             true
         }
@@ -2554,6 +2715,7 @@ fn acp_apply_session_update_ex(
         "plan_removed" => sink(UnifiedAgentEvent::TodoWrite {
             todos: json!({ "todos": [] }),
         }),
+        "available_commands_update" | "config_option_update" | "current_mode_update" => {}
         "usage_update" => {
             // **必须在 `_` 分支之前单独匹配**：usage 通知不是消息边界。若落进 `_`，
             // `apply_acp_session_update` 返回 true 会触发 text/thought 的 `on_boundary()`，
@@ -2671,7 +2833,8 @@ pub struct AcpSession {
     next_id: u64,
     /// Ring-buffered stderr tail (N1): drained for the process lifetime, joined on close / error
     /// so a silent handshake/turn failure surfaces the CLI's stderr.
-    stderr_tail: tokio::task::JoinHandle<String>,
+    stderr_tail: Option<tokio::task::JoinHandle<String>>,
+    live_stderr: std::sync::Arc<parking_lot::Mutex<String>>,
     /// The `configOptions` id for the model selector, if this agent exposes one (used by
     /// `session/set_config_option`); `None` → fall back to `session/set_model`.
     model_config_id: Option<String>,
@@ -2731,18 +2894,9 @@ fn find_config_ids(result: &Value) -> (Option<String>, Option<String>) {
                 .get("category")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let id_l = id.to_lowercase();
             if model_id.is_none() && (id == "model" || category == "model") {
                 model_id = Some(id.to_string());
-            } else if reasoning_id.is_none()
-                && (id_l.contains("reasoning")
-                    || id_l.contains("thought")
-                    || id_l.contains("thinking")
-                    || id_l.contains("effort")
-                    || category == "reasoning"
-                    || category == "thought"
-                    || category == "thought_level")
-            {
+            } else if reasoning_id.is_none() && is_reasoning_config(id, category) {
                 let choices: Vec<RuntimeModelOption> = flatten_config_select_options(raw)
                     .into_iter()
                     .filter_map(|entry| {
@@ -2893,10 +3047,49 @@ fn refresh_acp_mode_state(state: &mut Value, response: &Value, applied_mode: Opt
     if let Some(modes) = response.get("modes") {
         state["modes"] = modes.clone();
     } else if let Some(mode) = applied_mode {
-        if let Some(modes) = state.get_mut("modes").and_then(Value::as_object_mut) {
-            modes.insert("currentModeId".to_string(), json!(mode));
+        if !state["modes"].is_object() {
+            state["modes"] = json!({});
         }
+        state["modes"]["currentModeId"] = json!(mode);
     }
+}
+
+fn apply_acp_live_config(
+    state: &mut Value,
+    catalog: &mut AcpModelCatalog,
+    response: &Value,
+    applied_mode: Option<&str>,
+) -> bool {
+    let updates = Value::Object(std::mem::take(&mut catalog.live_config));
+    refresh_acp_mode_state(state, &updates, None);
+    let notified_mode = updates["currentModeId"].as_str();
+    refresh_acp_mode_state(state, &Value::Null, notified_mode);
+    refresh_acp_mode_state(state, response, None);
+    // A notification or reply takes precedence over our requested mode.
+    if notified_mode.is_none()
+        && acp_current_mode(&updates).is_none()
+        && acp_current_mode(response).is_none()
+    {
+        refresh_acp_mode_state(state, &Value::Null, applied_mode);
+    }
+    updates.get("configOptions").is_some() || response.get("configOptions").is_some()
+}
+
+fn config_accepts_value(state: &Value, config_id: &str, value: &str) -> bool {
+    state["configOptions"]
+        .as_array()
+        .and_then(|options| options.iter().find(|option| option["id"] == config_id))
+        .is_some_and(|option| {
+            flatten_config_select_options(option)
+                .into_iter()
+                .any(|entry| {
+                    entry
+                        .get("value")
+                        .or_else(|| entry.get("id"))
+                        .and_then(Value::as_str)
+                        == Some(value)
+                })
+        })
 }
 
 fn desired_acp_session_mode<'a>(agent_id: &str, mode: Option<&'a str>) -> Option<&'a str> {
@@ -3043,8 +3236,11 @@ impl AcpSession {
                 .kill_on_drop(true),
         )
         .map_err(|e| format!("spawn: {e}"))?;
-        // N1: drain stderr for the process lifetime.
-        let stderr_tail = crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take());
+        let live_stderr = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
+        let stderr_tail = crate::external_agents::spawn::spawn_live_stderr_tail(
+            child.stderr.take(),
+            live_stderr.clone(),
+        );
         let mut stdin = match child.stdin.take() {
             Some(s) => s,
             None => {
@@ -3240,13 +3436,12 @@ impl AcpSession {
             if let Some(host) = &mut terminals {
                 host.set_session_id(session_id.clone());
             }
-            let mut mode_state = result.clone();
+            let mut mode_state = json!({});
+            apply_acp_live_config(&mut mode_state, &mut model_catalog, &result, None);
             let mut current_mode = acp_current_mode(&mode_state);
             let mut advertised_model_reasoning =
                 normalize_opt(extract_acp_current(&result).1.as_deref());
-            let (mut model_config_id, mut reasoning_config_id) = find_config_ids(&result);
-            let (mut current_reasoning, mut reasoning_supports_default) =
-                acp_reasoning_state(&result);
+            let (model_config_id, _) = find_config_ids(&mode_state);
 
             // Optional model selection (set_config_option / set_model), mirroring run_acp_session.
             let default_model = model_catalog.current_model.clone();
@@ -3267,15 +3462,8 @@ impl AcpSession {
                 )
                 .await?
                 .into_result()?;
-                if selected.get("configOptions").is_some() || selected.get("modes").is_some() {
-                    refresh_acp_mode_state(&mut mode_state, &selected, None);
-                    current_mode = acp_current_mode(&mode_state).or(current_mode);
-                }
-                if selected.get("configOptions").is_some() {
-                    (model_config_id, reasoning_config_id) = find_config_ids(&selected);
-                    (current_reasoning, reasoning_supports_default) =
-                        acp_reasoning_state(&selected);
-                }
+                apply_acp_live_config(&mut mode_state, &mut model_catalog, &selected, None);
+                current_mode = acp_current_mode(&mode_state).or(current_mode);
                 if selected.get("models").is_some() {
                     advertised_model_reasoning =
                         normalize_opt(extract_acp_current(&selected).1.as_deref());
@@ -3312,17 +3500,19 @@ impl AcpSession {
                 .await?;
                 if required_mode || opencode {
                     let applied = selected.into_result()?;
-                    refresh_acp_mode_state(&mut mode_state, &applied, mode);
-                    current_mode = mode.map(str::to_string);
+                    apply_acp_live_config(&mut mode_state, &mut model_catalog, &applied, mode);
+                    current_mode = acp_current_mode(&mode_state).or_else(|| mode.map(str::to_string));
                 } else if let Ok(applied) = selected.into_result() {
-                    refresh_acp_mode_state(&mut mode_state, &applied, mode);
-                    current_mode = mode.map(str::to_string);
+                    apply_acp_live_config(&mut mode_state, &mut model_catalog, &applied, mode);
+                    current_mode = acp_current_mode(&mode_state).or_else(|| mode.map(str::to_string));
                 }
                 next_id += 1;
             } else if already_in_mode {
                 current_mode = mode.map(str::to_string);
             }
 
+            let (model_config_id, reasoning_config_id) = find_config_ids(&mode_state);
+            let (current_reasoning, reasoning_supports_default) = acp_reasoning_state(&mode_state);
             Ok::<_, String>((
                 session_id,
                 init_result
@@ -3330,6 +3520,8 @@ impl AcpSession {
                     .and_then(Value::as_str)
                     == Some("Kimi Code CLI"),
                 antigravity && antigravity_supports_prompt_steer(&init_result),
+                agent_id == "hermes" || init_result.pointer("/agentInfo/name").and_then(Value::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("hermes-agent")),
                 supports_load || supports_resume,
                 next_id,
                 model_config_id,
@@ -3352,6 +3544,7 @@ impl AcpSession {
                 session_id,
                 trailing_usage_update,
                 antigravity_prompt_steer,
+                hermes_wake,
                 supports_load,
                 next_id,
                 model_config_id,
@@ -3393,6 +3586,8 @@ impl AcpSession {
                         } else {
                             AcpPromptTail::AntigravityWake
                         }
+                    } else if hermes_wake {
+                        AcpPromptTail::HermesWake
                     } else if trailing_usage_update {
                         AcpPromptTail::KimiUsage
                     } else {
@@ -3404,7 +3599,8 @@ impl AcpSession {
                     _opencode_mcp_config: opencode_mcp_config,
                     supports_load,
                     next_id,
-                    stderr_tail,
+                    stderr_tail: Some(stderr_tail),
+                    live_stderr,
                     model_config_id,
                     reasoning_config_id,
                     reasoning_supports_default,
@@ -3495,184 +3691,235 @@ impl AcpSession {
         turn_cancelled: Option<&tokio_util::sync::CancellationToken>,
         delivery: &TurnDelivery,
     ) -> Result<(), String> {
-        if let Some(host) = &mut self.terminals {
-            host.set_extra_roots(extra_writable_roots);
-        }
-        // Apply mid-session config changes before sending the prompt (N3).
-        let desired_model = normalize_opt(model).or_else(|| self.default_model.clone());
-        if desired_model != self.current_model {
-            if let Some(chosen) = desired_model.as_deref() {
-                let id = self.next_id;
-                self.next_id += 1;
-                let (method, params) =
-                    model_set_rpc(&self.session_id, self.model_config_id.as_deref(), chosen);
-                write_rpc(&mut self.stdin, id, method, params).await?;
-                let selected = acp_read_until_id(
-                    &mut self.reader,
-                    &mut self.stdin,
-                    self.terminals.as_mut(),
-                    self.model_catalog
-                        .handshake(Some(&self.session_id), Some(chosen)),
-                    id,
-                    Duration::from_secs(10),
-                )
-                .await?
-                .into_result()?;
-                if selected.get("configOptions").is_some() || selected.get("modes").is_some() {
-                    refresh_acp_mode_state(&mut self.mode_state, &selected, None);
-                    self.current_mode =
-                        acp_current_mode(&self.mode_state).or(self.current_mode.take());
-                }
-                if selected.get("configOptions").is_some() {
-                    (self.model_config_id, self.reasoning_config_id) = find_config_ids(&selected);
-                    (self.current_reasoning, self.reasoning_supports_default) =
-                        acp_reasoning_state(&selected);
-                    self.default_reasoning = self.current_reasoning.clone();
-                }
+        self.live_stderr.lock().clear();
+        let result = async {
+            if let Some(host) = &mut self.terminals {
+                host.set_extra_roots(extra_writable_roots);
             }
-            self.current_model = desired_model;
-        }
+            self.sync_live_config(&Value::Null, None);
+            // Apply mid-session config changes before sending the prompt (N3).
+            let desired_model = normalize_opt(model).or_else(|| self.default_model.clone());
+            if desired_model != self.current_model {
+                if let Some(chosen) = desired_model.as_deref() {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    let (method, params) =
+                        model_set_rpc(&self.session_id, self.model_config_id.as_deref(), chosen);
+                    write_rpc(&mut self.stdin, id, method, params).await?;
+                    let selected = acp_read_until_id(
+                        &mut self.reader,
+                        &mut self.stdin,
+                        self.terminals.as_mut(),
+                        self.model_catalog
+                            .handshake(Some(&self.session_id), Some(chosen)),
+                        id,
+                        Duration::from_secs(10),
+                    )
+                    .await?
+                    .into_result()?;
+                    if self.sync_live_config(&selected, None) {
+                        self.default_reasoning = self.current_reasoning.clone();
+                    }
+                }
+                self.current_model = desired_model;
+            }
 
-        if let Some(desired_mode) = desired_acp_session_mode(&self.agent_id, mode) {
-            if self.current_mode.as_deref() != Some(desired_mode) {
-                match mode_set_rpc(&self.session_id, &self.mode_state, Some(desired_mode)) {
-                    Ok(Some((method, params))) => {
-                        let id = self.next_id;
-                        self.next_id += 1;
-                        if write_rpc(&mut self.stdin, id, method, params)
+            if let Some(desired_mode) = desired_acp_session_mode(&self.agent_id, mode) {
+                if self.current_mode.as_deref() != Some(desired_mode) {
+                    match mode_set_rpc(&self.session_id, &self.mode_state, Some(desired_mode)) {
+                        Ok(Some((method, params))) => {
+                            let id = self.next_id;
+                            self.next_id += 1;
+                            if write_rpc(&mut self.stdin, id, method, params)
+                                .await
+                                .is_err()
+                            {
+                                return Err(NEEDS_RECONNECT.to_string());
+                            }
+                            let selected = acp_read_until_id(
+                                &mut self.reader,
+                                &mut self.stdin,
+                                self.terminals.as_mut(),
+                                self.model_catalog.handshake(Some(&self.session_id), None),
+                                id,
+                                Duration::from_secs(10),
+                            )
                             .await
-                            .is_err()
-                        {
-                            return Err(NEEDS_RECONNECT.to_string());
+                            .and_then(AcpHandshakeReply::into_result)
+                            .map_err(|_| NEEDS_RECONNECT.to_string())?;
+                            self.sync_live_config(&selected, Some(desired_mode));
+                            self.current_mode = acp_current_mode(&self.mode_state)
+                                .or_else(|| Some(desired_mode.to_string()));
                         }
-                        let selected = acp_read_until_id(
-                            &mut self.reader,
-                            &mut self.stdin,
-                            self.terminals.as_mut(),
-                            self.model_catalog.handshake(Some(&self.session_id), None),
-                            id,
-                            Duration::from_secs(10),
-                        )
-                        .await
-                        .and_then(AcpHandshakeReply::into_result)
-                        .map_err(|_| NEEDS_RECONNECT.to_string())?;
-                        refresh_acp_mode_state(&mut self.mode_state, &selected, Some(desired_mode));
-                        self.current_mode = Some(desired_mode.to_string());
+                        Ok(None) => {
+                            self.current_mode = Some(desired_mode.to_string());
+                        }
+                        Err(_) => return Err(NEEDS_RECONNECT.to_string()),
                     }
-                    Ok(None) => {
-                        self.current_mode = Some(desired_mode.to_string());
-                    }
-                    Err(_) => return Err(NEEDS_RECONNECT.to_string()),
                 }
             }
-        }
 
-        let desired_reasoning = normalize_opt(reasoning);
-        match reasoning_action(
-            &self.current_reasoning,
-            &desired_reasoning,
-            &self.reasoning_config_id,
-            self.reasoning_supports_default,
-            &self.default_reasoning,
-            self.reasoning_via_config_only,
-        ) {
-            ReasoningAction::NoChange => {}
-            ReasoningAction::SetConfig { config_id, value } => {
-                let id = self.next_id;
-                self.next_id += 1;
-                write_rpc(
+            let desired_reasoning = normalize_opt(reasoning);
+            match reasoning_action(
+                &self.current_reasoning,
+                &desired_reasoning,
+                &self.reasoning_config_id,
+                self.reasoning_supports_default,
+                &self.default_reasoning,
+                self.reasoning_via_config_only,
+            ) {
+                ReasoningAction::NoChange => {}
+                ReasoningAction::SetConfig { config_id, value }
+                    if config_accepts_value(&self.mode_state, &config_id, &value) =>
+                {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    write_rpc(
                     &mut self.stdin,
                     id,
                     "session/set_config_option",
                     json!({ "sessionId": self.session_id, "configId": config_id, "value": value }),
                 )
                 .await?;
-                acp_read_until_id(
-                    &mut self.reader,
-                    &mut self.stdin,
-                    self.terminals.as_mut(),
-                    self.model_catalog.handshake(Some(&self.session_id), None),
-                    id,
-                    Duration::from_secs(10),
-                )
-                .await?
-                .into_result()?;
-                self.current_reasoning = if value.eq_ignore_ascii_case("default") {
-                    None
-                } else {
-                    Some(value)
-                };
+                    let selected = acp_read_until_id(
+                        &mut self.reader,
+                        &mut self.stdin,
+                        self.terminals.as_mut(),
+                        self.model_catalog.handshake(Some(&self.session_id), None),
+                        id,
+                        Duration::from_secs(10),
+                    )
+                    .await?
+                    .into_result()?;
+                    self.current_reasoning = if value.eq_ignore_ascii_case("default") {
+                        None
+                    } else {
+                        Some(value)
+                    };
+                    self.sync_live_config(&selected, None);
+                }
+                ReasoningAction::SetConfig { .. } => {}
+                // Reasoning is a launch flag (grok) — only a relaunch with new args applies it.
+                ReasoningAction::Reconnect => return Err(NEEDS_RECONNECT.to_string()),
             }
-            // Reasoning is a launch flag (grok) — only a relaunch with new args applies it.
-            ReasoningAction::Reconnect => return Err(NEEDS_RECONNECT.to_string()),
-        }
 
-        if turn_cancelled.is_some_and(|token| token.is_cancelled()) {
-            return Err("cancelled".into());
-        }
-        let advertised_compact = if prompt.trim().eq_ignore_ascii_case("/compact")
-            && crate::external_agents::registry::get_agent_def(&self.agent_id)
-                .is_some_and(crate::external_agents::compact::requires_advertised_compact)
-        {
-            Some(
-                acp_wait_for_advertised_compact(
-                    &mut self.reader,
-                    &mut self.stdin,
-                    self.terminals.as_mut(),
-                    &mut self.model_catalog,
-                    &self.session_id,
-                    turn_cancelled,
+            if turn_cancelled.is_some_and(|token| token.is_cancelled()) {
+                return Err("cancelled".into());
+            }
+            let advertised_compact = if prompt.trim().eq_ignore_ascii_case("/compact")
+                && crate::external_agents::registry::get_agent_def(&self.agent_id)
+                    .is_some_and(crate::external_agents::compact::requires_advertised_compact)
+            {
+                Some(
+                    acp_wait_for_advertised_compact(
+                        &mut self.reader,
+                        &mut self.stdin,
+                        self.terminals.as_mut(),
+                        &mut self.model_catalog,
+                        &self.session_id,
+                        turn_cancelled,
+                    )
+                    .await?,
                 )
-                .await?,
-            )
-        } else {
-            None
-        };
-        let prompt = advertised_compact.as_deref().unwrap_or(prompt);
-        let effective_prompt = match self.pending_fallback_instructions.take() {
-            Some(instructions) => std::borrow::Cow::Owned(
-                crate::external_agents::prompt::prepend_fallback_instructions(
-                    &instructions,
-                    prompt,
+            } else {
+                None
+            };
+            let prompt = advertised_compact.as_deref().unwrap_or(prompt);
+            let effective_prompt = match self.pending_fallback_instructions.take() {
+                Some(instructions) => std::borrow::Cow::Owned(
+                    crate::external_agents::prompt::prepend_fallback_instructions(
+                        &instructions,
+                        prompt,
+                    ),
                 ),
-            ),
-            None => std::borrow::Cow::Borrowed(prompt),
-        };
-        let outcome_watcher = self
-            .prompt_tail
-            .is_antigravity()
-            .then(|| AntigravityOutcomeWatcher::start(&self.session_id));
-        let prompt_id = self.next_id;
-        self.next_id += 1;
-        let params = json!({
-            "sessionId": self.session_id,
-            "prompt": acp_prompt_blocks(&effective_prompt, images),
-        });
-        delivery.mark_possibly_sent();
-        write_rpc(&mut self.stdin, prompt_id, "session/prompt", params).await?;
+                None => std::borrow::Cow::Borrowed(prompt),
+            };
+            let outcome_watcher = self
+                .prompt_tail
+                .is_antigravity()
+                .then(|| AntigravityOutcomeWatcher::start(&self.session_id));
+            let prompt_id = self.next_id;
+            self.next_id += 1;
+            let params = json!({
+                "sessionId": self.session_id,
+                "prompt": acp_prompt_blocks(&effective_prompt, images),
+            });
+            delivery.mark_possibly_sent();
+            write_rpc(&mut self.stdin, prompt_id, "session/prompt", params).await?;
 
-        let result = acp_read_prompt_with_steer(
-            &mut self.reader,
-            &mut self.stdin,
-            self.terminals.as_mut(),
-            prompt_id,
-            &mut self.next_id,
-            &self.session_id,
-            self.prompt_tail,
-            self.permission_fallback,
-            &self.kivio_tools,
-            &mut self.model_catalog,
-            self.grok_subagents.as_mut(),
-            outcome_watcher,
-            events,
-            control,
-            approvals.as_mut(),
-        )
-        .await;
-        if let Some(subagents) = &mut self.grok_subagents {
-            subagents.end_turn();
+            let result = acp_read_prompt_with_steer(
+                &mut self.reader,
+                &mut self.stdin,
+                self.terminals.as_mut(),
+                prompt_id,
+                &mut self.next_id,
+                &self.session_id,
+                self.prompt_tail,
+                self.permission_fallback,
+                &self.kivio_tools,
+                &mut self.model_catalog,
+                self.grok_subagents.as_mut(),
+                outcome_watcher,
+                events,
+                control,
+                approvals.as_mut(),
+            )
+            .await;
+            if let Some(subagents) = &mut self.grok_subagents {
+                subagents.end_turn();
+            }
+            result
         }
-        result
+        .await;
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error == "ACP session exited mid-turn")
+        {
+            // Stdout and stderr are drained by separate tasks. Give a closing pipe a
+            // bounded opportunity to deliver the last diagnostic.
+            if let Some(mut drain) = self.stderr_tail.take() {
+                if timeout(Duration::from_millis(100), &mut drain)
+                    .await
+                    .is_err()
+                {
+                    self.stderr_tail = Some(drain);
+                }
+            }
+        }
+        result.map_err(|err| {
+            if matches!(
+                err.as_str(),
+                "cancelled"
+                    | "closed"
+                    | NEEDS_RECONNECT
+                    | crate::external_agents::session::live::CANCELLED_SESSION_LOST
+            ) || super::super::errors::command_rejection(&err, &self.agent_id).is_some()
+            {
+                err
+            } else {
+                fold_stderr(err, &self.live_stderr.lock())
+            }
+        })
+    }
+
+    fn sync_live_config(&mut self, response: &Value, applied_mode: Option<&str>) -> bool {
+        let options_changed = apply_acp_live_config(
+            &mut self.mode_state,
+            &mut self.model_catalog,
+            response,
+            applied_mode,
+        );
+        if options_changed {
+            (self.model_config_id, self.reasoning_config_id) = find_config_ids(&self.mode_state);
+            (self.current_reasoning, self.reasoning_supports_default) =
+                acp_reasoning_state(&self.mode_state);
+            if let Some(model) = extract_acp_current(&self.mode_state).0 {
+                self.current_model = normalize_opt(Some(&model));
+            }
+        }
+        self.current_mode = acp_current_mode(&self.mode_state).or_else(|| self.current_mode.take());
+        options_changed
     }
 
     pub(crate) fn set_late_subagent_sink(&mut self, sink: LateSubagentSink) {
@@ -3690,7 +3937,11 @@ impl AcpSession {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
         // Child is dead → its stderr hit EOF → the drain task finishes; join it so the task ends.
-        let _ = self.stderr_tail.await;
+        if let Some(mut drain) = self.stderr_tail.take() {
+            if timeout(Duration::from_secs(2), &mut drain).await.is_err() {
+                drain.abort();
+            }
+        }
     }
 }
 
@@ -3698,6 +3949,7 @@ impl AcpSession {
 enum AcpPromptTail {
     None,
     KimiUsage,
+    HermesWake,
     AntigravityWake,
     AntigravityWakeSteer,
 }
@@ -3773,6 +4025,7 @@ async fn drain_cancelled_acp_prompt(
 
 #[derive(Default)]
 struct AntigravityWake {
+    hermes: bool,
     timers: HashMap<String, (tokio::time::Instant, Option<Duration>)>,
     commands: HashMap<String, tokio::time::Instant>,
     settle_at: Option<tokio::time::Instant>,
@@ -3942,15 +4195,17 @@ impl AntigravityWake {
                 let status = acp_update_status(update);
                 let terminal_success = status.as_deref().is_some_and(acp_is_terminal_success);
                 let failed = status.as_deref().is_some_and(acp_is_terminal_failure)
-                    || (terminal_success && acp_has_nonzero_exit(update));
+                    || (terminal_success
+                        && (acp_has_nonzero_exit(update) || acp_result_interrupted(update, None)));
                 if failed || terminal_success {
                     cancelled_timer = self.timers.remove(&id).is_some() && failed;
                     self.commands.remove(&id);
-                } else if (self.timers.contains_key(&id)
-                    || matches!(
-                        acp_tool_name(update).as_str(),
-                        "Run schedule" | "Running schedule"
-                    ))
+                } else if !self.hermes
+                    && (self.timers.contains_key(&id)
+                        || matches!(
+                            acp_tool_name(update).as_str(),
+                            "Run schedule" | "Running schedule"
+                        ))
                     && matches!(status.as_deref(), Some("in_progress" | "running") | None)
                 {
                     let (_, duration) = self.timers.entry(id).or_insert((now, None));
@@ -3984,6 +4239,14 @@ impl AntigravityWake {
         if self.settle_at.is_some() {
             let quiet_limit = match kind {
                 Some("tool_call_update") if cancelled_timer => ANTIGRAVITY_WAKE_SETTLE,
+                Some(
+                    "tool_call"
+                    | "tool_call_update"
+                    | "agent_message_chunk"
+                    | "agent_thought_chunk",
+                ) if self.hermes && self.timers.is_empty() && self.commands.is_empty() => {
+                    ANTIGRAVITY_WAKE_SETTLE
+                }
                 Some("usage_update") if self.timers.is_empty() && self.commands.is_empty() => {
                     ANTIGRAVITY_WAKE_SETTLE
                 }
@@ -4106,7 +4369,12 @@ async fn acp_read_prompt_with_steer(
     let mut hermes_questions = matches!(permission_fallback, Some(PermissionFallback::Hermes))
         .then(hermes_questions::PendingClarifications::default);
     let mut usage_deadline = None;
-    let mut scheduled_wake = antigravity.then(AntigravityWake::default);
+    let mut scheduled_wake =
+        (antigravity || prompt_tail == AcpPromptTail::HermesWake).then(|| AntigravityWake {
+            hermes: prompt_tail == AcpPromptTail::HermesWake,
+            ..Default::default()
+        });
+    let restart_on_cancel = model_catalog.grok || grok_subagents.is_some();
     let mut active_prompt_id = prompt_id;
     let mut active_prompt_settled = false;
     let mut retired_prompt_ids: HashSet<u64> = HashSet::new();
@@ -4115,7 +4383,8 @@ async fn acp_read_prompt_with_steer(
             match control.try_recv() {
                 Ok(SessionCommand::Cancel) => {
                     let _ = write_session_cancel(stdin, session_id).await;
-                    if usage_deadline.is_none()
+                    if !restart_on_cancel
+                        && usage_deadline.is_none()
                         && scheduled_wake
                             .as_ref()
                             .is_none_or(|wake| wake.settle_at.is_none())
@@ -4265,7 +4534,10 @@ async fn acp_read_prompt_with_steer(
                         }
                         match fallback.question_form(&params) {
                             Ok(Some(form)) => Some(form),
-                            Ok(None) if fallback.auto_allow_ordinary() => {
+                            Ok(None)
+                                if fallback.auto_allow_ordinary()
+                                    && acp_permission_security_warning(&params).is_none() =>
+                            {
                                 handle_agent_to_client_request(
                                     stdin,
                                     terminals.as_deref_mut(),
@@ -4302,6 +4574,12 @@ async fn acp_read_prompt_with_steer(
                         )
                         .await
                         {
+                            if err == "cancelled" && restart_on_cancel {
+                                return Err(
+                                    crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                                        .to_owned(),
+                                );
+                            }
                             if err == "cancelled"
                                 && usage_deadline.is_none()
                                 && scheduled_wake
@@ -4380,11 +4658,13 @@ async fn acp_read_prompt_with_steer(
                                     &mut |event| buffer.push(event),
                                 );
                                 if let Some(wake) = &mut scheduled_wake {
-                                    wake.filter_subagent_events(
-                                        update,
-                                        terminals.as_deref(),
-                                        &mut buffer,
-                                    );
+                                    if antigravity {
+                                        wake.filter_subagent_events(
+                                            update,
+                                            terminals.as_deref(),
+                                            &mut buffer,
+                                        );
+                                    }
                                 }
                                 for mut event in buffer {
                                     if let Some(pending) = &mut hermes_questions {
@@ -4438,13 +4718,35 @@ async fn acp_read_prompt_with_steer(
                     let stop_reason = result.get("stopReason").and_then(Value::as_str);
                     let outcome = match stop_reason {
                         Some("cancelled") => Err("cancelled".to_string()),
-                        Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => Ok(()),
+                        Some("end_turn" | "max_tokens" | "max_turn_requests") => Ok(()),
+                        Some("refusal") if update_state.text.current.trim().is_empty() => {
+                            Err(format!(
+                                "{}模型拒绝了本次请求",
+                                super::super::errors::ACP_CONTENT_REFUSED_PREFIX
+                            ))
+                        }
+                        Some("refusal") => Ok(()),
                         _ => {
                             return Err(
                                 "ACP protocol error: invalid session/prompt stopReason".to_string()
                             )
                         }
                     };
+                    let warning = match stop_reason {
+                        Some("max_tokens") => Some("CLI 已达到本轮输出长度上限，回复可能不完整。"),
+                        Some("max_turn_requests") => {
+                            Some("CLI 已达到本轮请求次数上限，任务可能未完成。")
+                        }
+                        Some("refusal") => Some("模型拒绝了本次请求。"),
+                        _ => None,
+                    };
+                    if let Some(text) = warning {
+                        let _ = events
+                            .send(UnifiedAgentEvent::StatusNote {
+                                text: text.to_string(),
+                            })
+                            .await;
+                    }
                     if let Some(mut usage) =
                         usage_from_prompt_result(&result, update_state.context_tokens)
                     {
@@ -4478,6 +4780,15 @@ async fn acp_read_prompt_with_steer(
                     return outcome;
                 }
                 AcpNext::Frame(AcpFrame::Response { .. }) | AcpNext::Idle => {}
+                AcpNext::Eof
+                    if active_prompt_settled
+                        && prompt_tail == AcpPromptTail::HermesWake
+                        && scheduled_wake
+                            .as_ref()
+                            .is_some_and(|wake| wake.commands.is_empty()) =>
+                {
+                    return Ok(())
+                }
                 AcpNext::Eof => return Err("ACP session exited mid-turn".to_string()),
             }
         }
@@ -4498,7 +4809,7 @@ async fn acp_read_prompt_with_steer(
     } else {
         outcome
     };
-    if let Some(wake) = scheduled_wake {
+    if let Some(wake) = scheduled_wake.filter(|_| antigravity) {
         for event in wake.finish_subagents(&outcome) {
             let _ = events.send(event).await;
         }
@@ -4921,7 +5232,7 @@ fn acp_permission_result(params: &Value, approved: bool, always: bool) -> Value 
             .and_then(Value::as_str)
     };
     let option = match (approved, always) {
-        (false, _) => None,
+        (false, _) => pick("reject_once"),
         (true, true) => pick("allow_always").or_else(|| pick("allow_once")),
         (true, false) => pick("allow_once"),
     };
@@ -5062,6 +5373,7 @@ fn is_managed_permission(tool: &Value, tools: &HashSet<String>, calls: &HashSet<
 
 #[derive(Clone, Copy)]
 enum PermissionFallback {
+    Gemini,
     Kimi,
     Hermes,
     Antigravity,
@@ -5070,6 +5382,7 @@ enum PermissionFallback {
 impl PermissionFallback {
     fn for_agent(id: &str) -> Option<Self> {
         match id {
+            "gemini" => Some(Self::Gemini),
             "kimi" => Some(Self::Kimi),
             "hermes" => Some(Self::Hermes),
             "antigravity" => Some(Self::Antigravity),
@@ -5078,11 +5391,12 @@ impl PermissionFallback {
     }
 
     fn auto_allow_ordinary(self) -> bool {
-        matches!(self, Self::Kimi | Self::Hermes)
+        matches!(self, Self::Gemini | Self::Kimi | Self::Hermes)
     }
 
     fn marks_question(self, tool: &Value) -> bool {
         match self {
+            Self::Gemini => false,
             Self::Kimi => tool["title"] == "AskUserQuestion",
             Self::Hermes => tool["toolCallId"]
                 .as_str()
@@ -5096,6 +5410,9 @@ impl PermissionFallback {
     /// Some ACP clients encode a single-choice question as several allow-once options.
     /// An unfamiliar question must never fall through to the ordinary first-allow policy.
     fn question_form(self, params: &Value) -> Result<Option<Value>, ()> {
+        if matches!(self, Self::Gemini) {
+            return Ok(None);
+        }
         let tool = &params["toolCall"];
         let options = params["options"].as_array().ok_or(())?;
         if matches!(self, Self::Antigravity) {
@@ -5149,7 +5466,7 @@ impl PermissionFallback {
         let (prefix, skip) = match self {
             Self::Kimi => ("q0_opt_", "q0_skip"),
             Self::Hermes => ("choice-", "skip"),
-            Self::Antigravity => unreachable!(),
+            Self::Gemini | Self::Antigravity => unreachable!(),
         };
         if !self.marks_question(tool) {
             if options.iter().any(|o| {
@@ -5173,7 +5490,7 @@ impl PermissionFallback {
                 })
             }),
             Self::Hermes => tool.pointer("/rawInput/question").and_then(Value::as_str),
-            Self::Antigravity => unreachable!(),
+            Self::Gemini | Self::Antigravity => unreachable!(),
         }
         .filter(|text| !text.trim().is_empty())
         .ok_or(())?;
@@ -5307,6 +5624,10 @@ async fn handle_cursor_extension(
     } else {
         "cursor/ask_question"
     };
+    let warning = permission
+        .then(|| acp_permission_security_warning(params))
+        .flatten();
+    let requires_manual_approval = warning.is_some();
     let ask = ApprovalAsk {
         interaction_id: interaction_id.clone(),
         tool_call_id,
@@ -5315,7 +5636,7 @@ async fn handle_cursor_extension(
             form
         } else if permission {
             let mut payload = tool.clone();
-            if let Some(warning) = acp_permission_security_warning(params) {
+            if let Some(warning) = warning {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("_kivioApprovalWarning".to_string(), Value::String(warning));
                 }
@@ -5327,7 +5648,7 @@ async fn handle_cursor_extension(
         requires_user_interaction: is_question
             || method == "cursor/ask_question"
             || (method == "elicitation/create" && !approval_form),
-        requires_manual_approval: false,
+        requires_manual_approval,
         permission_suggestions: None,
     };
     if bridge.requests.send(ask).await.is_err() {
@@ -5456,7 +5777,7 @@ pub fn spawn_acp_session_actor(
                 let cmd = tokio::select! {
                     command = rx.recv() => match command { Some(command) => command, None => break },
                     _ = session.child.wait() => break,
-                    frame = acp_next_message(&mut session.reader), if session.grok_subagents.is_some() => {
+                    frame = acp_next_message(&mut session.reader) => {
                         match frame {
                             Ok(AcpNext::Frame(AcpFrame::Notification { method, params })) => {
                                 if let Some(notice) = AcpModelNotice::parse(&method, &params) {
@@ -7093,6 +7414,16 @@ mod tests {
             acp_permission_result(&params, false, true),
             cursor_cancelled_result()
         );
+        let reject = json!({"options":[
+            {"kind":"allow_once","optionId":"yes"},
+            {"kind":"reject_always","optionId":"always-no"},
+            {"kind":"reject_once","optionId":"no"}
+        ]});
+        assert_eq!(
+            acp_permission_result(&reject, false, true)["outcome"]["optionId"],
+            "no"
+        );
+
         let always_only = json!({"options": [{"optionId": "forever", "kind": "allow_always"}]});
         assert_eq!(
             acp_permission_result(&always_only, true, false),
@@ -8323,11 +8654,13 @@ mod tests {
                 UnifiedAgentEvent::ToolUse { id, name, .. },
                 UnifiedAgentEvent::ToolPartialOutput { tool_use_id: id1, output: first },
                 UnifiedAgentEvent::ToolPartialOutput { tool_use_id: id2, output: second },
-                UnifiedAgentEvent::ToolPartialOutput { tool_use_id: id3, output: third }
+                UnifiedAgentEvent::ToolPartialOutput { tool_use_id: id3, output: third },
+                UnifiedAgentEvent::ToolUse { id: diff_id, input: diff_update, .. },
             ] if id == "acp-1" && name == "Bash"
                 && id1 == "acp-1" && first == "first"
                 && id2 == "acp-1" && second == "first\nsecond"
                 && id3 == "acp-1" && third == "first\nsecond\nthird"
+                && diff_id == "acp-1" && diff_update["content"][0]["path"] == "file"
         ));
         let finished = json!({
             "sessionUpdate": "tool_call_update", "toolCallId": "acp-1",

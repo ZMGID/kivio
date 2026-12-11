@@ -43,6 +43,10 @@ import { requestDockPreview } from './dock/dockPreview'
 import { SiteIcon } from './linkSiteIcon'
 import { loadArtifactDataUrl, loadAttachmentDataUrl, loadWorkspaceImagePreview } from './attachmentPreview'
 import { openChatImageViewer } from './imageViewer'
+import {
+  decodeCodexFollowupPrompt,
+  normalizeCodexDirectivesForMarkdown,
+} from './codexMarkdownDirectives'
 import { citationKey, citationMapsEqual, remarkCitations, type CitationKey, type CitationView } from './citations'
 import { citationPopoverPosition, type CitationPopoverPosition } from './citationPopover'
 import { isWebCitation } from './webSearchCitations'
@@ -1338,7 +1342,9 @@ function LinkAnchor({
 function localLinkTarget(href: string) {
   const position = /(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?:[:-]\d+)?)$/i.exec(href)
   let path = position ? href.slice(0, position.index) : href.replace(/(\.(?:md|markdown))#[^/\\]*$/i, '$1')
-  if (/^file:\/\//i.test(path)) {
+  if (/^sandbox:\//i.test(path)) {
+    path = path.slice('sandbox:'.length)
+  } else if (/^file:\/\//i.test(path)) {
     try {
       const url = new URL(path)
       if (url.hostname && url.hostname !== 'localhost') return null
@@ -1836,6 +1842,20 @@ const referencedMarkdownComponents: Components = {
     const context = useContext(MarkdownReferencesContext)
     const url = decodeKivioInternalUrl(typeof href === 'string' ? href : '')
     if (url.startsWith('artifact:')) return <MarkdownArtifactReference url={url} label={codeChildrenToString(children)} image={false} />
+    const followupPrompt = decodeCodexFollowupPrompt(url)
+    if (followupPrompt) {
+      return (
+        <button
+          type="button"
+          onClick={() => context.onSendPrompt?.(followupPrompt)}
+          disabled={!context.onSendPrompt}
+          title={followupPrompt}
+          className="inline-flex items-center gap-1 rounded-full border border-neutral-200 bg-neutral-50 px-2.5 py-0.5 text-[12px] font-medium text-neutral-700 transition-colors hover:border-[var(--accent)]/40 hover:bg-[var(--accent)]/10 hover:text-accent disabled:cursor-default disabled:opacity-70"
+        >
+          {children}
+        </button>
+      )
+    }
     const cite = /^#kb-cite-(\d{1,3}|kb:[a-f0-9]{32}-[1-9]\d?)$/.exec(url)
     if (cite) {
       const hit = context.citations?.get(citationKey(cite[1]))
@@ -2207,7 +2227,9 @@ function ChatMarkdownComponent({
   const effectiveContent = useMemo(
     () => (variant === 'reasoning'
       ? visibleContent
-      : normalizePluginMentionsForMarkdown(normalizeBotMentionsForMarkdown(visibleContent, bots), plugins)),
+      : normalizeCodexDirectivesForMarkdown(
+          normalizePluginMentionsForMarkdown(normalizeBotMentionsForMarkdown(visibleContent, bots), plugins),
+        )),
     [bots, plugins, variant, visibleContent],
   )
   const [documentRoot, setDocumentRoot] = useState<HTMLDivElement | null>(null)

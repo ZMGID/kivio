@@ -625,6 +625,98 @@ test('renders Antigravity native CI commands, background tasks, and truncated lo
   await page.screenshot({ path: testInfo.outputPath('antigravity-native-bg-and-error.png'), animations: 'disabled' })
 })
 
+test('renders multi-CLI Codex/Pi/OpenCode outputs, diffs, and Codex directives cleanly', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 960, height: 640 })
+  await open(page)
+  await page.evaluate(() => {
+    const tools = [
+      {
+        id: 'codex-cmd',
+        name: 'Bash',
+        status: 'error',
+        source: 'external_cli',
+        arguments: JSON.stringify({
+          command: 'cargo test --lib',
+          commandActions: [{ type: 'unknown', command: 'cargo test --lib' }, { type: 'unknown', command: 'echo done' }],
+        }),
+        structured_content: { exitCode: 101 },
+        result_preview: '[Earlier output truncated]\nrunning 4 tests\ntest auth::rejects_expired ... FAILED\nfailures:\n    auth::rejects_expired',
+      },
+      {
+        id: 'pi-edit',
+        name: 'edit',
+        status: 'completed',
+        source: 'external_cli',
+        arguments: JSON.stringify({
+          path: '@src/auth.ts',
+          edits: [{ oldText: 'return true', newText: 'if (!token) return false\nreturn verify(token)' }],
+        }),
+        structured_content: {
+          diff: '--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1,2 @@\n-return true\n+if (!token) return false\n+return verify(token)',
+        },
+        result_preview: 'Edited src/auth.ts',
+      },
+      {
+        id: 'oc-read',
+        name: 'read',
+        status: 'completed',
+        source: 'external_cli',
+        arguments: JSON.stringify({ filePath: '/repo/src/index.ts' }),
+        result_preview: '<path>/repo/src/index.ts</path>\n<type>file</type>\n<content>export const version = "4.0.7"\nexport const ok = true</content>\n(End of file)',
+      },
+    ]
+    const answer = [
+      '请先检查 :codex-file-citation{path="sandbox:/repo/src/auth.ts" line_range_start=12 line_range_end=24} 的校验逻辑。',
+      '',
+      ':codex-followup[重跑鉴权单测]{prompt="重新运行鉴权单元测试"}',
+    ].join('\n')
+    chatTimeline.showConversation({
+      id: 'multi-cli-adapt',
+      messages: [
+        {
+          id: 'multi-cli-answer',
+          role: 'assistant',
+          timestamp: 1,
+          content: answer,
+          tool_calls: tools,
+          segments: [
+            ...tools.map(({ id }, order) => ({ id: `seg-${id}`, kind: 'tool', phase: 'tool_loop', order, tool_call_id: id })),
+            { id: 'answer', kind: 'text', phase: 'answer', order: tools.length, text: answer },
+          ],
+        },
+      ],
+    })
+  })
+  const msg = page.locator('[data-message-id="multi-cli-answer"]')
+  await expect(msg.getByRole('link', { name: /auth\.ts:12-24/ })).toBeVisible()
+  await expect(msg.getByRole('button', { name: '重跑鉴权单测' })).toBeVisible()
+  await expect(msg).not.toContainText(':codex-file-citation')
+  await expect(msg).not.toContainText(':codex-followup')
+
+  await msg.getByRole('button', { name: /^Worked/, expanded: false }).click()
+  const cluster = msg.locator('[data-tool-call-cluster]')
+  const summary = cluster.locator(':scope > button')
+  if (await summary.getAttribute('aria-expanded') === 'false') await summary.click()
+  const activity = cluster.locator('[data-work-scroll]')
+
+  await activity.getByRole('button', { name: /cargo test --lib/ }).click()
+  await expect(activity.getByText('退出码 101')).toBeVisible()
+  await expect(activity.getByText('已省略前段输出')).toBeVisible()
+  await expect(activity.getByText(/test auth::rejects_expired/)).toBeVisible()
+  await expect(activity).not.toContainText('commandActions')
+
+  await activity.getByRole('button', { name: /Edit/ }).click()
+  await expect(activity.getByText('+2').first()).toBeVisible()
+  await expect(activity.getByText('-1').first()).toBeVisible()
+
+  await activity.getByRole('button', { name: /Read/ }).click()
+  await expect(activity.getByText(/export const version/)).toBeVisible()
+  await expect(activity).not.toContainText('<path>')
+  await expect(msg).not.toContainText('@src')
+
+  await page.screenshot({ path: testInfo.outputPath('multi-cli-frontend-adaptation.png'), animations: 'disabled' })
+})
+
 test('shows Antigravity file actions and command targets in saved activity', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 960, height: 480 })
   await open(page)

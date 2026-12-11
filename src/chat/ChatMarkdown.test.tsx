@@ -267,4 +267,30 @@ describe('ChatMarkdown 行内统一对象（Bot、本地文件、命令与技能
       setBotsSnapshotLocal({ bots: [] })
     }
   })
+
+  it('renders Codex file citations, sandbox:/ links, and follow-up chips interactively', () => {
+    const dockPreview = vi.fn()
+    const onSendPrompt = vi.fn()
+    const unsubscribe = onDockPreviewRequest(dockPreview)
+    try {
+      const { getByRole } = render(
+        <ChatMarkdown
+          conversationId="conv_codex"
+          onSendPrompt={onSendPrompt}
+          content={[
+            'Inspect :codex-file-citation{path="sandbox:/repo/src/app.ts" line_range_start=42 line_range_end=50} now.',
+            '',
+            ':codex-followup[Run tests]{prompt="Run cargo test"}',
+          ].join('\n')}
+        />,
+      )
+      fireEvent.click(getByRole('link', { name: /app\.ts:42-50/ }))
+      expect(dockPreview).toHaveBeenCalledWith('/repo/src/app.ts', { line: 42, conversationId: 'conv_codex' })
+
+      fireEvent.click(getByRole('button', { name: 'Run tests' }))
+      expect(onSendPrompt).toHaveBeenCalledWith('Run cargo test')
+    } finally {
+      unsubscribe()
+    }
+  })
 })

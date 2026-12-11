@@ -1273,8 +1273,13 @@ async fn run_external_cli_reply_owned(
                     )
                     .map(|prompt| prompt.full_prompt)
                 });
-                let mut wire_since = (!is_slash && def.usage_fallback == super::types::UsageFallbackStrategy::KimiWireLog)
-                    .then(|| chrono::Utc::now().timestamp_millis());
+                let kimi_wire = def.usage_fallback == super::types::UsageFallbackStrategy::KimiWireLog;
+                let wire_offsets = if kimi_wire {
+                    super::kimi_usage::wire_offsets(cwd.clone()).await
+                } else {
+                    Default::default()
+                };
+                let mut wire_since = (kimi_wire && !is_slash).then(|| chrono::Utc::now().timestamp_millis());
                 let base_reuse_prompt = persistent_turn_prompt(
                     def.stream_format,
                     &composed.full_prompt,
@@ -1349,11 +1354,13 @@ async fn run_external_cli_reply_owned(
                     approval_host.as_ref(),
                 )
                 .await;
-                if let Some(start) = wire_since.filter(|_| result.is_ok() && !cancel_check()) {
-                    if let Some(event) = super::kimi_usage::completed_turn_context(
-                        app.clone(), conversation_id.clone(), cwd.clone(), start,
+                if kimi_wire && result.is_ok() && !cancel_check() {
+                    match super::kimi_usage::completed_turn(
+                        app.clone(), conversation_id.clone(), cwd.clone(), wire_offsets, wire_since,
                     ).await {
-                        if !cancel_check() { emit_event(event, None); }
+                        Ok(Some(event)) if !cancel_check() => emit_event(event, None),
+                        Err(error) if !cancel_check() => return Err(error),
+                        _ => {}
                     }
                 }
                 result
@@ -1406,7 +1413,7 @@ async fn run_external_cli_reply_owned(
         None => None,
     };
     let stderr_output = match stderr_task {
-        Some(task) => task.await.unwrap_or_default(),
+        Some(task) => super::spawn::redact_stderr_secrets(&task.await.unwrap_or_default()),
         None => String::new(),
     };
     // 出口诊断（仅 debug 构建）：定位「生成异常结束」这类 outcome 误判时的第一手数据。
@@ -3564,24 +3571,21 @@ where
     let (done_tx, done_rx) = oneshot::channel::<Result<(), String>>();
     // 审批通道只在宿主接得住时才建。会话侧据此决定 `can_use_tool` 是「问用户」还是走那条
     // fail-closed 的 error 兜底 —— 两种都绝不沉默（沉默 = 那一轮永久挂死）。
-    // Gemini asks through its session-scoped MCP tool. Its native ACP permission policy
-    // remains independent of this extra interactive tool.
-    let (bridge, mut ask_rx, decision_tx) =
-        match approvals.filter(|_| control.gemini_questions.is_none()) {
-            Some(_) => {
-                let (ask_tx, ask_rx) = mpsc::channel(8);
-                let (decision_tx, decision_rx) = mpsc::channel(8);
-                (
-                    Some(ApprovalBridge {
-                        requests: ask_tx,
-                        decisions: decision_rx,
-                    }),
-                    Some(ask_rx),
-                    Some(decision_tx),
-                )
-            }
-            None => (None, None, None),
-        };
+    let (bridge, mut ask_rx, decision_tx) = match approvals {
+        Some(_) => {
+            let (ask_tx, ask_rx) = mpsc::channel(8);
+            let (decision_tx, decision_rx) = mpsc::channel(8);
+            (
+                Some(ApprovalBridge {
+                    requests: ask_tx,
+                    decisions: decision_rx,
+                }),
+                Some(ask_rx),
+                Some(decision_tx),
+            )
+        }
+        None => (None, None, None),
+    };
     let permit = tokio::select! {
         permit = control.reserve() => permit.map_err(|_| "external CLI session ended".to_string())?,
         _ = async {
@@ -4084,12 +4088,16 @@ impl ApprovalHost<'_> {
                 };
             }
         }
+        let can_remember = ask.tool_name != crate::external_agents::session::MCP_TOOL_APPROVAL
+            && !ask.requires_manual_approval
+            && ask.tool_name != "request_permissions";
         // 「完全」档：通道之所以接上只为了上面那两张卡，普通工具原地放行。
         // 少了这一条，选了「全自动放行」的用户会突然开始每个工具都被问一次。
         // 例外是 CLI 标了必须人工确认的安全检查（危险 `rm` 等）：bypass 下 CLI 仍然问，
         // 正是要等一个人，宿主替他点「允许」就把这道保护拆了。
         if !ask.requires_manual_approval
             && !ask.requires_user_interaction
+            && ask.tool_name != "request_permissions"
             && self
                 .auto_allow_tools
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -4112,7 +4120,7 @@ impl ApprovalHost<'_> {
             self.generation,
             &record,
             &ask.interaction_id,
-            ask.tool_name != crate::external_agents::session::MCP_TOOL_APPROVAL,
+            can_remember,
         )
         .await;
         // 「总是允许」也告诉 claude 自己（t3code 同款），否则它在本会话里照样每次都来问，
@@ -5618,6 +5626,21 @@ fn apply_unified_event(
             segment_tracker.reset_reasoning();
             let segment = push_tool_segment(segments, segment_order, &id);
             emit_chat_stream_delta(app, run_id, "", None, Some(&segment));
+            if let Some(frame) = input.as_object_mut().filter(|frame| {
+                matches!(
+                    frame
+                        .get("sessionUpdate")
+                        .and_then(serde_json::Value::as_str),
+                    Some("tool_call" | "tool_call_update")
+                )
+            }) {
+                let mut result_fields = serde_json::Map::new();
+                merge_acp_result_fields(&mut result_fields, frame);
+                // The initial frame can contain the same provisional result as a delta.
+                frame.remove("rawOutput");
+                frame.remove("content");
+                frame.extend(result_fields);
+            }
             let arguments = input.to_string();
             if crate::external_agents::session::dsh_jsonrpc::is_subagent_tool_name(&name) {
                 if let (Some(actor_id), Some(input)) = (subagent_actor_id, input.as_object_mut()) {
@@ -5686,8 +5709,25 @@ fn apply_unified_event(
         } => {
             if let Some(idx) = tool_map.get(&tool_use_id).copied() {
                 if let Some(record) = tool_calls.get_mut(idx) {
+                    if let Some(structured) = structured_content.as_ref() {
+                        merge_external_structured_result(record, structured);
+                    }
                     apply_external_tool_result(record, &result_content, is_error, now);
-                    attach_external_html_render(record, conversation_id, &result_content, is_error);
+                    let separate_renders = attach_external_html_render(
+                        record,
+                        conversation_id,
+                        &result_content,
+                        is_error,
+                    );
+                    if record
+                        .structured_content
+                        .as_ref()
+                        .is_some_and(|value| value["type"] == "html_render")
+                    {
+                        if let Some(structured) = structured_content.as_ref() {
+                            merge_external_structured_result(record, structured);
+                        }
+                    }
                     if !is_error {
                         preserve_kivio_mcp_result(record, &result_content, structured_content);
                         restore_bot_send_receipt(app, conversation_id, record);
@@ -5741,6 +5781,31 @@ fn apply_unified_event(
                     } else {
                         emit_chat_tool_record(app, run_id, record);
                     }
+                    if !separate_renders.is_empty() {
+                        segment_tracker.reset_text();
+                        segment_tracker.reset_reasoning();
+                    }
+                    for render in separate_renders {
+                        let Some(attachment_id) = render["attachmentId"].as_str() else {
+                            continue;
+                        };
+                        let id = format!("{tool_use_id}:html_render:{attachment_id}");
+                        if tool_map.contains_key(&id) {
+                            continue;
+                        }
+                        let mut render_record =
+                            ApprovalHost::tool_record(&id, "html_render", &serde_json::Value::Null);
+                        render_record.status = ToolCallStatus::Success;
+                        render_record.started_at = Some(now);
+                        render_record.completed_at = Some(now);
+                        render_record.sensitive = false;
+                        render_record.structured_content = Some(render);
+                        tool_map.insert(id.clone(), tool_calls.len());
+                        let segment = push_tool_segment(segments, segment_order, &id);
+                        emit_chat_stream_delta(app, run_id, "", None, Some(&segment));
+                        emit_chat_tool_record(app, run_id, &render_record);
+                        tool_calls.push(render_record);
+                    }
                 }
             }
         }
@@ -5749,7 +5814,10 @@ fn apply_unified_event(
             *usage = Some(merge_cli_usage(usage.as_ref(), u));
         }
         UnifiedAgentEvent::Error { message, .. } => {
-            eprintln!("[external-agent] stream error: {message}");
+            eprintln!(
+                "[external-agent] stream error: {}",
+                super::spawn::redact_stderr_secrets(&message),
+            );
             // 协议层报的失败必须能走到出口的 `errors::classify`（spec 第 5 条）：只打日志的话，
             // 一条「CLI 明确说本轮失败了」的消息会被整个吞掉——claude 未登录时的
             // `{"subtype":"success","is_error":true}` 正是这样被当成成功轮次的。
@@ -6077,6 +6145,15 @@ fn update_existing_acp_tool(
             "locations",
         ] {
             if let Some(value) = input.get(key).filter(|value| !value.is_null()) {
+                if key == "rawInput"
+                    && value.as_object().is_some_and(serde_json::Map::is_empty)
+                    && payload
+                        .get(key)
+                        .and_then(serde_json::Value::as_object)
+                        .is_some_and(|input| !input.is_empty())
+                {
+                    continue;
+                }
                 if key == "locations" && value.as_array().is_some_and(Vec::is_empty) {
                     continue;
                 }
@@ -6104,65 +6181,196 @@ fn update_existing_acp_tool(
             }
             changed = true;
         }
-        let raw_metadata = input.pointer("/rawOutput/metadata");
-        let raw_exit_code = input
-            .pointer("/rawOutput/exit_code")
-            .or_else(|| input.pointer("/rawOutput/exitCode"))
-            .and_then(serde_json::Value::as_i64);
-        let raw_image_path = input
-            .pointer("/rawOutput/imagePath")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|path| !path.is_empty() && path.len() <= 2048);
-        let raw_conversation_id = input
-            .pointer("/rawOutput/conversation_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty() && id.len() <= 128);
-        let raw_model = input
-            .pointer("/rawOutput/model")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|model| !model.is_empty() && model.len() <= 128);
-        if raw_metadata.is_some()
-            || raw_exit_code.is_some()
-            || raw_image_path.is_some()
-            || raw_conversation_id.is_some()
-            || raw_model.is_some()
-        {
-            let target = payload
-                .entry("rawOutput".to_string())
-                .or_insert_with(|| serde_json::json!({}));
-            if !target.is_object() {
-                *target = serde_json::json!({});
-            }
-            if let Some(obj) = target.as_object_mut() {
-                if let Some(metadata) = raw_metadata {
-                    obj.insert("metadata".to_string(), metadata.clone());
-                }
-                if let Some(code) = raw_exit_code {
-                    obj.insert("exit_code".to_string(), serde_json::json!(code));
-                }
-                if let Some(image_path) = raw_image_path {
-                    obj.insert("imagePath".to_string(), serde_json::json!(image_path));
-                }
-                if let Some(conversation_id) = raw_conversation_id {
-                    obj.insert(
-                        "conversation_id".to_string(),
-                        serde_json::json!(conversation_id),
-                    );
-                }
-                if let Some(model) = raw_model {
-                    obj.insert("model".to_string(), serde_json::json!(model));
-                }
-            }
-            changed = true;
+        if let Some(frame) = input.as_object() {
+            changed |= merge_acp_result_fields(payload, frame);
         }
         if changed {
             record.arguments = serde_json::to_string(payload).expect("ACP JSON input serializes");
         }
     }
     changed
+}
+
+fn merge_acp_result_fields(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    frame: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    use serde_json::Value;
+    let mut changed = false;
+    if let Some(content) = frame.get("content").and_then(Value::as_array) {
+        // Keep whole diff blocks within a serialized byte budget.
+        let mut blocks = Vec::new();
+        let mut budget = 256 * 1024;
+        for block in content
+            .iter()
+            .filter(|block| block["type"] == "diff")
+            .take(32)
+        {
+            let mut block = block.clone();
+            if block.to_string().len() > budget {
+                for key in ["oldText", "newText"] {
+                    if let Some(text) = block[key].as_str() {
+                        block[key] = truncate_for_preview(text, budget / 16).into();
+                    }
+                }
+                block["truncated"] = true.into();
+            }
+            let bytes = block.to_string().len();
+            if bytes <= budget {
+                budget -= bytes;
+                blocks.push(block);
+            }
+        }
+        if !blocks.is_empty() {
+            payload.insert("diffBlocks".into(), Value::Array(blocks));
+            changed = true;
+        }
+    }
+    let terminal = crate::external_agents::session::acp::acp_update_is_terminal(frame);
+    let Some(raw) = frame.get("rawOutput").and_then(Value::as_object) else {
+        return changed;
+    };
+    let mut result = serde_json::Map::new();
+    if let Some(mut metadata) = raw.get("metadata").and_then(Value::as_object).cloned() {
+        if !terminal {
+            for key in ["exit", "exitCode", "exit_code", "diff", "files"] {
+                metadata.remove(key);
+            }
+        }
+        if let Some(existing) = payload
+            .get("rawOutput")
+            .and_then(|raw| raw["metadata"].as_object())
+        {
+            for (name, value) in existing {
+                metadata
+                    .entry(name.clone())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        if !metadata.is_empty() {
+            result.insert("metadata".into(), Value::Object(metadata));
+        }
+    }
+    for key in [
+        "type",
+        "server_name",
+        "tool_name",
+        "workingDir",
+        "working_dir",
+    ] {
+        if let Some(value) = raw
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| text.len() <= 2048)
+        {
+            result.insert(key.to_owned(), value.into());
+        }
+    }
+    if terminal {
+        for key in ["exit_code", "exitCode", "exit"] {
+            if let Some(value) = raw.get(key).and_then(Value::as_i64) {
+                result.insert(key.to_owned(), value.into());
+            }
+        }
+        for (key, limit) in [
+            ("imagePath", 2048),
+            ("conversation_id", 128),
+            ("model", 128),
+        ] {
+            if let Some(value) = raw
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty() && text.len() <= limit)
+            {
+                result.insert(key.to_owned(), value.into());
+            }
+        }
+        if let Some(code) = crate::external_agents::session::acp::acp_raw_exit_code(frame) {
+            result.insert("exit_code".into(), code.into());
+        }
+    }
+    if !result.is_empty() {
+        merge_external_result_fields(payload, result);
+        changed = true;
+    }
+    changed
+}
+
+fn merge_external_result_fields(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    raw_output: serde_json::Map<String, serde_json::Value>,
+) {
+    let output = payload
+        .entry("rawOutput")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(output) = output.as_object_mut() {
+        output.extend(raw_output);
+    } else {
+        *output = serde_json::Value::Object(raw_output);
+    }
+}
+
+fn merge_external_structured_result(record: &mut ToolCallRecord, result: &serde_json::Value) {
+    const RENDERED_FIELDS: &[&str] = &[
+        "exitCode",
+        "exit_code",
+        "diff",
+        "patch",
+        "diffBlocks",
+        "files",
+        "citations",
+        "tasks",
+        "images",
+        "status",
+        "interrupted",
+        "rawOutput",
+        "metadata",
+    ];
+    let Some(incoming) = result
+        .as_object()
+        .filter(|result| RENDERED_FIELDS.iter().any(|key| result.contains_key(*key)))
+    else {
+        return;
+    };
+    let stored = record
+        .structured_content
+        .get_or_insert_with(|| serde_json::json!({}));
+    if !stored.is_object() {
+        *stored = serde_json::json!({});
+    }
+    let acp_frame = matches!(
+        stored["sessionUpdate"].as_str(),
+        Some("tool_call" | "tool_call_update")
+    );
+    merge_result_object(
+        stored.as_object_mut().expect("result object"),
+        incoming,
+        acp_frame,
+    );
+}
+
+fn merge_result_object(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    incoming: &serde_json::Map<String, serde_json::Value>,
+    preserve_existing: bool,
+) {
+    for (key, value) in incoming {
+        match target.get_mut(key) {
+            Some(existing) => {
+                if let (Some(existing), Some(fields)) =
+                    (existing.as_object_mut(), value.as_object())
+                {
+                    merge_result_object(existing, fields, preserve_existing);
+                } else if !preserve_existing || existing.is_null() {
+                    *existing = value.clone();
+                }
+            }
+            None => {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
 }
 
 pub(crate) fn is_qualified_html_render_name(tool_name: &str) -> bool {
@@ -6304,17 +6512,17 @@ fn attach_external_html_render(
     conversation_id: &str,
     result_content: &str,
     is_error: bool,
-) {
-    if is_error {
-        return;
-    }
+) -> Vec<serde_json::Value> {
     let Some(input) = record.structured_content.as_ref() else {
-        return;
+        return Vec::new();
     };
     let acp = input
         .get("sessionUpdate")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|kind| kind == "tool_call" || kind == "tool_call_update");
+    if input["type"] == "html_render" {
+        return Vec::new();
+    }
     let acp_title = acp
         && record
             .name
@@ -6343,22 +6551,50 @@ fn attach_external_html_render(
         .flatten();
     // OpenCode 2.x code mode wraps MCP calls in one `execute` tool and lists the nested
     // calls in `rawOutput.metadata.toolCalls` (`tool: "Kivio-server.html_render"`).
-    let acp_nested_call = acp
-        .then(|| {
-            input
-                .pointer("/rawOutput/metadata/toolCalls")
-                .and_then(serde_json::Value::as_array)?
-                .iter()
-                .rev()
-                .find(|call| {
-                    call.get("status").and_then(serde_json::Value::as_str) == Some("completed")
-                        && call
-                            .get("tool")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(is_qualified_html_render_name)
-                })
-        })
-        .flatten();
+    if acp {
+        let mut renders = Vec::new();
+        for call in crate::external_agents::providers::opencode::completed_html_render_calls(input)
+        {
+            let id = ["output", "result"].iter().find_map(|key| {
+                let value = call.get(*key)?;
+                let text = value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string());
+                render_attachment_id(&text).map(str::to_owned)
+            });
+            let reference = id
+                .as_deref()
+                .and_then(|id| crate::html_render::take_pending_render(conversation_id, id))
+                .or_else(|| {
+                    call.get("input").and_then(|args| {
+                        crate::html_render::take_pending_render_by_arguments(conversation_id, args)
+                    })
+                });
+            if let Some(value) =
+                reference.and_then(|reference| serde_json::to_value(reference).ok())
+            {
+                renders.push(value);
+            }
+        }
+        if renders.len() > 1 || is_error {
+            // Give each published page its own reference for display, branch copying and GC.
+            return renders;
+        }
+        if let Some(render) = renders.pop() {
+            let mut payload = input.clone();
+            if let Some(fields) = render.as_object() {
+                for (key, value) in fields {
+                    payload[key] = value.clone();
+                }
+            }
+            record.structured_content = Some(payload);
+            return Vec::new();
+        }
+    }
+    if is_error {
+        return Vec::new();
+    }
     let antigravity_arguments = antigravity_mcp_arguments(&record.name, input, "html_render");
     if antigravity_arguments.is_none()
         && grok_arguments.is_none()
@@ -6366,13 +6602,14 @@ fn attach_external_html_render(
         && !is_qualified_html_render_name(&record.name)
         && !acp_title
         && !acp_name
-        && acp_nested_call.is_none()
+        && !(acp
+            && crate::external_agents::providers::opencode::completed_html_render_calls(input)
+                .next()
+                .is_some())
     {
-        return;
+        return Vec::new();
     }
-    let fallback_arguments = antigravity_arguments
-        .or(grok_arguments)
-        .or_else(|| acp_nested_call.and_then(|call| call.get("input")));
+    let fallback_arguments = antigravity_arguments.or(grok_arguments);
     let reference = match render_attachment_id(result_content) {
         Some(id) => crate::html_render::take_pending_render(conversation_id, id),
         None => fallback_arguments.and_then(|args| {
@@ -6384,6 +6621,7 @@ fn attach_external_html_render(
             record.structured_content = Some(reference);
         }
     }
+    Vec::new()
 }
 
 fn apply_external_tool_partial_output(record: &mut ToolCallRecord, output: &str) -> bool {
@@ -6394,15 +6632,15 @@ fn apply_external_tool_partial_output(record: &mut ToolCallRecord, output: &str)
         return false;
     }
     record.status = ToolCallStatus::Running;
-    let start = output
-        .char_indices()
-        .rev()
-        .nth(799)
-        .map_or(0, |(index, _)| index);
-    record.result_preview = Some(if start > 0 {
-        format!("…{}", &output[start..])
-    } else {
-        output.to_string()
+    let output =
+        crate::external_agents::session::acp::sanitize_acp_terminal_output(output.to_owned());
+    let mut tail = output.char_indices().rev();
+    let start = tail.nth(1599);
+    record.result_preview = Some(match start {
+        Some((index, ch)) if tail.next().is_some() => {
+            format!("…{}", &output[index + ch.len_utf8()..])
+        }
+        _ => output,
     });
     true
 }
@@ -6446,7 +6684,17 @@ fn apply_external_tool_result(
         .as_ref()
         .and_then(|value| value.get("kind"))
         .and_then(serde_json::Value::as_str)
-        == Some("execute");
+        == Some("execute")
+        || matches!(
+            record.name.trim().to_ascii_lowercase().as_str(),
+            "bash"
+                | "run_command"
+                | "shell"
+                | "powershell"
+                | "commandexecution"
+                | "exec_command"
+                | "manage_task"
+        );
     record.result_preview = if record
         .structured_content
         .as_ref()
@@ -6455,7 +6703,9 @@ fn apply_external_tool_result(
         None
     } else if is_execute {
         Some(truncate_command_output_preserving_tail(
-            result_content,
+            &crate::external_agents::session::acp::sanitize_acp_terminal_output(
+                result_content.to_owned(),
+            ),
             2400,
         ))
     } else {
@@ -7098,6 +7348,96 @@ mod tests {
     }
 
     #[test]
+    fn batch_a_external_command_previews_keep_clean_tails_and_structured_receipts() {
+        let mut record = render_test_record(
+            " Bash ",
+            serde_json::json!({
+                "sessionUpdate":"tool_call", "rawInput":{"command":"test"}, "_meta":{"frame":1}
+            }),
+        );
+        let pending = serde_json::json!({
+            "sessionUpdate":"tool_call_update", "status":"in_progress", "rawInput":{},
+            "rawOutput":{"exit_code":0, "metadata":{"exit":0}},
+            "content":[{"type":"diff","path":"a.txt","oldText":"before","newText":"after"}],
+        });
+        assert!(update_existing_acp_tool(&mut record, "Bash", &pending));
+        let payload = record.structured_content.as_ref().unwrap();
+        assert_eq!(payload["rawInput"]["command"], "test");
+        assert_eq!(payload["diffBlocks"][0]["path"], "a.txt");
+        assert!(payload["rawOutput"]["exit_code"].is_null());
+        assert!(payload["rawOutput"]["metadata"]["exit"].is_null());
+        let line = "日志".repeat(2000);
+        let raw = format!("{line}\n\x1b[32mworking\rfinal line\x1b[0m\r\n");
+        assert!(apply_external_tool_partial_output(&mut record, &raw));
+        let partial = record.result_preview.as_deref().unwrap();
+        assert_eq!(partial.chars().count(), 1600);
+        assert!(partial.ends_with("final line\n"));
+        let completion = serde_json::json!({
+            "sessionUpdate":"tool_call_update", "status":"failed",
+            "rawOutput":{"metadata":{"exit":2, "files":["a.txt"]}},
+        });
+        assert!(update_existing_acp_tool(&mut record, "Bash", &completion));
+        merge_external_structured_result(
+            &mut record,
+            &serde_json::json!({
+                "sessionUpdate":"unrelated", "exitCode":2, "citations":[{"url":"https://example.invalid"}],
+                "rawOutput":{"metadata":{"exit":0,"extra":"merge me"}}
+            }),
+        );
+        apply_external_tool_result(&mut record, &raw, true, 4);
+        let result = record.result_preview.as_deref().unwrap();
+        assert_eq!(result.chars().count(), 2400);
+        assert!(result.ends_with("final line\n"));
+        assert!(!result.contains(['\x1b', '\r']));
+        let payload = record.structured_content.as_ref().unwrap();
+        assert_eq!(payload["sessionUpdate"], "tool_call");
+        assert_eq!(payload["rawOutput"]["exit_code"], 2);
+        assert_eq!(payload["rawOutput"]["metadata"]["exit"], 2);
+        assert_eq!(payload["rawOutput"]["metadata"]["extra"], "merge me");
+        assert_eq!(payload["citations"][0]["url"], "https://example.invalid");
+    }
+
+    #[test]
+    fn batch_a_opencode_keeps_all_completed_html_renders() {
+        let conversation = format!("conv_{}", Uuid::new_v4());
+        let mut calls = Vec::new();
+        let mut expected = Vec::new();
+        for title in ["first", "second"] {
+            let args = serde_json::json!({"html":"<!doctype html><html></html>","title":title});
+            let reference = serde_json::json!({
+                "type":"html_render", "title":title, "height":420,
+                "attachmentId":format!("htmlrender-{}", Uuid::new_v4()),
+            });
+            crate::html_render::record_pending_render(
+                &conversation,
+                serde_json::from_value(reference.clone()).unwrap(),
+                &args,
+            );
+            calls.push(serde_json::json!({"tool":"Kivio-server.html_render","status":"completed","input":args}));
+            expected.push(reference);
+        }
+        let mut record = render_test_record(
+            "execute",
+            serde_json::json!({
+                "sessionUpdate":"tool_call_update", "rawOutput":{"metadata":{"toolCalls":calls}}
+            }),
+        );
+        let renders = attach_external_html_render(&mut record, &conversation, "", false);
+        assert_eq!(renders, expected);
+        assert_eq!(
+            record.structured_content.unwrap()["sessionUpdate"],
+            "tool_call_update"
+        );
+        for reference in expected {
+            assert!(crate::html_render::take_pending_render(
+                &conversation,
+                reference["attachmentId"].as_str().unwrap()
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
     fn acp_execute_tool_preserves_exit_code_and_longer_command_preview() {
         let mut record = render_test_record(
             "gh run view 48740289610",
@@ -7110,6 +7450,7 @@ mod tests {
         );
         let update = serde_json::json!({
             "sessionUpdate": "tool_call_update",
+            "status": "completed",
             "rawOutput": {
                 "exit_code": 1,
                 "imagePath": "/tmp/ci-failure.png",
@@ -7589,7 +7930,10 @@ mod tests {
             }),
         );
         attach_external_html_render(&mut oc_record, &conversation, "done", false);
-        assert_eq!(oc_record.structured_content, Some(oc_expected));
+        let exposed = oc_record.structured_content.unwrap();
+        assert_eq!(exposed["attachmentId"], oc_expected["attachmentId"]);
+        assert_eq!(exposed["type"], "html_render");
+        assert_eq!(exposed["sessionUpdate"], "tool_call");
 
         // 3) Gemini qualified toolCallId attaches even when display title is generic.
         let gemini_ref = queue_render(&conversation);
@@ -8270,7 +8614,7 @@ mod tests {
             span_id: None,
             structured_content: Some(serde_json::json!({ "description": "搜资讯" })),
         };
-        let latest = "新".repeat(800);
+        let latest = "新".repeat(1599);
         assert!(apply_external_tool_partial_output(
             &mut record,
             &format!("old{latest}")

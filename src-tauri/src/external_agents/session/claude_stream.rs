@@ -460,6 +460,20 @@ fn approval_ask_from_request(request_id: &str, request: &Value) -> ApprovalAsk {
         .filter(|s| !s.is_empty())
         .unwrap_or(request_id)
         .to_string();
+    let mut input = request.get("input").cloned().unwrap_or(Value::Null);
+    if let Some(reason) = request
+        .get("decision_reason")
+        .filter(|value| !value.is_null())
+    {
+        if !input.is_object() {
+            input = if input.is_null() {
+                json!({})
+            } else {
+                json!({ "input": input })
+            };
+        }
+        input["decision_reason"] = reason.clone();
+    }
     ApprovalAsk {
         interaction_id: Uuid::new_v4().to_string(),
         tool_call_id,
@@ -468,7 +482,7 @@ fn approval_ask_from_request(request_id: &str, request: &Value) -> ApprovalAsk {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
             .to_string(),
-        input: request.get("input").cloned().unwrap_or(Value::Null),
+        input,
         requires_user_interaction: request
             .get("requires_user_interaction")
             .and_then(|v| v.as_bool())
@@ -909,13 +923,11 @@ impl ClaudeStreamJsonSession {
     /// 等到 ack 是 error / 超时 ⇒ 返回 `NEEDS_RECONNECT`，`run.rs` 走既有的
     /// 「换进程 + 新 `--model`」那条路，也就是这次改动之前的行为。
     ///
-    /// 这段读到的非 ack 帧一律丢弃：prompt 还没写出去，此刻能来的只有上一轮取消后
-    /// 的残帧（本来就归 `stale_frame_verdict` 管）。`system/init` 不在其中 ——
-    /// 它排在本轮第一条 user 消息之后。
     async fn apply_model_change(
         &mut self,
         model: Option<&str>,
         control: &mut mpsc::Receiver<SessionCommand>,
+        events: &mpsc::Sender<UnifiedAgentEvent>,
     ) -> Result<(), String> {
         // Catalog id (claude-sonnet-5) → runtime id (settings/env mapped). active_model is
         // always runtime-space (seeded from launch argv which already went through resolve).
@@ -933,69 +945,9 @@ impl ClaudeStreamJsonSession {
             return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
         }
 
-        let deadline = tokio::time::Instant::now() + SET_MODEL_ACK_TIMEOUT;
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
-            }
-            // Waiting for model confirmation must remain cancellable.
-            match control.try_recv() {
-                Ok(SessionCommand::Cancel) => return Err("cancelled".to_string()),
-                Ok(SessionCommand::Close) => return Err("closed".to_string()),
-                // 还在换模型的握手里，轮次都没开始，无从注入。
-                Ok(SessionCommand::Steer { accepted, .. }) => {
-                    let _ = accepted.send(false);
-                }
-                Ok(SessionCommand::RunTurn { done, .. }) => {
-                    let _ = done.send(Err("session busy".to_string()));
-                }
-                // 等待换模型确认期间不处理后台停止请求；用户可在确认后再次操作。
-                Ok(
-                    SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. },
-                ) => {}
-                Err(mpsc::error::TryRecvError::Empty) => {}
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    return Err("control channel closed".to_string())
-                }
-            }
-            match self.next_line().await {
-                ReadStep::Line(line) => {
-                    let Some(frame) = crate::external_agents::spawn::parse_json_line(&line) else {
-                        continue;
-                    };
-                    match control_response_verdict(&frame, &request_id) {
-                        Some(true) => {
-                            self.active_model = Some(runtime);
-                            return Ok(());
-                        }
-                        // CLI 不认这个控制请求（或拒绝了）⇒ 退回换进程。
-                        Some(false) => {
-                            return Err(
-                                crate::external_agents::session::acp::NEEDS_RECONNECT.to_string()
-                            )
-                        }
-                        None => {
-                            // **不能无脑丢**：这一窗口里若来了别的 `control_request`（上一轮
-                            // 没收干净的残留），不回复就是让 CLI 那条没有超时的 promise 永远挂着
-                            // —— 正是 `classify_inbound_frame` 那套 fail-closed 要消灭的死法。
-                            // `can_ask=false`：此刻还没有审批通道，一律回 error 而不是问用户。
-                            if let InboundFrame::Reply(line) =
-                                classify_inbound_frame(&frame, false, self.kivio_tools())
-                            {
-                                let _ = self.stdin.write_all(line.as_bytes()).await;
-                                let _ = self.stdin.flush().await;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                ReadStep::Idle => continue,
-                // 进程没了 / 读挂了：交给既有的重连路径，别在这里自己发明处置。
-                ReadStep::Eof | ReadStep::Fatal(_) => {
-                    return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string())
-                }
-            }
-        }
+        self.await_setting_ack(&request_id, control, events).await?;
+        self.active_model = Some(runtime);
+        Ok(())
     }
 
     /// 会话内切换权限档位（`set_permission_mode` 控制请求），等 ack 成功才更新本地状态；
@@ -1004,6 +956,7 @@ impl ClaudeStreamJsonSession {
         &mut self,
         sandbox: Option<&str>,
         control: &mut mpsc::Receiver<SessionCommand>,
+        events: &mpsc::Sender<UnifiedAgentEvent>,
     ) -> Result<(), String> {
         let desired =
             crate::external_agents::providers::claude::normalize_claude_permission_mode(sandbox);
@@ -1017,59 +970,9 @@ impl ClaudeStreamJsonSession {
             return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
         }
 
-        let deadline = tokio::time::Instant::now() + SET_MODEL_ACK_TIMEOUT;
-        loop {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
-            }
-            match control.try_recv() {
-                Ok(SessionCommand::Cancel) => return Err("cancelled".to_string()),
-                Ok(SessionCommand::Close) => return Err("closed".to_string()),
-                Ok(SessionCommand::Steer { accepted, .. }) => {
-                    let _ = accepted.send(false);
-                }
-                Ok(SessionCommand::RunTurn { done, .. }) => {
-                    let _ = done.send(Err("session busy".to_string()));
-                }
-                Ok(
-                    SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. },
-                )
-                | Err(mpsc::error::TryRecvError::Empty) => {}
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    return Err("control channel closed".to_string())
-                }
-            }
-            match self.next_line().await {
-                ReadStep::Line(line) => {
-                    let Some(frame) = crate::external_agents::spawn::parse_json_line(&line) else {
-                        continue;
-                    };
-                    match control_response_verdict(&frame, &request_id) {
-                        Some(true) => {
-                            self.active_permission_mode = desired.to_string();
-                            return Ok(());
-                        }
-                        Some(false) => {
-                            return Err(
-                                crate::external_agents::session::acp::NEEDS_RECONNECT.to_string()
-                            )
-                        }
-                        None => {
-                            if let InboundFrame::Reply(line) =
-                                classify_inbound_frame(&frame, false, self.kivio_tools())
-                            {
-                                let _ = self.stdin.write_all(line.as_bytes()).await;
-                                let _ = self.stdin.flush().await;
-                            }
-                        }
-                    }
-                }
-                ReadStep::Idle => continue,
-                ReadStep::Eof | ReadStep::Fatal(_) => {
-                    return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string())
-                }
-            }
-        }
+        self.await_setting_ack(&request_id, control, events).await?;
+        self.active_permission_mode = desired.to_string();
+        Ok(())
     }
 
     /// 会话内切换思考强度（`apply_flag_settings` 控制请求），等 ack 成功才更新本地状态；
@@ -1078,6 +981,7 @@ impl ClaudeStreamJsonSession {
         &mut self,
         reasoning: Option<&str>,
         control: &mut mpsc::Receiver<SessionCommand>,
+        events: &mpsc::Sender<UnifiedAgentEvent>,
     ) -> Result<(), String> {
         let desired =
             crate::external_agents::providers::claude::claude_effective_reasoning(reasoning);
@@ -1094,26 +998,38 @@ impl ClaudeStreamJsonSession {
             return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
         }
 
+        self.await_setting_ack(&request_id, control, events).await?;
+        self.active_effort = desired;
+        Ok(())
+    }
+
+    async fn await_setting_ack(
+        &mut self,
+        request_id: &str,
+        control: &mut mpsc::Receiver<SessionCommand>,
+        events: &mpsc::Sender<UnifiedAgentEvent>,
+    ) -> Result<(), String> {
+        use crate::external_agents::session::acp::NEEDS_RECONNECT;
+
         let deadline = tokio::time::Instant::now() + SET_MODEL_ACK_TIMEOUT;
         loop {
             if tokio::time::Instant::now() >= deadline {
-                return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
+                return Err(NEEDS_RECONNECT.into());
             }
             match control.try_recv() {
-                Ok(SessionCommand::Cancel) => return Err("cancelled".to_string()),
-                Ok(SessionCommand::Close) => return Err("closed".to_string()),
+                Ok(SessionCommand::Cancel) => return Err("cancelled".into()),
+                Ok(SessionCommand::Close) => return Err("closed".into()),
                 Ok(SessionCommand::Steer { accepted, .. }) => {
                     let _ = accepted.send(false);
                 }
                 Ok(SessionCommand::RunTurn { done, .. }) => {
-                    let _ = done.send(Err("session busy".to_string()));
+                    let _ = done.send(Err("session busy".into()));
                 }
-                Ok(
-                    SessionCommand::StopTask { .. } | SessionCommand::StageCodexTurnOptions { .. },
-                )
+                Ok(SessionCommand::StopTask { task_id }) => self.send_stop_task(&task_id).await,
+                Ok(SessionCommand::StageCodexTurnOptions { .. })
                 | Err(mpsc::error::TryRecvError::Empty) => {}
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    return Err("control channel closed".to_string())
+                    return Err("control channel closed".into());
                 }
             }
             match self.next_line().await {
@@ -1121,30 +1037,25 @@ impl ClaudeStreamJsonSession {
                     let Some(frame) = crate::external_agents::spawn::parse_json_line(&line) else {
                         continue;
                     };
-                    match control_response_verdict(&frame, &request_id) {
-                        Some(true) => {
-                            self.active_effort = desired;
-                            return Ok(());
-                        }
-                        Some(false) => {
-                            return Err(
-                                crate::external_agents::session::acp::NEEDS_RECONNECT.to_string()
-                            )
-                        }
-                        None => {
-                            if let InboundFrame::Reply(line) =
-                                classify_inbound_frame(&frame, false, self.kivio_tools())
-                            {
-                                let _ = self.stdin.write_all(line.as_bytes()).await;
-                                let _ = self.stdin.flush().await;
-                            }
-                        }
+                    if let Some(success) = control_response_verdict(&frame, request_id) {
+                        return if success {
+                            Ok(())
+                        } else {
+                            Err(NEEDS_RECONNECT.into())
+                        };
+                    }
+                    if let Some(event) =
+                        crate::external_agents::stream::claude::background_task_event(&frame)
+                    {
+                        let _ = events.send(event).await;
+                    } else if let InboundFrame::Reply(line) =
+                        classify_inbound_frame(&frame, false, self.kivio_tools())
+                    {
+                        self.write_control_line(&line).await;
                     }
                 }
-                ReadStep::Idle => continue,
-                ReadStep::Eof | ReadStep::Fatal(_) => {
-                    return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string())
-                }
+                ReadStep::Idle => {}
+                ReadStep::Eof | ReadStep::Fatal(_) => return Err(NEEDS_RECONNECT.into()),
             }
         }
     }
@@ -1165,9 +1076,10 @@ impl ClaudeStreamJsonSession {
     ) -> Result<(), String> {
         // 换模型、思考强度与权限档位：先在**会话内**试控制请求，不行才退回换进程。
         // 必须排在写 prompt 之前 —— 否则这一轮的问题已经按旧配置跑起来了。
-        self.apply_model_change(model, control).await?;
-        self.apply_effort_change(reasoning, control).await?;
-        self.apply_permission_mode_change(sandbox, control).await?;
+        self.apply_model_change(model, control, events).await?;
+        self.apply_effort_change(reasoning, control, events).await?;
+        self.apply_permission_mode_change(sandbox, control, events)
+            .await?;
 
         if turn_cancelled.is_some_and(|token| token.is_cancelled()) {
             return Err("cancelled".into());
@@ -1797,6 +1709,9 @@ impl ClaudeStreamJsonSession {
         use crate::external_agents::stream::claude as claude_stream;
         // 唤醒轮收尾：把窗口里攒下的正文整段交出去，附上模型与真实用量（出处证明）。
         if claude_stream::is_task_notification_result(value) {
+            if value["num_turns"] == 0 && value["result"].as_str().is_none_or(str::is_empty) {
+                return IdlePump::Quiet;
+            }
             let model = self
                 .idle_handler
                 .take()
@@ -2355,6 +2270,10 @@ mod tests {
         std::thread::sleep(Duration::from_secs(4));
         println!(
             "{}",
+            json!({"type":"system","subtype":"task_notification","task_id":"background","status":"completed"})
+        );
+        println!(
+            "{}",
             serde_json::json!({"type":"control_response", "response":{
             "subtype":"success","request_id":request["request_id"],"response":{}}})
         );
@@ -2381,8 +2300,9 @@ mod tests {
                 .unwrap();
             let pid = session.child_pid();
             let (_tx, mut control) = mpsc::channel(8);
+            let (events, mut output) = mpsc::channel(8);
             let result = session
-                .apply_model_change(Some("model-after"), &mut control)
+                .apply_model_change(Some("model-after"), &mut control, &events)
                 .await;
             assert!(
                 result.is_ok(),
@@ -2390,6 +2310,10 @@ mod tests {
             );
             assert_eq!(session.child_pid(), pid);
             assert_eq!(session.active_model.as_deref(), Some("model-after"));
+            assert!(
+                matches!(output.try_recv(), Ok(UnifiedAgentEvent::BackgroundTask { task_id, status, .. })
+                if task_id == "background" && status == "completed")
+            );
             session.close().await;
         }
     }
@@ -2473,7 +2397,7 @@ mod tests {
         let (_tx, mut control) = mpsc::channel(8);
         // Matching default ("bypassPermissions" when sandbox is None) sends no RPC.
         session
-            .apply_permission_mode_change(None, &mut control)
+            .apply_permission_mode_change(None, &mut control, &mpsc::channel(8).0)
             .await
             .unwrap();
         assert_eq!(session.active_permission_mode, "bypassPermissions");
@@ -2484,7 +2408,7 @@ mod tests {
             (None, "bypassPermissions"),
         ] {
             session
-                .apply_permission_mode_change(target, &mut control)
+                .apply_permission_mode_change(target, &mut control, &mpsc::channel(8).0)
                 .await
                 .unwrap();
             assert_eq!(session.active_permission_mode, expected);
@@ -2504,7 +2428,7 @@ mod tests {
             .await
             .unwrap();
         let err = failing
-            .apply_permission_mode_change(Some("plan"), &mut control)
+            .apply_permission_mode_change(Some("plan"), &mut control, &mpsc::channel(8).0)
             .await
             .expect_err("error control_response must trigger reconnect");
         assert_eq!(err, crate::external_agents::session::acp::NEEDS_RECONNECT);
@@ -2540,7 +2464,7 @@ mod tests {
 
         // Same effort sends zero control requests.
         session
-            .apply_effort_change(Some("high"), &mut control)
+            .apply_effort_change(Some("high"), &mut control, &mpsc::channel(8).0)
             .await
             .unwrap();
         assert!(!receipt.exists());
@@ -2548,7 +2472,7 @@ mod tests {
         // Switch high -> low -> ultracode -> max in-session.
         for (target, expected) in [("low", "low"), ("ultracode", "ultracode"), ("max", "max")] {
             session
-                .apply_effort_change(Some(target), &mut control)
+                .apply_effort_change(Some(target), &mut control, &mpsc::channel(8).0)
                 .await
                 .unwrap();
             assert_eq!(session.active_effort, expected);
@@ -2582,7 +2506,7 @@ mod tests {
             .await
             .unwrap();
         let err = failing
-            .apply_effort_change(Some("low"), &mut control)
+            .apply_effort_change(Some("low"), &mut control, &mpsc::channel(8).0)
             .await
             .expect_err("error control_response must trigger reconnect");
         assert_eq!(err, crate::external_agents::session::acp::NEEDS_RECONNECT);

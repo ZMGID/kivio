@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::external_agents::slash::parse_slash_commands_from_init;
 use crate::external_agents::stream::{usage_from_parts, CliUsageParts};
@@ -185,6 +185,13 @@ fn context_window_from_model_usage(
         if let Some(window) = entries.get(model).and_then(window_of) {
             return Some(window);
         }
+        let model = model
+            .strip_suffix("[1m]")
+            .or_else(|| model.strip_suffix("[1M]"))
+            .unwrap_or(model);
+        if let Some(window) = entries.get(model).and_then(window_of) {
+            return Some(window);
+        }
         if let Some(window) = entries
             .values()
             .filter(|entry| entry.get("canonicalModel").and_then(|v| v.as_str()) == Some(model))
@@ -257,6 +264,9 @@ fn claude_result_error_message(obj: &serde_json::Map<String, Value>) -> Option<S
     // 无声地「成功」结束，没有回答也没有提示。
     if obj.get("api_error_status").and_then(|v| v.as_u64()) == Some(529) {
         return Some("Claude API overloaded (529)，请稍后重试。".to_string());
+    }
+    if obj.get("api_error_status").and_then(Value::as_u64) == Some(403) {
+        return Some("HTTP 403 permission_error".into());
     }
     let rate_limited = obj.get("api_error_status").and_then(Value::as_u64) == Some(429);
     let rate_limit_message = "Claude API rate limited (429)，请检查额度或稍后重试。";
@@ -332,7 +342,7 @@ pub fn result_is_user_abort(value: &Value) -> bool {
             .get("terminal_reason")
             .and_then(|v| v.as_str())
             .map(str::trim),
-        Some("aborted_streaming" | "aborted_tools")
+        Some("aborted_streaming" | "aborted_tools" | "aborted_compaction")
     )
 }
 
@@ -620,11 +630,18 @@ fn model_fallback_note(obj: &serde_json::Map<String, Value>) -> Option<String> {
 /// 订阅窗口被拒且没有超额可用时，CLI 不再出新帧、静静等窗口重置，界面只剩一个转圈
 /// （t3code 同样为此补了提示）。只对这一种状态出状态行；allowed / warning 不打扰。
 fn rate_limit_rejected_note(obj: &serde_json::Map<String, Value>) -> Option<String> {
-    let info = obj.get("rate_limit_info")?;
+    let info = obj
+        .get("rate_limit_info")
+        .or_else(|| obj.get("api_error_params")?.get("rate_limit_info"))?;
     if info.get("status").and_then(|v| v.as_str()) != Some("rejected") {
         return None;
     }
-    if matches!(
+    if ["isUsingOverage", "overageInUse"].iter().any(|key| {
+        info.get(key)
+            .or_else(|| obj.get(*key))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }) || matches!(
         info.get("overageStatus").and_then(|v| v.as_str()),
         Some("allowed" | "allowed_warning")
     ) {
@@ -786,17 +803,7 @@ pub(crate) fn clean_subagent_result_text(text: &str) -> String {
 /// `Async agent launched successfully. …`（帧顶层 `tool_use_result.status` 为
 /// `async_launched`），这种保持以 `SUBAGENT_LAUNCH_ACK` 开头，交给调用方认成回执。
 fn subagent_result_text(content: Option<&Value>, tool_use_result: Option<&Value>) -> String {
-    let text = match content {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(other) => other.to_string(),
-        None => String::new(),
-    };
+    let text = claude_tool_text(content);
     let async_launched = tool_use_result.is_some_and(|result| {
         result.get("status").and_then(Value::as_str) == Some("async_launched")
             || result.get("isAsync").and_then(Value::as_bool) == Some(true)
@@ -921,32 +928,157 @@ fn is_retryable_assistant_error(kind: &str) -> bool {
     matches!(kind, "rate_limit" | "overloaded" | "server_error")
 }
 
-/// `system/status` 的压缩终态（`compact_result` / `compact_error`）→ 提示文案。
-///
-/// **协议事实**（claude 2.1.220 反查二进制的 zod schema）：
-/// `{type:"system", subtype:"status", status, permissionMode?, compact_result:"success"|"failed",
-/// compact_error?:string}`。
-///
-/// **为什么必须接**：压缩**失败**时 claude 发的是带 `compact_result:"failed"` 的 status，
-/// **不会**发 `compact_boundary`。我们在 `status:"compacting"` 时插的
-/// 「⏳ 正在压缩上下文…」于是永远停在那里，用户以为还在跑。
 fn compact_status_note(obj: &serde_json::Map<String, Value>) -> Option<String> {
-    match obj.get("compact_result").and_then(|v| v.as_str())? {
-        "failed" => {
-            let reason = obj
-                .get("compact_error")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            Some(match reason {
-                Some(text) => format!("> ⚠️ claude 压缩上下文失败：{text}\n\n"),
-                None => "> ⚠️ claude 压缩上下文失败。\n\n".to_string(),
-            })
+    let reason = obj
+        .get("compact_error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match obj.get("compact_result").and_then(Value::as_str) {
+        Some("cancelled" | "canceled" | "interrupted" | "aborted") => Some(String::new()),
+        Some("failed")
+            if obj.get("aborted").and_then(Value::as_bool) == Some(true)
+                || ["cancel", "interrupt", "abort"]
+                    .iter()
+                    .any(|word| reason.to_ascii_lowercase().contains(word)) =>
+        {
+            Some(String::new())
         }
-        "success" => Some("> ✅ claude 已完成上下文压缩。\n\n".to_string()),
-        // 未来新增取值：安全忽略（spec 第 10 条）。
+        Some("failed") if reason.is_empty() => Some("claude 压缩上下文失败。".into()),
+        Some("failed") => Some(format!("claude 压缩上下文失败：{reason}")),
+        Some("success") => Some("claude 已完成上下文压缩。".into()),
+        _ if obj.get("status").and_then(Value::as_str) == Some("compacting") => {
+            Some("claude 正在压缩上下文…".into())
+        }
         _ => None,
     }
+}
+
+fn is_claude_tool_use(kind: &str) -> bool {
+    matches!(kind, "tool_use" | "server_tool_use" | "mcp_tool_use")
+}
+
+fn is_claude_tool_result(kind: &str) -> bool {
+    matches!(
+        kind,
+        "tool_result"
+            | "web_search_tool_result"
+            | "web_fetch_tool_result"
+            | "mcp_tool_result"
+            | "advisor_tool_result"
+            | "code_execution_tool_result"
+            | "bash_code_execution_tool_result"
+            | "text_editor_code_execution_tool_result"
+            | "tool_search_tool_result"
+    ) || kind.ends_with("_tool_result_error")
+}
+
+fn claude_tool_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| match part.get("type").and_then(Value::as_str) {
+                Some("text") => part.get("text").and_then(Value::as_str),
+                Some("image") => Some("[image]"),
+                Some(kind) => part
+                    .get("error_code")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.get("title").and_then(Value::as_str))
+                    .or(Some(kind)),
+                None => part.as_str(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(value) if value["type"] == "image" => "[image]".into(),
+        Some(value) if value.is_object() => {
+            if let Some(text) = ["text", "message", "error_code"]
+                .iter()
+                .find_map(|key| value.get(key).and_then(Value::as_str))
+            {
+                text.to_owned()
+            } else if let Some(content) = value.get("content") {
+                claude_tool_text(Some(content))
+            } else {
+                clip_sidechain_chars(&value.to_string(), 4000)
+            }
+        }
+        Some(value) if !value.is_null() => value.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn claude_structured_patch(result: &Value, input_path: Option<&str>) -> Option<Value> {
+    use std::fmt::Write;
+    let hunks = result.get("structuredPatch")?.as_array()?;
+    let path = result
+        .get("filePath")
+        .and_then(Value::as_str)
+        .or(input_path);
+    let mut diff = String::new();
+    for hunk in hunks {
+        let (Some(old_start), Some(old_lines), Some(new_start), Some(new_lines), Some(lines)) = (
+            hunk["oldStart"].as_u64(),
+            hunk["oldLines"].as_u64(),
+            hunk["newStart"].as_u64(),
+            hunk["newLines"].as_u64(),
+            hunk["lines"].as_array(),
+        ) else {
+            continue;
+        };
+        let _ = writeln!(
+            diff,
+            "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@"
+        );
+        for line in lines.iter().filter_map(Value::as_str) {
+            let _ = writeln!(diff, "{line}");
+        }
+    }
+    if diff.is_empty() {
+        return None;
+    }
+    Some(match path {
+        Some(path) => {
+            json!({ "diff": format!("--- {path}\n+++ {path}\n{diff}"), "filePath": path })
+        }
+        None => json!({ "diff": diff }),
+    })
+}
+
+fn collect_claude_citations(value: &Value, citations: &mut Vec<Value>) {
+    if let Some(items) = value.as_array() {
+        for item in items {
+            collect_claude_citations(item, citations);
+        }
+    } else if let (Some(title), Some(url)) = (value["title"].as_str(), value["url"].as_str()) {
+        if !url.is_empty() && !citations.iter().any(|item| item["url"] == url) {
+            let mut citation = json!({ "title": title, "url": url });
+            if let Some(snippet) = value["snippet"].as_str() {
+                citation["snippet"] = json!(snippet);
+            }
+            citations.push(citation);
+        }
+    } else {
+        for key in ["results", "content", "citations"] {
+            if let Some(nested) = value.get(key) {
+                collect_claude_citations(nested, citations);
+            }
+        }
+    }
+}
+
+fn claude_result_block_error(block: &Value) -> bool {
+    block["is_error"] == true
+        || block["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with("_tool_result_error"))
+        || block.get("content").is_some_and(|content| {
+            if let Some(items) = content.as_array() {
+                items.iter().any(claude_result_block_error)
+            } else {
+                claude_result_block_error(content)
+            }
+        })
 }
 
 struct PendingContentBlock {
@@ -994,6 +1126,7 @@ struct LaneState {
     /// 注意在 sidechain 场景下「新 message id」不再等价于「新逻辑消息」（并行子会话各有
     /// 自己的 id 序列），所以复位必须落在**本车道**上，而不是一个全局 bool。
     text_streamed: bool,
+    thinking_streamed: bool,
     /// 本车道最近一条消息的 id，参与 `blocks` 的寻址 key。
     current_message_id: Option<String>,
     /// 本车道进行中的内容块（`{message_id}:{index}` → 累积状态）。
@@ -1059,9 +1192,11 @@ pub struct ClaudeStreamState {
     /// 重复出现，且 `result` 往往还会再报一次。
     reported_assistant_errors: HashSet<String>,
     retry_status_seen: bool,
+    pending_auth_error: bool,
+    compacting: bool,
     streamed_tool_use_ids: HashSet<String>,
-    /// 主线上还没收到 tool_result 的 `Agent` / `Task` 调用。它们的结果要整理成子代理的回答。
-    spawn_tool_use_ids: HashSet<String>,
+    tools: HashMap<String, (String, Option<String>)>,
+    emitted_tool_results: HashSet<String>,
     /// 嵌套子代理的 tool_use id → 主线 Task/Agent id。depth-2+ 的
     /// `parent_tool_use_id` 指向中间那次 Agent 调用，折到顶层卡片上。
     sidechain_root: HashMap<String, String>,
@@ -1274,6 +1409,118 @@ impl ClaudeStreamState {
         self.last_result_aborted
     }
 
+    fn emit_tool_use(
+        &mut self,
+        id: String,
+        name: String,
+        input: Value,
+        sink: &mut dyn FnMut(UnifiedAgentEvent),
+    ) {
+        if self.streamed_tool_use_ids.insert(id.clone()) {
+            let path = input
+                .get("file_path")
+                .or_else(|| input.get("notebook_path"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            self.tools.insert(id.clone(), (name.clone(), path));
+            sink(UnifiedAgentEvent::ToolUse { id, name, input });
+        }
+    }
+
+    fn emit_tool_result(
+        &mut self,
+        block: &Value,
+        result: Option<&Value>,
+        non_execution: Option<&str>,
+        sink: &mut dyn FnMut(UnifiedAgentEvent),
+    ) {
+        let Some(id) = block["tool_use_id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if !self.emitted_tool_results.insert(id.to_owned()) {
+            return;
+        }
+        let (name, path) = self.tools.remove(id).unwrap_or_default();
+        let raw = block.get("content");
+        let result = result.unwrap_or(&Value::Null);
+        let mut content = if is_claude_subagent_call(&name) {
+            subagent_result_text(raw, Some(result))
+        } else {
+            claude_tool_text(raw.or(Some(block)))
+        };
+        let status = match non_execution {
+            Some("user-rejected") => Some("declined"),
+            Some("cancelled" | "interrupted") => Some("interrupted"),
+            _ if result["interrupted"] == true => Some("interrupted"),
+            _ => None,
+        };
+        let is_error = (status.is_none() && claude_result_block_error(block))
+            || (status.is_some()
+                && crate::external_agents::claude_todo::is_claude_todo_tool(&name));
+        let structured_content = match name.as_str() {
+            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+                claude_structured_patch(result, path.as_deref())
+            }
+            "Bash" | "powershell" => {
+                let reported_exit = content.lines().next().and_then(|line| {
+                    line.trim()
+                        .strip_prefix("Exit code ")?
+                        .trim()
+                        .parse::<i64>()
+                        .ok()
+                });
+                let streams = ["stdout", "stderr"]
+                    .iter()
+                    .filter_map(|key| result.get(key).and_then(Value::as_str))
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>();
+                if !streams.is_empty() {
+                    content = streams.join("\n");
+                }
+                let code = result
+                    .get("exitCode")
+                    .or_else(|| result.get("exit_code"))
+                    .and_then(Value::as_i64)
+                    .or(reported_exit.filter(|_| is_error))
+                    .or_else(|| (!is_error && status.is_none()).then_some(0));
+                let mut data = json!({});
+                if let Some(code) = code {
+                    data["exitCode"] = json!(code);
+                }
+                if let Some(status) = status {
+                    data["status"] = json!(status);
+                }
+                if result["interrupted"] == true {
+                    data["interrupted"] = json!(true);
+                }
+                (!data.as_object().is_some_and(|fields| fields.is_empty())).then_some(data)
+            }
+            "TaskList" if result["tasks"].is_array() => Some(json!({ "tasks": result["tasks"] })),
+            "WebSearch" => {
+                let mut citations = Vec::new();
+                collect_claude_citations(result, &mut citations);
+                if let Some(raw) = raw {
+                    collect_claude_citations(raw, &mut citations);
+                }
+                Some(json!({ "citations": citations }))
+            }
+            _ if block["type"] == "web_search_tool_result" => {
+                let mut citations = Vec::new();
+                collect_claude_citations(block, &mut citations);
+                Some(json!({ "citations": citations }))
+            }
+            _ => None,
+        };
+        let structured_content =
+            structured_content.or_else(|| status.map(|status| json!({ "status": status })));
+        sink(UnifiedAgentEvent::ToolResult {
+            tool_use_id: id.to_owned(),
+            content,
+            structured_content,
+            is_error,
+        });
+    }
+
     pub fn handle_value(&mut self, value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
         let obj = match value.as_object() {
             Some(o) => o,
@@ -1344,6 +1591,11 @@ impl ClaudeStreamState {
                             .to_string();
                         // The old request no longer describes the active context. Keep the
                         // CLI's post-compaction report until the next main request replaces it.
+                        if std::mem::take(&mut self.compacting) {
+                            sink(UnifiedAgentEvent::StatusNote {
+                                text: "claude 已完成上下文压缩。".into(),
+                            });
+                        }
                         self.context_tokens = number("post_tokens");
                         let lane = self.lane(None);
                         lane.request_closed = true;
@@ -1355,27 +1607,23 @@ impl ClaudeStreamState {
                             duration_ms: number("duration_ms"),
                         });
                     }
-                    // `status`（官方 `SDKStatusMessage`）：claude 2.1.220 的 zod schema 是
-                    // `{status, permissionMode?, compact_result?:"success"|"failed", compact_error?}`，
-                    // `SDKStatus` 含 `compacting` / `requesting` / `null`。
-                    // 仍**按开放字符串处理、不做白名单**——这是对未来新增取值的防御，
-                    // 而不是（此前注释所称的）「`requesting` 不在官方类型里」：2.1.220 的类型里有它。
-                    //
-                    // 三种情况转成事件：
-                    //   - `compacting` —— 压缩**开始**端（`compact_boundary` 是结束端），
-                    //     长压缩里唯一的可见信号。用 `CliCompacted` 会在前端插入一条假的分隔线
-                    //     （压缩尚未完成），所以走 `TextDelta`，不新增事件变体。
-                    //   - `compact_result: failed` —— 压缩失败时 claude **不发**
-                    //     `compact_boundary`，不接就会让「⏳ 正在压缩…」永远停住。
-                    //   - `compact_result: success` —— 与 boundary 互为佐证，收尾提示。
-                    // 其余 status 值是纯进度噪音（一轮内多条），无展示位，显式忽略。
                     Some("status") => {
-                        if let Some(note) = compact_status_note(obj) {
-                            sink(UnifiedAgentEvent::TextDelta { delta: note });
-                        } else if obj.get("status").and_then(|v| v.as_str()) == Some("compacting") {
-                            sink(UnifiedAgentEvent::TextDelta {
-                                delta: "> ⏳ claude 正在压缩上下文…\n\n".to_string(),
-                            });
+                        if let Some(text) = compact_status_note(obj) {
+                            self.compacting = obj.get("compact_result").is_none_or(Value::is_null)
+                                && obj.get("status").and_then(Value::as_str) == Some("compacting");
+                            sink(UnifiedAgentEvent::StatusNote { text });
+                        }
+                    }
+                    Some("informational")
+                        if obj
+                            .get("level")
+                            .and_then(Value::as_str)
+                            .is_some_and(|level| level != "info") =>
+                    {
+                        if let Some(text) =
+                            nonempty_str(obj, "message").or_else(|| nonempty_str(obj, "content"))
+                        {
+                            sink(UnifiedAgentEvent::StatusNote { text });
                         }
                     }
                     // 客户端执行的斜杠命令（`/cost` `/usage` `/context` `/status` `/doctor`）的
@@ -1471,8 +1719,13 @@ impl ClaudeStreamState {
                 // 中止那两条是 blockquote 提示、按定义不算正文（不置位 `any_text_emitted`），
                 // 所以不会污染主回答的语义。per-turn 去重表两条车道共用：同一次上游故障在
                 // 主线和子会话上各报一次时，用户只需要看到一次。
+                let api_status = obj
+                    .get("api_error_status")
+                    .or_else(|| value.pointer("/message/api_error_status"))
+                    .and_then(Value::as_u64);
                 let error_kind = obj
                     .get("error")
+                    .or_else(|| value.pointer("/message/error"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1481,43 +1734,68 @@ impl ClaudeStreamState {
                         (obj.get("aborted").and_then(|v| v.as_bool()) == Some(true))
                             .then(|| "aborted".to_string())
                     });
+                let rate_limit_note = rate_limit_rejected_note(obj).or_else(|| {
+                    value["message"]
+                        .as_object()
+                        .and_then(rate_limit_rejected_note)
+                });
+                if let Some(text) = rate_limit_note {
+                    sink(UnifiedAgentEvent::StatusNote { text });
+                }
                 if let Some(kind) = error_kind {
-                    // 同一次失败常在多条 assistant 帧上重复出现，且 result 往往还会再报一次。
-                    if self.reported_assistant_errors.insert(kind.clone()) {
-                        if is_retryable_assistant_error(&kind) {
-                            // CLI 还在 `api_retry`：挂状态行，不要钉 `stream_error`。
-                            // Do not replace an api_retry deadline with a duplicate error notice.
-                            if !self.retry_status_seen {
-                                sink(UnifiedAgentEvent::StatusNote {
-                                    text: format!("retry · {kind}"),
-                                });
-                            }
-                        } else if let Some((fatal, message)) = assistant_error_report(&kind) {
-                            if fatal {
-                                sink(UnifiedAgentEvent::Error { message });
-                            } else {
-                                // 提示不算正文：不置位 any_text_emitted，别抑制 A4 的兜底。
-                                sink(UnifiedAgentEvent::TextDelta { delta: message });
+                    if kind == "authentication_failed" && api_status.is_none() {
+                        self.pending_auth_error = true;
+                    } else if kind == "authentication_failed" && api_status == Some(403) {
+                        self.pending_auth_error = false;
+                        if self
+                            .reported_assistant_errors
+                            .insert("permission_error".to_owned())
+                        {
+                            sink(UnifiedAgentEvent::Error {
+                                message: "HTTP 403 permission_error".into(),
+                            });
+                        }
+                    } else {
+                        // 同一次失败常在多条 assistant 帧上重复出现，且 result 往往还会再报一次。
+                        if self.reported_assistant_errors.insert(kind.clone()) {
+                            if is_retryable_assistant_error(&kind) {
+                                // CLI 还在 `api_retry`：挂状态行，不要钉 `stream_error`。
+                                // Do not replace an api_retry deadline with a duplicate error notice.
+                                if !self.retry_status_seen {
+                                    sink(UnifiedAgentEvent::StatusNote {
+                                        text: format!("retry · {kind}"),
+                                    });
+                                }
+                            } else if let Some((fatal, message)) = assistant_error_report(&kind) {
+                                if fatal {
+                                    sink(UnifiedAgentEvent::Error { message });
+                                } else {
+                                    // 提示不算正文：不置位 any_text_emitted，别抑制 A4 的兜底。
+                                    sink(UnifiedAgentEvent::TextDelta { delta: message });
+                                }
                             }
                         }
                     }
                 }
                 if let Some(message) = obj.get("message").and_then(|v| v.as_object()) {
+                    let streamed = self.lane(lane);
+                    let same_message = message
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| Some(id) == streamed.current_message_id.as_deref());
+                    let thinking_streamed = same_message && streamed.thinking_streamed;
+                    let text_streamed = same_message && streamed.text_streamed;
                     if !sidechain {
                         self.report_assistant_snapshot(message, sink);
                     }
                     if let Some(content) = message.get("content").and_then(|v| v.as_array()) {
                         for block in content {
-                            let block = match block.as_object() {
-                                Some(b) => b,
-                                None => continue,
-                            };
                             match block.get("type").and_then(|v| v.as_str()) {
                                 Some("text") => {
                                     // 子 agent 的自述不是主回答；有 `--forward-subagent-text`
                                     // 时折进派出它的 Task/Agent 卡。
                                     if sidechain {
-                                        if !self.lane(lane).text_streamed {
+                                        if !text_streamed {
                                             if let (Some(parent), Some(text)) =
                                                 (lane, block.get("text").and_then(|v| v.as_str()))
                                             {
@@ -1529,7 +1807,7 @@ impl ClaudeStreamState {
                                         }
                                         continue;
                                     }
-                                    if !self.lane(lane).text_streamed {
+                                    if !text_streamed {
                                         if let Some(text) =
                                             block.get("text").and_then(|v| v.as_str())
                                         {
@@ -1537,7 +1815,16 @@ impl ClaudeStreamState {
                                         }
                                     }
                                 }
-                                Some("tool_use") => {
+                                Some("thinking") if !sidechain && !thinking_streamed => {
+                                    if let Some(text) =
+                                        block["thinking"].as_str().filter(|text| !text.is_empty())
+                                    {
+                                        sink(UnifiedAgentEvent::ThinkingDelta {
+                                            delta: text.to_owned(),
+                                        });
+                                    }
+                                }
+                                Some(kind) if is_claude_tool_use(kind) => {
                                     // 子 agent 的工具调用不是主时间线上的动作。
                                     if sidechain {
                                         if let Some(parent) = lane {
@@ -1560,23 +1847,12 @@ impl ClaudeStreamState {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("tool")
                                         .to_string();
-                                    if self.streamed_tool_use_ids.contains(&id) {
-                                        continue;
-                                    }
-                                    self.streamed_tool_use_ids.insert(id.clone());
-                                    let name = block
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("tool")
-                                        .to_string();
-                                    if is_claude_subagent_call(&name) {
-                                        self.spawn_tool_use_ids.insert(id.clone());
-                                    }
-                                    sink(UnifiedAgentEvent::ToolUse {
-                                        id,
-                                        name,
-                                        input: block.get("input").cloned().unwrap_or(Value::Null),
-                                    });
+                                    let name = block["name"].as_str().unwrap_or("tool").to_owned();
+                                    let input = block.get("input").cloned().unwrap_or(Value::Null);
+                                    self.emit_tool_use(id, name, input, sink);
+                                }
+                                Some(kind) if !sidechain && is_claude_tool_result(kind) => {
+                                    self.emit_tool_result(block, None, None, sink);
                                 }
                                 _ => {}
                             }
@@ -1588,48 +1864,48 @@ impl ClaudeStreamState {
             // （那些 tool_use 我们本来就没发）。放进来只会凭 id 撞上一张不相干的卡片。
             "user" if sidechain => {}
             "user" => {
-                if let Some(message) = obj.get("message").and_then(|v| v.as_object()) {
-                    if let Some(content) = message.get("content").and_then(|v| v.as_array()) {
-                        for block in content {
-                            let block = match block.as_object() {
-                                Some(b) => b,
-                                None => continue,
-                            };
-                            if block.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
-                                let tool_use_id = block
-                                    .get("tool_use_id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let content = if self.spawn_tool_use_ids.remove(&tool_use_id) {
-                                    subagent_result_text(
-                                        block.get("content"),
-                                        obj.get("tool_use_result"),
-                                    )
-                                } else {
-                                    block
-                                        .get("content")
-                                        .map(|v| {
-                                            if let Some(s) = v.as_str() {
-                                                s.to_string()
-                                            } else {
-                                                v.to_string()
-                                            }
-                                        })
-                                        .unwrap_or_default()
-                                };
-                                sink(UnifiedAgentEvent::ToolResult {
-                                    tool_use_id,
-                                    content,
-                                    structured_content: None,
-                                    is_error: block
-                                        .get("is_error")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false),
-                                });
-                            }
-                        }
+                let message = &value["message"];
+                let raw = message.get("content");
+                let results: Vec<_> = raw
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "tool_result")
+                    .collect();
+                if results.is_empty() {
+                    let text = claude_tool_text(raw);
+                    if text.trim_start().starts_with("Stop hook feedback:") {
+                        sink(UnifiedAgentEvent::StatusNote { text });
                     }
+                }
+                let metadata = message
+                    .get("tool_result_meta")
+                    .or_else(|| obj.get("tool_result_meta"))
+                    .and_then(Value::as_array);
+                let result = (results.len() == 1)
+                    .then(|| {
+                        message
+                            .get("tool_use_result")
+                            .or_else(|| obj.get("tool_use_result"))
+                    })
+                    .flatten();
+                for (index, block) in results.into_iter().enumerate() {
+                    let non_execution = metadata
+                        .and_then(|items| {
+                            items
+                                .iter()
+                                .find(|item| {
+                                    !item["tool_use_id"].is_null()
+                                        && item["tool_use_id"] == block["tool_use_id"]
+                                })
+                                .or_else(|| {
+                                    items
+                                        .get(index)
+                                        .filter(|item| item["tool_use_id"].is_null())
+                                })
+                        })
+                        .and_then(|item| item["non_execution_kind"].as_str());
+                    self.emit_tool_result(block, result, non_execution, sink);
                 }
             }
             "result" => {
@@ -1653,6 +1929,11 @@ impl ClaudeStreamState {
                 // 再叠一个假错误气泡。豁免只看 `terminal_reason`，不削弱 spec 第 20 条。
                 let aborted = result_is_user_abort(value);
                 self.last_result_aborted = aborted;
+                if std::mem::take(&mut self.compacting) && aborted {
+                    sink(UnifiedAgentEvent::StatusNote {
+                        text: String::new(),
+                    });
+                }
                 // 有逐请求快照时，result 顶层可能包含恢复前的历史，不能覆盖本轮总量。
                 // 没有快照时保留既有回退；iterations 有值时计费求和、占用取末项。
                 let context_window = obj.get("modelUsage").and_then(|mu| {
@@ -1692,16 +1973,23 @@ impl ClaudeStreamState {
                 // R1：`subtype` 与 `is_error` 任一指示失败都要产出 Error。裸文案交给
                 // `run.rs` 的 `errors::classify`（spec 第 5 条）——它会把 "Not logged in"
                 // 归成 Auth 并附上 `claude /login`，而不是把英文原句直接落进气泡。
+                let already_reported_permission =
+                    self.reported_assistant_errors.contains("permission_error");
                 let error_message = if aborted {
                     None
+                } else if already_reported_permission {
+                    Some("HTTP 403 permission_error".into())
                 } else {
-                    claude_result_error_message(obj)
+                    claude_result_error_message(obj).or_else(|| {
+                        self.pending_auth_error
+                            .then(|| "claude 报告错误：authentication_failed".into())
+                    })
                 };
                 // A4：本轮成功但**没有模型输出**（客户端执行的斜杠命令：`/cost` `/usage`
                 // `/context` `/status` `/doctor`）时，报告正文只在 `result` 字段里。
                 // 三条判据同时成立才兜底，否则会把正常回答重复一遍：
                 //   成功 + `usage.output_tokens == 0` + 本轮还没发过任何正文。
-                if error_message.is_none() && !self.any_text_emitted {
+                if !aborted && error_message.is_none() && !self.any_text_emitted {
                     let output_tokens = obj
                         .get("usage")
                         .and_then(|u| u.get("output_tokens"))
@@ -1718,7 +2006,7 @@ impl ClaudeStreamState {
                         }
                     }
                 }
-                if let Some(message) = error_message {
+                if let Some(message) = error_message.filter(|_| !already_reported_permission) {
                     sink(UnifiedAgentEvent::Error { message });
                 }
                 // 轮次边界：`result` 之后进入下一轮（常驻进程下同一个 state 会跨轮存活）。
@@ -1729,6 +2017,10 @@ impl ClaudeStreamState {
                 self.turn_usage = CliUsageParts::default();
                 self.context_tokens = None;
                 self.reported_assistant_errors.clear();
+                self.pending_auth_error = false;
+                self.tools.clear();
+                self.emitted_tool_results.clear();
+                self.streamed_tool_use_ids.clear();
                 self.retry_status_seen = false;
                 // 车道是 per-turn 的：sidechain 随它的 `Task` 一起结束，主线的消息状态也会由
                 // 下一轮的 `message_start` 重建。不清的话常驻会话里每派一次子任务就多一条
@@ -1801,6 +2093,7 @@ impl ClaudeStreamState {
                     .map(str::to_string);
                 let state = self.lane(lane);
                 state.text_streamed = false;
+                state.thinking_streamed = false;
                 state.current_message_id = message_id;
                 state.request_closed = false;
                 // 旧请求已计入整轮总量；只复位本车道的当前快照。
@@ -1849,6 +2142,35 @@ impl ClaudeStreamState {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                match block_type.as_str() {
+                    "text" => {
+                        if let Some(text) = block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                        {
+                            self.lane(lane).text_streamed = true;
+                            if let Some(parent) = lane {
+                                self.push_sidechain_preview(parent, text, false, sink);
+                            } else {
+                                self.emit_text(sink, text.to_owned());
+                            }
+                        }
+                    }
+                    "thinking" if !sidechain => {
+                        if let Some(text) = block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .filter(|text| !text.is_empty())
+                        {
+                            self.lane(lane).thinking_streamed = true;
+                            sink(UnifiedAgentEvent::ThinkingDelta {
+                                delta: text.to_owned(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
                 let pending = PendingContentBlock {
                     block_type,
                     id: block.get("id").and_then(|v| v.as_str()).map(str::to_string),
@@ -1886,6 +2208,7 @@ impl ClaudeStreamState {
                             if let Some(text) = delta.get("thinking").and_then(|v| v.as_str()) {
                                 if !text.is_empty() {
                                     self.retry_status_seen = false;
+                                    self.lane(lane).thinking_streamed = true;
                                 }
                                 sink(UnifiedAgentEvent::ThinkingDelta {
                                     delta: text.to_string(),
@@ -1918,7 +2241,7 @@ impl ClaudeStreamState {
                 let Some(state) = removed else {
                     return;
                 };
-                if state.block_type != "tool_use" {
+                if !is_claude_tool_use(&state.block_type) {
                     return;
                 }
                 let id = state.id.unwrap_or_else(|| "tool".to_string());
@@ -1937,14 +2260,7 @@ impl ClaudeStreamState {
                     }
                     return;
                 }
-                if self.streamed_tool_use_ids.contains(&id) {
-                    return;
-                }
-                self.streamed_tool_use_ids.insert(id.clone());
-                if is_claude_subagent_call(&name) {
-                    self.spawn_tool_use_ids.insert(id.clone());
-                }
-                sink(UnifiedAgentEvent::ToolUse { id, name, input });
+                self.emit_tool_use(id, name, input, sink);
             }
             _ => {}
         }
@@ -1954,6 +2270,97 @@ impl ClaudeStreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_tool_results_keep_readable_output_and_typed_metadata() {
+        let events = run(&[
+            r#"{"type":"assistant","message":{"content":[
+                {"type":"server_tool_use","id":"search","name":"WebSearch","input":{"query":"rust"}},
+                {"type":"web_search_tool_result","tool_use_id":"search","content":[{"type":"web_search_result","title":"Rust","url":"https://rust-lang.org","snippet":"Language"}]},
+                {"type":"mcp_tool_use","id":"mcp","name":"mcp__docs__read","input":{}},
+                {"type":"mcp_tool_result","tool_use_id":"mcp","content":[{"type":"text","text":"Read"},{"type":"image","source":{"data":"must not appear"}}]},
+                {"type":"server_tool_use","id":"fetch","name":"WebFetch","input":{}},
+                {"type":"web_fetch_tool_result","tool_use_id":"fetch","content":{"type":"web_fetch_tool_result_error","error_code":"unavailable"}},
+                {"type":"tool_use","id":"bash","name":"Bash","input":{}},
+                {"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"/work/main.rs"}},
+                {"type":"tool_use","id":"list","name":"TaskList","input":{}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"bash","content":"wrapper","is_error":true}],"tool_use_result":{"stdout":"out","stderr":"err","exitCode":130,"interrupted":true}}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"edit","content":"Changed"}],"tool_use_result":{"structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-before","+after"]}]}}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"list","content":"1 task found"}],"tool_use_result":{"tasks":[{"id":"1","subject":"Test","status":"pending"}]}}}"#,
+        ]);
+        let calls = events
+            .iter()
+            .filter(|event| matches!(event, UnifiedAgentEvent::ToolUse { .. }))
+            .count();
+        assert_eq!(calls, 6);
+        let result = |id: &str| {
+            events
+                .iter()
+                .find_map(|event| match event {
+                    UnifiedAgentEvent::ToolResult {
+                        tool_use_id,
+                        content,
+                        structured_content,
+                        is_error,
+                    } if tool_use_id == id => {
+                        Some((content.as_str(), structured_content.as_ref(), *is_error))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {id}: {events:?}"))
+        };
+        assert_eq!(
+            result("search").1.unwrap(),
+            &json!({"citations":[{"title":"Rust","url":"https://rust-lang.org","snippet":"Language"}]})
+        );
+        assert_eq!(result("mcp"), ("Read\n[image]", None, false));
+        assert_eq!(result("fetch"), ("unavailable", None, true));
+        assert_eq!(
+            result("bash"),
+            (
+                "out\nerr",
+                Some(&json!({"exitCode":130,"status":"interrupted","interrupted":true})),
+                false
+            )
+        );
+        assert_eq!(
+            result("edit").1.unwrap(),
+            &json!({
+                "filePath":"/work/main.rs","diff":"--- /work/main.rs\n+++ /work/main.rs\n@@ -1,1 +1,1 @@\n-before\n+after\n"
+            })
+        );
+        assert_eq!(result("list").1.unwrap()["tasks"][0]["subject"], "Test");
+    }
+
+    #[test]
+    fn resolves_auth_marker_against_the_final_http_status() {
+        let events = run(&[
+            r#"{"type":"assistant","error":"authentication_failed","message":{"content":[]}}"#,
+            r#"{"type":"result","subtype":"error_during_execution","api_error_status":403,"errors":["authentication_failed"]}"#,
+        ]);
+        assert_eq!(errors(&events), ["HTTP 403 permission_error"]);
+    }
+
+    #[test]
+    fn streamed_block_seeds_and_snapshot_thinking_each_emit_once() {
+        let events = run(&[
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"seed"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" thought"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"seed text"}}}"#,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":"seed thought"},{"type":"text","text":"seed text"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"thinking","thinking":"snapshot"}]}}"#,
+        ]);
+        let thinking: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                UnifiedAgentEvent::ThinkingDelta { delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, ["seed", " thought", "snapshot"]);
+        assert_eq!(texts(&events), "seed text");
+    }
 
     #[test]
     fn parses_text_delta_from_stream_event() {
@@ -2162,7 +2569,7 @@ mod tests {
         ]);
         assert!(matches!(
             &events[..],
-            [UnifiedAgentEvent::ToolResult { content, .. }] if content.starts_with("[{")
+            [UnifiedAgentEvent::ToolResult { content, .. }] if content == "Async agent launched successfully."
         ));
     }
 
@@ -2846,7 +3253,9 @@ mod tests {
         let events = run(&[
             r#"{"type":"system","subtype":"status","status":"compacting","uuid":"u-1","session_id":"s-1"}"#,
         ]);
-        assert!(texts(&events).contains("正在压缩上下文"), "{events:?}");
+        assert!(
+            matches!(events.as_slice(), [UnifiedAgentEvent::StatusNote { text }] if text.contains("正在压缩上下文"))
+        );
         assert!(
             !events
                 .iter()
@@ -2881,7 +3290,9 @@ mod tests {
             r#"{"type":"system","subtype":"status","status":null,"compact_result":"failed",
                "compact_error":"context too large to summarize","uuid":"u","session_id":"s"}"#,
         ]);
-        let note = texts(&events);
+        let [UnifiedAgentEvent::StatusNote { text: note }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
         assert!(note.contains("压缩上下文失败"), "{note}");
         assert!(
             note.contains("context too large to summarize"),
@@ -2898,7 +3309,9 @@ mod tests {
         let events = run(&[
             r#"{"type":"system","subtype":"status","status":"compacting","compact_result":"failed"}"#,
         ]);
-        let note = texts(&events);
+        let [UnifiedAgentEvent::StatusNote { text: note }] = events.as_slice() else {
+            panic!("{events:?}");
+        };
         assert!(note.contains("压缩上下文失败"), "{note}");
         // 同一条 status 不能既报「正在压缩」又报「失败」。
         assert!(!note.contains("正在压缩"), "{note}");
@@ -2909,7 +3322,9 @@ mod tests {
         let events = run(&[
             r#"{"type":"system","subtype":"status","status":null,"compact_result":"success","permissionMode":"bypassPermissions"}"#,
         ]);
-        assert!(texts(&events).contains("已完成上下文压缩"), "{events:?}");
+        assert!(
+            matches!(events.as_slice(), [UnifiedAgentEvent::StatusNote { text }] if text.contains("已完成上下文压缩"))
+        );
     }
 
     /// 未来新增的 compact_result 取值一律安全忽略（spec 第 10 条）。
@@ -3004,8 +3419,10 @@ mod tests {
     /// 认证 / 计费 / 上游故障类走 Error 通道，由 `errors::classify` 给可操作中文（spec 第 5 条）。
     #[test]
     fn assistant_auth_error_goes_to_the_error_channel() {
-        let events = run(&[r#"{"type":"assistant","error":"authentication_failed",
-               "message":{"id":"m-1","role":"assistant","content":[]}}"#]);
+        let events = run(&[
+            r#"{"type":"assistant","error":"authentication_failed","api_error_status":401,
+               "message":{"id":"m-1","role":"assistant","content":[]}}"#,
+        ]);
         let messages = errors(&events);
         assert_eq!(messages.len(), 1, "{events:?}");
         let classified = crate::external_agents::errors::classify(&messages[0], None, "", "claude");

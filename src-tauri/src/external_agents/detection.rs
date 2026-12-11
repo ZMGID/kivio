@@ -1564,10 +1564,17 @@ fn parse_opencode_catalog(stdout: &str) -> Option<ProbeModelsOutput> {
         id: String,
     }
     #[derive(Deserialize)]
+    struct Limit {
+        input: Option<u32>,
+        context: Option<u32>,
+    }
+    #[derive(Deserialize)]
     struct Model {
         id: String,
         #[serde(rename = "providerID")]
         provider_id: String,
+        name: Option<String>,
+        limit: Option<Limit>,
         variants: Vec<Variant>,
     }
     #[derive(Deserialize)]
@@ -1606,10 +1613,18 @@ fn parse_opencode_catalog(stdout: &str) -> Option<ProbeModelsOutput> {
         }
         reasoning_by_model.insert(id.clone(), options);
         models.push(RuntimeModelOption {
-            label: id.clone(),
+            label: model
+                .name
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| id.clone()),
             id,
             capabilities: None,
-            context_window_tokens: None,
+            context_window_tokens: model.limit.and_then(|limit| {
+                limit
+                    .input
+                    .filter(|size| *size > 0)
+                    .or(limit.context.filter(|size| *size > 0))
+            }),
         });
     }
     (models.len() > 1).then(|| probe_ok(models, None, None, Vec::new(), reasoning_by_model))
@@ -1929,11 +1944,24 @@ mod tests {
     fn opencode_catalog_preserves_model_specific_variants() {
         let probe = parse_opencode_catalog(r#"{"data":[
             {"providerID":"custom","id":"deep/model","variants":[{"id":"low"},{"id":"high"},{"id":"custom-budget"},{"id":"high"},{"id":""}]},
-            {"providerID":"other","id":"deep/model","variants":[{"id":"max"}]},
-            {"providerID":"custom","id":"plain","variants":[]},
+            {"providerID":"other","id":"deep/model","name":"Deep Model","limit":{"input":123456,"context":200000},"variants":[{"id":"max"}]},
+            {"providerID":"custom","id":"plain","limit":{"context":64000},"variants":[]},
             {"providerID":"custom","id":"deep/model","variants":[]}
         ]}"#).unwrap();
         assert_eq!(probe.models.len(), 4);
+        let model = probe
+            .models
+            .iter()
+            .find(|model| model.id == "other/deep/model")
+            .unwrap();
+        assert_eq!(model.label, "Deep Model");
+        assert_eq!(model.context_window_tokens, Some(123456));
+        let plain = probe
+            .models
+            .iter()
+            .find(|model| model.id == "custom/plain")
+            .unwrap();
+        assert_eq!(plain.context_window_tokens, Some(64000));
         let ids = |model: &str| {
             probe.reasoning_by_model[model]
                 .iter()

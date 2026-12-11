@@ -110,6 +110,7 @@ const CODECS: &[AskUserCodec] = &[
         opens_host: false,
     },
     acp_form_codec("grok"),
+    acp_form_codec("gemini"),
     AskUserCodec {
         parse: |input| parse_elicitation_fields(input, FormSource::Kimi),
         ..acp_form_codec("kimi")
@@ -218,16 +219,17 @@ fn elicitation_properties(input: &Value) -> Option<(&serde_json::Map<String, Val
     let schema_object = schema.as_object()?;
     if schema["type"] != "object"
         || schema_object.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "type"
-                    | "properties"
-                    | "required"
-                    | "additionalProperties"
-                    | "title"
-                    | "description"
-                    | "$schema"
-            )
+            !schema_annotation(key)
+                && !matches!(
+                    key.as_str(),
+                    "type"
+                        | "properties"
+                        | "required"
+                        | "additionalProperties"
+                        | "title"
+                        | "description"
+                        | "$schema"
+                )
         })
         || schema
             .get("additionalProperties")
@@ -252,6 +254,31 @@ fn elicitation_properties(input: &Value) -> Option<(&serde_json::Map<String, Val
     Some((properties, required))
 }
 
+fn schema_annotation(key: &str) -> bool {
+    matches!(
+        key,
+        "default" | "$defs" | "$id" | "$comment" | "$schema" | "examples" | "deprecated"
+    )
+}
+
+fn without_schema_annotations(schema: &Value) -> Value {
+    let mut schema = schema.clone();
+    if let Some(fields) = schema.as_object_mut() {
+        fields.retain(|key, _| !schema_annotation(key));
+        if let Some(items) = fields.get_mut("items") {
+            *items = without_schema_annotations(items);
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(choices) = fields.get_mut(key).and_then(Value::as_array_mut) {
+                for choice in choices {
+                    *choice = without_schema_annotations(choice);
+                }
+            }
+        }
+    }
+    schema
+}
+
 fn parse_mcp_elicitation(input: &Value) -> Option<AskUserPromptPayload> {
     parse_elicitation_fields(input, FormSource::Mcp)
 }
@@ -268,55 +295,73 @@ fn parse_elicitation_fields(input: &Value, source: FormSource) -> Option<AskUser
     use crate::chat::ask_user::FormChoices;
     let (properties, required) = elicitation_properties(input)?;
     let is_required = |id: &str| required.iter().any(|value| value.as_str() == Some(id));
-    // OpenCode explicitly marks its optional free-text companions. A real form field
-    // with the same suffix, or extra constraints, must remain independently answerable.
-    let mut companions = std::collections::HashSet::new();
-    if source == FormSource::OpenCode {
-        for (name, field) in properties {
-            let Some(owner) = name.strip_suffix("_custom") else {
+    let properties: serde_json::Map<String, Value> = properties
+        .iter()
+        .map(|(id, schema)| (id.clone(), without_schema_annotations(schema)))
+        .collect();
+    let mut companions = std::collections::HashMap::new();
+    if source != FormSource::Mcp {
+        for (name, field) in &properties {
+            let owner = name
+                .strip_suffix("__other")
+                .or_else(|| name.strip_suffix("_other"))
+                .or_else(|| {
+                    (source == FormSource::OpenCode)
+                        .then(|| name.strip_suffix("_custom"))
+                        .flatten()
+                });
+            let Some((owner, primary)) =
+                owner.and_then(|owner| properties.get(owner).map(|primary| (owner, primary)))
+            else {
                 continue;
             };
-            let Some(primary) = properties.get(owner) else {
-                continue;
-            };
-            let expected = if primary["type"] == "array" {
-                "Add your own answer"
-            } else {
-                "Type your own answer"
-            };
+            let open_code_marked = !name.ends_with("_custom")
+                || field["description"]
+                    == if primary["type"] == "array" {
+                        "Add your own answer"
+                    } else {
+                        "Type your own answer"
+                    };
             if !is_required(name)
                 && !is_required(owner)
+                && open_code_marked
                 && FormChoices::parse(primary).is_some()
                 && primary.get("minItems").is_none()
                 && primary.get("maxItems").is_none()
                 && field["type"] == "string"
-                && field["description"] == expected
-                && field.as_object()?.iter().all(|(k, v)| {
-                    matches!(k.as_str(), "type" | "title" | "description") && v.is_string()
-                })
+                && field
+                    .as_object()?
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "type" | "title" | "description"))
             {
-                companions.insert(name.as_str());
+                let chosen = companions.entry(owner).or_insert(name.as_str());
+                if name.ends_with("__other")
+                    || (!chosen.ends_with("_other") && name.ends_with("_other"))
+                {
+                    *chosen = name;
+                }
             }
         }
     }
     if source == FormSource::Mcp && properties.len() > 4 {
         return None;
     }
+    let question_count = properties.len() - companions.len();
     let message = json_str(input, "message");
     // Kimi puts the full wording in the message, and only the short header in each qN.
     let kimi_questions = message
         .filter(|_| source == FormSource::Kimi)
         .map(|text| {
-            if properties.len() == 1 {
+            if question_count == 1 {
                 vec![text]
             } else {
                 text.lines().collect()
             }
         })
-        .filter(|lines| lines.len() == properties.len());
+        .filter(|lines| lines.len() == question_count);
     let mut questions = Vec::new();
-    for (id, property) in properties {
-        if companions.contains(id.as_str()) {
+    for (id, property) in &properties {
+        if companions.values().any(|companion| *companion == id) {
             continue;
         }
         let choices = FormChoices::parse(property);
@@ -332,7 +377,7 @@ fn parse_elicitation_fields(input: &Value, source: FormSource) -> Option<AskUser
         });
         let title = kimi_text
             .or_else(|| json_str(property, "title"))
-            .or(if properties.len() == 1 { message } else { None })
+            .or(if question_count == 1 { message } else { None })
             .unwrap_or(id);
         let description = json_str(property, "description");
         let mut prompt = match description {
@@ -387,8 +432,7 @@ fn parse_elicitation_fields(input: &Value, source: FormSource) -> Option<AskUser
             id: id.clone(),
             prompt,
             allow_multiple: property["type"] == "array",
-            allow_custom: options.is_empty()
-                || companions.contains(format!("{id}_custom").as_str()),
+            allow_custom: options.is_empty() || companions.contains_key(id.as_str()),
             options,
         });
     }
@@ -420,7 +464,7 @@ fn elicitation_answers(
 }
 
 fn encode_mcp_elicitation(
-    _original_input: &Value,
+    original_input: &Value,
     prompt: &AskUserPromptPayload,
     answered: &AskUserResponseResult,
 ) -> Value {
@@ -441,10 +485,18 @@ fn encode_mcp_elicitation(
         }
         if question.allow_custom && !question.options.is_empty() {
             if let Some(text) = &answer.custom_text {
-                content.insert(
-                    format!("{}_custom", question.id),
-                    Value::String(text.clone()),
-                );
+                let fields = elicitation_schema(original_input)
+                    .and_then(|schema| schema["properties"].as_object());
+                if let Some(key) = ["__other", "_other", "_custom"]
+                    .iter()
+                    .map(|suffix| format!("{}{suffix}", question.id))
+                    .find(|key| {
+                        fields.is_some_and(|fields| fields.contains_key(key))
+                            && !prompt.questions.iter().any(|other| other.id == *key)
+                    })
+                {
+                    content.insert(key, Value::String(text.clone()));
+                }
             }
         }
     }
@@ -458,15 +510,17 @@ fn parse_antigravity_elicitation(input: &Value) -> Option<AskUserPromptPayload> 
             field.get("oneOf").is_some() || field.pointer("/items/anyOf").is_some()
         })
     {
-        return parse_mcp_elicitation(input);
+        return parse_elicitation_fields(input, FormSource::Acp);
     }
     if !required.is_empty() || properties.len() % 2 != 0 {
         return None;
     }
     let only_keys = |value: &Value, keys: &[&str]| {
-        value
-            .as_object()
-            .is_some_and(|object| object.keys().all(|key| keys.contains(&key.as_str())))
+        value.as_object().is_some_and(|object| {
+            object
+                .keys()
+                .all(|key| keys.contains(&key.as_str()) || schema_annotation(key))
+        })
     };
     let mut questions = Vec::new();
     for index in 1..=properties.len() / 2 {
@@ -612,8 +666,9 @@ fn parse_pi_extension_ui(input: &Value) -> Option<AskUserPromptPayload> {
             )
         }
         "input" => (
-            json_str(input, "placeholder")
-                .or_else(|| title.as_deref())
+            title
+                .as_deref()
+                .or_else(|| json_str(input, "placeholder"))
                 .unwrap_or("请输入内容")
                 .to_string(),
             Vec::new(),
@@ -1859,6 +1914,44 @@ mod tests {
                 serde_json::json!({"action":"decline"})
             );
         }
+    }
+
+    #[test]
+    fn batch_a_gemini_forms_round_trip_metadata_and_companion_fields() {
+        let codec = codec_for("gemini", "elicitation/create").unwrap();
+        for suffix in ["_other", "__other"] {
+            let key = format!("drink{suffix}");
+            let input = serde_json::json!({
+                "message":"Choose a drink",
+                "requestedSchema":{"type":"object","$defs":{},"examples":[], "properties":{
+                    "drink":{"type":"string","enum":["Tea","Water"],"default":"Tea","examples":["Tea"]},
+                    (key.clone()):{"type":"string","title":"Other","examples":["Juice"]},
+                }}
+            });
+            let prompt = (codec.parse)(&input).unwrap();
+            assert_eq!(prompt.questions.len(), 1);
+            assert!(prompt.questions[0].allow_custom);
+            assert_eq!(prompt.questions[0].options[1].label, "Water");
+            let answer = AskUserResponseResult {
+                phase: ASK_USER_PHASE_ANSWERED.into(),
+                answers: HashMap::from([(
+                    "drink".into(),
+                    AskUserAnswer {
+                        custom_text: Some("Juice".into()),
+                        selected_option_ids: Vec::new(),
+                    },
+                )]),
+            };
+            assert_eq!(
+                (codec.encode)(&input, &prompt, &answer),
+                serde_json::json!({"action":"accept","content":{(key):"Juice"}})
+            );
+        }
+        let prompt = parse_pi_extension_ui(&serde_json::json!({
+            "method":"input", "title":"Which branch should I use?", "placeholder":"main"
+        }))
+        .unwrap();
+        assert_eq!(prompt.questions[0].prompt, "Which branch should I use?");
     }
 
     #[test]

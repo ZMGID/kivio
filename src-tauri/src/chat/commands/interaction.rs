@@ -1235,16 +1235,23 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     let nested_input = parsed
         .as_ref()
         .and_then(|value| value.get("rawInput").or_else(|| value.get("args")));
+    let get = |name: &str| {
+        [
+            parsed.as_ref(),
+            nested_input,
+            parsed.as_ref().and_then(|value| value.get("_meta")),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.get(name))
+        .find(|value| !value.is_null() && value.as_str().is_none_or(|text| !text.trim().is_empty()))
+    };
     let field = |names: &[&str]| -> Option<String> {
         names.iter().find_map(|name| {
-            parsed
-                .as_ref()
-                .and_then(|value| value.get(*name))
-                .or_else(|| nested_input.and_then(|value| value.get(*name)))
-                .and_then(|value| value.as_str())
-                .map(str::trim)
+            get(name)
+                .and_then(Value::as_str)
+                .map(strip_control_chars)
                 .filter(|value| !value.is_empty())
-                .map(str::to_string)
         })
     };
     let approval_warning = parsed
@@ -1294,7 +1301,8 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
         (
             name @ ("bash" | "run_command" | "write_stdin" | "open_url" | "write" | "edit" | "read"
             | "write_file" | "edit_file" | "read_file" | "notebookedit" | "exitplanmode"
-            | "enterplanmode"),
+            | "enterplanmode" | "shell" | "apply_patch" | "glob" | "grep" | "powershell"
+            | "exec_command" | "commandexecution" | "mcp tool approval"),
             _,
         ) => name,
         (name, _) if name == crate::chat::interaction_state::DELEGATED_RUNTIME_APPROVAL => name,
@@ -1320,9 +1328,16 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 lines.push(format!("任务：{}", truncate_chars(&task, 600)));
             }
         }
-        "bash" | "run_command" | "write_stdin" => {
-            if let Some(command) = field(&["command", "CommandLine", "commandLine", "command_line"])
-            {
+        "bash" | "run_command" | "write_stdin" | "shell" | "powershell" | "exec_command"
+        | "commandexecution" => {
+            if let Some(command) = field(&[
+                "command",
+                "CommandLine",
+                "commandLine",
+                "command_line",
+                "shell",
+                "chars",
+            ]) {
                 target = Some(truncate_chars(
                     command.lines().next().unwrap_or(&command),
                     120,
@@ -1339,6 +1354,25 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             ]) {
                 lines.push(format!("Working directory: {cwd}"));
             }
+            if let Some(reason) = field(&["reason"]) {
+                lines.push(truncate_chars(&reason, 400));
+            }
+        }
+        "mcp tool approval" => {
+            let server = field(&["serverName", "server_name", "server"]);
+            let tool = field(&["toolName", "tool_name", "name"]);
+            target = match (&server, &tool) {
+                (Some(server), Some(tool)) => Some(format!("{server} / {tool}")),
+                _ => tool.or(server),
+            };
+            lines.push(
+                field(&["message", "reason", "description"]).unwrap_or_else(|| {
+                    target.as_ref().map_or_else(
+                        || "Allow this MCP tool call?".to_owned(),
+                        |target| format!("Allow MCP tool {target}?"),
+                    )
+                }),
+            );
         }
         // claude 转来的 MCP URL 请求（如登录）：卡片要露出完整链接和是哪个服务器在要。
         "open_url" => {
@@ -1353,11 +1387,14 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 lines.push(truncate_chars(&reason, 400));
             }
         }
-        "write" | "edit" | "read" | "write_file" | "edit_file" | "read_file" | "notebookedit" => {
+        "write" | "edit" | "read" | "write_file" | "edit_file" | "read_file" | "notebookedit"
+        | "apply_patch" | "glob" | "grep" => {
             if let Some(path) = field(&[
                 "path",
                 "Path",
                 "file_path",
+                "filePath",
+                "subpath",
                 "TargetFile",
                 "target_file",
                 "AbsolutePath",
@@ -1368,9 +1405,19 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                 target = Some(path.clone());
                 lines.push(path);
             }
-            if record.name.eq_ignore_ascii_case("edit")
-                || record.name.eq_ignore_ascii_case("edit_file")
-            {
+            if let Some(pattern) = field(&["glob_pattern", "globPattern", "pattern"]) {
+                target.get_or_insert_with(|| pattern.clone());
+                lines.push(format!("Pattern: {pattern}"));
+            }
+            if normalized_name == "apply_patch" {
+                if let Some(patch) = field(&["patch", "patchText", "patch_text", "input"]) {
+                    lines.push(truncate_chars(&patch, 800));
+                }
+            }
+            if let Some(reason) = field(&["reason"]) {
+                lines.push(truncate_chars(&reason, 400));
+            }
+            if matches!(normalized_name, "edit" | "edit_file") {
                 // Current shape: edits: [{old_string, new_string}, ...]. Preview the
                 // first edit's old_string; fall back to the legacy single-edit field.
                 let first_old = parsed
@@ -1378,12 +1425,12 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
                     .and_then(|value| value.get("edits"))
                     .and_then(|value| value.as_array())
                     .and_then(|edits| edits.first())
-                    .and_then(|edit| edit.get("old_string"))
+                    .and_then(|edit| edit.get("old_string").or_else(|| edit.get("oldString")))
                     .and_then(|value| value.as_str())
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .map(str::to_string)
-                    .or_else(|| field(&["old_string", "old"]));
+                    .or_else(|| field(&["old_string", "oldString", "old"]));
                 if let Some(old) = first_old {
                     lines.push(format!("Replace: {}", truncate_chars(&old, 180)));
                 }
@@ -1427,13 +1474,13 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             {
                 lines.push("Network access".to_string());
             }
-            if let Some(writes) = parsed
-                .as_ref()
-                .and_then(|value| value.pointer("/permissions/fileSystem/write"))
-                .and_then(Value::as_array)
-            {
-                for path in writes.iter().filter_map(Value::as_str) {
-                    lines.push(format!("Write: {path}"));
+            for (access, label) in [("read", "Read"), ("write", "Write")] {
+                if let Some(paths) =
+                    get("permissions").and_then(|value| value["fileSystem"][access].as_array())
+                {
+                    for path in paths.iter().filter_map(Value::as_str) {
+                        lines.push(format!("{label}: {path}"));
+                    }
                 }
             }
             if let Some(entries) = parsed
@@ -1455,6 +1502,12 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
             }
         }
         _ => {}
+    }
+
+    if acp_kind == "execute" && !lines.is_empty() {
+        if let Some(title) = field(&["title"]).filter(|title| !lines.contains(title)) {
+            lines.push(title);
+        }
     }
 
     // ACP `session/request_permission` 的 toolCall（OpenCode 等）：`{title, kind, rawInput,
@@ -1511,5 +1564,70 @@ pub(super) fn format_tool_approval_summary(record: &ToolCallRecord) -> ToolAppro
     ToolApprovalSummary {
         target: if lines.is_empty() { None } else { target },
         detail,
+    }
+}
+
+#[cfg(test)]
+mod batch_a_tests {
+    use super::*;
+
+    #[test]
+    fn approval_summaries_expose_provider_parameters_in_human_readable_form() {
+        for (name, arguments, target, detail) in [
+            (
+                "shell",
+                serde_json::json!({"rawInput":{"shell":"npm test","reason":"Run checks"}}),
+                Some("npm test"),
+                "Run checks",
+            ),
+            (
+                "write_stdin",
+                serde_json::json!({"chars":"yes","reason":"Finish command"}),
+                Some("yes"),
+                "Finish command",
+            ),
+            (
+                "Edit",
+                serde_json::json!({"filePath":"notes.txt","oldString":"before"}),
+                Some("notes.txt"),
+                "Replace: before",
+            ),
+            (
+                "apply_patch",
+                serde_json::json!({"patch":"*** Update File: notes.txt"}),
+                None,
+                "*** Update File: notes.txt",
+            ),
+            (
+                "glob",
+                serde_json::json!({"subpath":"src","glob_pattern":"**/*.rs"}),
+                Some("src"),
+                "Pattern: **/*.rs",
+            ),
+            (
+                "request_permissions",
+                serde_json::json!({"cwd":"/tmp","permissions":{"fileSystem":{"read":["src"],"write":["out"]}}}),
+                Some("/tmp"),
+                "Read: src",
+            ),
+            (
+                "MCP tool approval",
+                serde_json::json!({"_meta":{"serverName":"Calendar","toolName":"list"}}),
+                Some("Calendar / list"),
+                "Allow MCP tool Calendar / list?",
+            ),
+        ] {
+            let record: ToolCallRecord = serde_json::from_value(serde_json::json!({
+                "id":"call", "name":name, "arguments":arguments.to_string(), "status":"pending",
+            }))
+            .unwrap();
+            let summary = format_tool_approval_summary(&record);
+            assert_eq!(summary.target.as_deref(), target, "{name}");
+            assert!(
+                summary.detail.contains(detail),
+                "{name}: {}",
+                summary.detail
+            );
+        }
     }
 }

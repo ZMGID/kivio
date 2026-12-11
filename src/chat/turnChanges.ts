@@ -167,11 +167,12 @@ export async function loadTurnChangesPatch(
 }
 
 function cleanDisplayPath(raw: string): string {
-  return raw
+  const trimmed = raw
     .replace(/^(\\\\\?\\|\/\/\?\/)/, '')
     .replace(/\\/g, '/')
     .replace(/^\.\//, '')
     .trim()
+  return trimmed.startsWith('@') && trimmed.slice(1).includes('/') ? trimmed.slice(1) : trimmed
 }
 
 function splitDisplayPath(path: string): { basename: string; directory: string } {

@@ -68,7 +68,8 @@ async fn offline_replay_recorded_pi_turn_emits_text_usage_and_delivery() {
     let text: String = events
         .iter()
         .filter_map(|event| match event {
-            UnifiedAgentEvent::TextDelta { delta } => Some(delta.as_str()),
+            UnifiedAgentEvent::TextDelta { delta }
+            | UnifiedAgentEvent::TextItemDelta { delta, .. } => Some(delta.as_str()),
             _ => None,
         })
         .collect();
@@ -99,4 +100,115 @@ async fn offline_replay_recorded_pi_turn_emits_text_usage_and_delivery() {
     let serialized = serde_json::to_string(&records).unwrap();
     assert!(!serialized.contains("fixture simple ok"));
     assert!(!serialized.contains("The user wants me"));
+}
+
+#[tokio::test]
+async fn pi_replay_survives_extension_output_and_auto_compaction_retry() {
+    let frames = [
+        "extension initialized",
+        r#"{"type":"agent_start"}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"error","reason":"error"}}"#,
+        r#"{"type":"turn_end","message":{"stopReason":"error","errorMessage":"context overflow"}}"#,
+        r#"{"type":"compaction_start"}"#,
+        r#"{"type":"compaction_end","willRetry":true,"result":{"tokensBefore":900,"estimatedTokensAfter":100}}"#,
+        r#"{"type":"extension_error","extensionPath":"notice.mjs","event":"turn_end","error":"extension warning"}"#,
+        r#"{"type":"extension_ui_request","method":"setStatus","statusText":"\u001b[31mRendering\u001b[0m"}"#,
+        r#"{"type":"extension_ui_request","method":"setStatus","statusText":""}"#,
+        r#"{"type":"message_end","message":{"role":"custom","display":true,"content":"custom notice"}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"stale"}} "#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":0}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"fresh reasoning"}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":0}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"recovered"}}"#,
+        r#"{"type":"agent_settled","aborted":false}"#,
+    ].join("\n") + "\n";
+    let mut reader = BufReader::new(frames.as_bytes()).lines();
+    let stdin = Arc::new(Mutex::new(tokio::io::sink()));
+    let mut events = Vec::new();
+    drain_pi_rpc_lines(
+        &mut reader,
+        &stdin,
+        &mut |event| events.push(event),
+        None,
+        None,
+        || false,
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let mut notices = Vec::new();
+    let mut thinking = String::new();
+    let mut answer = String::new();
+    for event in events {
+        match event {
+            UnifiedAgentEvent::Error { message } => panic!("recovered turn failed: {message}"),
+            UnifiedAgentEvent::StatusNote { text } => notices.push(text),
+            UnifiedAgentEvent::ThinkingDelta { delta } => thinking.push_str(&delta),
+            UnifiedAgentEvent::TextDelta { delta } => answer.push_str(&delta),
+            _ => {}
+        }
+    }
+    assert_eq!(thinking, "fresh reasoning");
+    assert_eq!(answer, "recovered");
+    assert!(notices
+        .iter()
+        .any(|note| note.contains("notice.mjs · turn_end · extension warning")));
+    assert!(notices.ends_with(&[
+        "Rendering".to_owned(),
+        String::new(),
+        "custom notice".to_owned()
+    ]));
+}
+
+#[tokio::test]
+async fn manual_compaction_abort_settles_with_or_without_a_compact_response() {
+    for responsive in [true, false] {
+        let (stdout, mut peer_stdout) = tokio::io::duplex(1024);
+        let mut reader = BufReader::new(stdout).lines();
+        let stdin = Arc::new(Mutex::new(tokio::io::sink()));
+        peer_stdout
+            .write_all(b"{\"type\":\"compaction_start\"}\n")
+            .await
+            .unwrap();
+        if responsive {
+            peer_stdout.write_all(concat!(
+                "{\"type\":\"compaction_end\",\"reason\":\"manual\",\"aborted\":true}\n",
+                "{\"type\":\"response\",\"id\":1,\"command\":\"compact\",\"success\":false,\"error\":\"Interrupted\"}\n",
+            ).as_bytes()).await.unwrap();
+        }
+        let mut events = Vec::new();
+        let result = timeout(
+            Duration::from_secs(2),
+            drain_pi_rpc_lines(
+                &mut reader,
+                &stdin,
+                &mut |event| events.push(event),
+                None,
+                None,
+                || !responsive,
+                None,
+                true,
+                true,
+            ),
+        )
+        .await
+        .expect("manual compact drains within the cancel deadline");
+        let expected = if responsive {
+            "cancelled"
+        } else {
+            crate::external_agents::session::live::CANCELLED_SESSION_LOST
+        };
+        assert_eq!(result, Err(expected.to_owned()));
+        assert!(
+            matches!(events.last(), Some(UnifiedAgentEvent::StatusNote { text }) if text.is_empty())
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            UnifiedAgentEvent::Error { .. } | UnifiedAgentEvent::CliCompacted { .. }
+        )));
+        drop(peer_stdout);
+    }
 }

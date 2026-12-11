@@ -269,6 +269,21 @@ describe('StreamStatusLine', () => {
     expect(screen.getByText(/等待协作看板更新/)).toBeTruthy()
     expect(screen.getByTestId('blob').dataset.mood).toBe('wait')
     expect(screen.queryByText(/1 running/)).toBeNull()
+
+    patchSnapshot({
+      toolCalls: [
+        {
+          id: 'codex-cmd-1',
+          name: 'Bash',
+          status: 'running',
+          source: 'external_cli',
+          arguments: { command: 'cargo test --workspace' },
+        },
+      ],
+    })
+    rerender(<StreamStatusLine active lang="zh" />)
+    act(() => { vi.advanceTimersByTime(250) })
+    expect(screen.getByText(/等待后台命令完成 · cargo test --workspace/)).toBeTruthy()
   })
 
   it('生成结束且没翻车：进「搞定」窗口，到点回闲置', () => {

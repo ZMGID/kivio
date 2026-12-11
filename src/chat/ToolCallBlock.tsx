@@ -37,6 +37,7 @@ import { HistoricalToolResult } from './HistoricalToolResult'
 import {
   compactTaskId,
   parseAntigravityCommandOutput,
+  sanitizeCommandOutputText,
   type AntigravityCommandResultView,
   type CommandCheckStatus,
 } from './antigravityCommandOutput'
@@ -131,8 +132,13 @@ function toolActionName(toolCall: ToolCallRecord): string {
  *  claude Code 的内置工具用 `file_path`（NotebookEdit 用 `notebook_path`），Kivio 原生工具
  *  用 `path`。只读 `path` 的话，即便工具名归一化对上了，claude 的 Read/Write/Edit 依然拿不到
  *  目标 —— 名字和字段名是两处**各自独立**的错配。 */
+function stripPiAtPrefix(raw: string): string {
+  const trimmed = raw.trim()
+  return trimmed.startsWith('@') && /[\\/]/.test(trimmed.slice(1)) ? trimmed.slice(1) : trimmed
+}
+
 function toolPathArgument(args: Record<string, unknown> | null): string {
-  return firstString(
+  return stripPiAtPrefix(firstString(
     args?.path,
     args?.file_path,
     args?.filePath,
@@ -146,7 +152,7 @@ function toolPathArgument(args: Record<string, unknown> | null): string {
     args?.DirectoryPath,
     args?.dir_path,
     args?.directory,
-  )
+  ))
 }
 
 type ToolGlyphComponent = LucideIcon | ComponentType<{ size?: number; strokeWidth?: number; className?: string; 'data-tool-icon'?: string }>
@@ -168,6 +174,7 @@ function isDirectoryReadToolCall(toolCall: ToolCallRecord): boolean {
   const rawResult = toolCall.result_preview ?? toolCall.resultPreview ?? toolCall.result ?? toolCall.output
   if (typeof rawResult === 'string') {
     if (/^\s*\{[\s\S]{0,240}"entries"\s*:\s*\[/.test(rawResult)) return true
+    if (/<type>\s*directory\s*<\/type>/i.test(rawResult) && /<entries>/i.test(rawResult)) return true
   } else if (Array.isArray(objectValue(rawResult)?.entries)) {
     return true
   }
@@ -507,12 +514,13 @@ function runningPartialOutput(toolCall: ToolCallRecord): string {
 
 function StreamingToolOutput({ output }: { output: string }) {
   const ref = useRef<HTMLPreElement>(null)
+  const cleaned = useMemo(() => sanitizeCommandOutputText(output), [output])
   useLayoutEffect(() => {
     if (ref.current) ref.current.scrollTop = ref.current.scrollHeight
-  }, [output])
+  }, [cleaned])
   return (
     <pre ref={ref} tabIndex={0} className="custom-scrollbar max-h-40 overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.5] text-neutral-500">
-      {output}
+      {cleaned}
     </pre>
   )
 }
@@ -816,17 +824,67 @@ function upsertLiveNode(
 function normalizeFileMutationFile(value: unknown): FileMutationFile | null {
   const file = objectValue(value)
   if (!file) return null
-  const path = typeof file.path === 'string' ? file.path.trim() : ''
+  const path = firstString(file.path, file.filePath, file.relativePath, file.movePath).trim()
   if (!path) return null
+  const kindObj = objectValue(file.kind)
+  const operation = firstString(file.operation, file.type, typeof file.kind === 'string' ? file.kind : kindObj?.type) || 'edit'
+  const diff = firstString(file.diff, file.patch)
   return {
     path,
-    operation: typeof file.operation === 'string' ? file.operation : 'edit',
+    operation,
     bytesWritten: numberValue(file.bytesWritten),
     bytes_written: numberValue(file.bytes_written),
     additions: numberValue(file.additions),
     removals: numberValue(file.removals),
-    diff: typeof file.diff === 'string' ? file.diff : '',
+    diff,
   }
+}
+
+function countDiffPlusMinus(diff: string): { additions: number; removals: number } {
+  let additions = 0
+  let removals = 0
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue
+    if (line.startsWith('+')) additions += 1
+    else if (line.startsWith('-')) removals += 1
+  }
+  return { additions, removals }
+}
+
+function acpDiffBlocksToPatch(blocks: unknown[]): { diff: string; files: FileMutationFile[] } {
+  const chunks: string[] = []
+  const files: FileMutationFile[] = []
+  for (const item of blocks) {
+    const block = objectValue(item)
+    if (!block || (block.type && block.type !== 'diff')) continue
+    const path = firstString(block.path, block.filePath).trim()
+    const explicitPatch = firstString(block.patch, block.diff)
+    let blockDiff = explicitPatch
+    if (!blockDiff) {
+      const oldText = stringValue(block.oldText ?? block.old_text)
+      const newText = stringValue(block.newText ?? block.new_text)
+      if (oldText || newText) {
+        const header = path ? `--- a/${path}\n+++ b/${path}\n@@ @@\n` : '@@ @@\n'
+        const removed = oldText ? oldText.split('\n').map((line) => `-${line}`).join('\n') : ''
+        const added = newText ? newText.split('\n').map((line) => `+${line}`).join('\n') : ''
+        blockDiff = `${header}${[removed, added].filter(Boolean).join('\n')}`
+      }
+    }
+    if (blockDiff) {
+      chunks.push(blockDiff)
+      if (path) {
+        const counts = countDiffPlusMinus(blockDiff)
+        files.push({
+          path,
+          operation: 'edit',
+          additions: counts.additions,
+          removals: counts.removals,
+          diff: blockDiff,
+        })
+      }
+    }
+  }
+  return { diff: chunks.join('\n'), files }
 }
 
 // `write`/`edit` are the current Pi-style names. `write_file`/`edit_file` are
@@ -910,49 +968,89 @@ function structuredFileMutation(toolCall: ToolCallRecord): FileMutationStructure
   if (!isFileMutationTool(rawName)) return null
 
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
-  if (!structured) return null
-  if (objectValue(structured.toolDraft)) return null
-  const operation = typeof structured.operation === 'string' ? structured.operation : rawName
-  const files = Array.isArray(structured.files)
+  if (structured && objectValue(structured.toolDraft)) return null
+
+  const rawOutput = objectValue(structured?.rawOutput)
+  const rawMeta = objectValue(rawOutput?.metadata)
+  const args = parsedArguments(toolCall)
+  const rawChanges = !structured && Array.isArray(args?.changes) ? args.changes : null
+
+  const diffBlocks = Array.isArray(structured?.diffBlocks)
+    ? structured.diffBlocks
+    : Array.isArray(structured?.content)
+      ? structured.content.filter((item) => objectValue(item)?.type === 'diff')
+      : []
+  const acpDiff = diffBlocks.length > 0 ? acpDiffBlocksToPatch(diffBlocks) : null
+
+  const rawFileSource = Array.isArray(structured?.files)
     ? structured.files
-      .map((file) => normalizeFileMutationFile(file))
-      .filter((file): file is FileMutationFile => Boolean(file))
-    : []
-  const resolvedPath = typeof structured.resolvedPath === 'string'
-    ? structured.resolvedPath
-    : typeof structured.resolved_path === 'string'
-      ? structured.resolved_path
-      : null
+    : Array.isArray(rawMeta?.files)
+      ? rawMeta.files
+      : rawChanges ?? []
+  const normalizedFiles = rawFileSource
+    .map((file) => normalizeFileMutationFile(file))
+    .filter((file): file is FileMutationFile => Boolean(file))
+  const files = normalizedFiles.length > 0 ? normalizedFiles : (acpDiff?.files ?? [])
+
+  const diff = firstString(
+    structured?.diff,
+    structured?.patch,
+    rawMeta?.diff,
+    rawMeta?.patch,
+    acpDiff?.diff,
+  )
+  const resolvedPath = firstString(
+    structured?.resolvedPath,
+    structured?.resolved_path,
+    structured?.filePath,
+    structured?.file_path,
+  ) || null
 
   const hasMutationShape = Boolean(
-    typeof structured.ok === 'boolean' ||
-    typeof structured.operation === 'string' ||
-    typeof structured.targetTouched === 'boolean' ||
-    typeof structured.target_touched === 'boolean' ||
+    typeof structured?.ok === 'boolean' ||
+    typeof structured?.operation === 'string' ||
+    typeof structured?.targetTouched === 'boolean' ||
+    typeof structured?.target_touched === 'boolean' ||
     resolvedPath ||
     files.length > 0 ||
-    typeof structured.diff === 'string' ||
-    typeof structured.additions === 'number' ||
-    typeof structured.removals === 'number' ||
-    Array.isArray(structured.warnings) ||
-    Array.isArray(structured.diagnostics),
+    Boolean(diff) ||
+    typeof structured?.additions === 'number' ||
+    typeof structured?.removals === 'number' ||
+    Array.isArray(structured?.warnings) ||
+    Array.isArray(structured?.diagnostics),
   )
   if (!hasMutationShape) return null
+
+  const operation = typeof structured?.operation === 'string' ? structured.operation : rawName
+  const hasExplicitCounts = typeof structured?.additions === 'number' || typeof structured?.removals === 'number'
+  let additions = numberValue(structured?.additions)
+  let removals = numberValue(structured?.removals)
+  if (!hasExplicitCounts) {
+    if (diff) {
+      const counts = countDiffPlusMinus(diff)
+      additions = counts.additions
+      removals = counts.removals
+    } else if (files.some((file) => (file.additions ?? 0) > 0 || (file.removals ?? 0) > 0)) {
+      additions = files.reduce((sum, file) => sum + (file.additions ?? 0), 0)
+      removals = files.reduce((sum, file) => sum + (file.removals ?? 0), 0)
+    }
+  }
+
   return {
-    ok: typeof structured.ok === 'boolean' ? structured.ok : true,
+    ok: typeof structured?.ok === 'boolean' ? structured.ok : true,
     operation,
-    targetTouched: typeof structured.targetTouched === 'boolean' ? structured.targetTouched : undefined,
-    target_touched: typeof structured.target_touched === 'boolean' ? structured.target_touched : undefined,
+    targetTouched: typeof structured?.targetTouched === 'boolean' ? structured.targetTouched : undefined,
+    target_touched: typeof structured?.target_touched === 'boolean' ? structured.target_touched : undefined,
     resolvedPath,
     resolved_path: resolvedPath,
     files,
-    bytesWritten: numberValue(structured.bytesWritten),
-    bytes_written: numberValue(structured.bytes_written),
-    additions: numberValue(structured.additions),
-    removals: numberValue(structured.removals),
-    diff: typeof structured.diff === 'string' ? structured.diff : '',
-    warnings: stringArrayValue(structured.warnings),
-    diagnostics: Array.isArray(structured.diagnostics) ? structured.diagnostics : [],
+    bytesWritten: numberValue(structured?.bytesWritten),
+    bytes_written: numberValue(structured?.bytes_written),
+    additions,
+    removals,
+    diff,
+    warnings: stringArrayValue(structured?.warnings),
+    diagnostics: Array.isArray(structured?.diagnostics) ? structured.diagnostics : [],
   }
 }
 
@@ -995,7 +1093,10 @@ function argEditPairs(rawName: string, args: Record<string, unknown> | null): Ar
     return edits
       .map((edit) => objectValue(edit))
       .filter((edit): edit is Record<string, unknown> => Boolean(edit))
-      .map((edit) => ({ old: stringValue(edit.old_string), new: stringValue(edit.new_string) }))
+      .map((edit) => ({
+        old: stringValue(edit.old_string) || stringValue(edit.oldString) || stringValue(edit.oldText) || stringValue(edit.old_text),
+        new: stringValue(edit.new_string) || stringValue(edit.newString) || stringValue(edit.newText) || stringValue(edit.new_text),
+      }))
       .filter((pair) => pair.old || pair.new)
   }
   const chunks = Array.isArray(args?.ReplacementChunks) ? args.ReplacementChunks : null
@@ -1006,8 +1107,17 @@ function argEditPairs(rawName: string, args: Record<string, unknown> | null): Ar
       .map((chunk) => ({ old: stringValue(chunk.TargetContent), new: stringValue(chunk.ReplacementContent) }))
       .filter((pair) => pair.old || pair.new)
   }
-  const oldString = stringValue(args?.old_string) || stringValue(args?.TargetContent)
-  const newString = stringValue(args?.new_string) || stringValue(args?.ReplacementContent)
+  const oldString = stringValue(args?.old_string)
+    || stringValue(args?.oldString)
+    || stringValue(args?.oldText)
+    || stringValue(args?.old_str)
+    || stringValue(args?.TargetContent)
+  const newString = stringValue(args?.new_string)
+    || stringValue(args?.newString)
+    || stringValue(args?.newText)
+    || stringValue(args?.new_str)
+    || stringValue(args?.ReplacementContent)
+    || stringValue(args?.new_source)
   return oldString || newString ? [{ old: oldString, new: newString }] : []
 }
 
@@ -1436,20 +1546,35 @@ interface ReadFileView {
   notices: string[]
 }
 
-/** read 文本结果的结构化内容（就是 ReadFileResult）。图片读取 / 目录清单没有
- *  `content` + `total_lines` 这对字段，返回 null 走通用预览。 */
+function unwrapOpenCodeReadXml(raw: string): ReadFileView | null {
+  const match = /^\s*<path>[\s\S]*?<\/path>\s*<type>\s*(file|directory)\s*<\/type>\s*<(content|entries)>([\s\S]*?)<\/\2>([\s\S]*)$/i.exec(raw)
+  if (!match) return null
+  const body = match[3].replace(/^\n/, '').replace(/\n$/, '')
+  const trailing = match[4].trim()
+  return {
+    startLine: 1,
+    content: body,
+    notices: trailing ? [trailing] : [],
+  }
+}
+
+/** read 文本结果的结构化内容（ReadFileResult 或 OpenCode XML 包装）。 */
 function structuredReadFile(toolCall: ToolCallRecord): ReadFileView | null {
   const rawName = toolRawName(toolCall)
   if (rawName !== 'read' && rawName !== 'read_file') return null
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
-  if (!structured || typeof structured.content !== 'string' || typeof structured.total_lines !== 'number') {
-    return null
+  if (structured && typeof structured.content === 'string' && typeof structured.total_lines === 'number') {
+    return {
+      startLine: numberValue(structured.start_line),
+      content: structured.content,
+      notices: stringArrayValue(structured.warnings),
+    }
   }
-  return {
-    startLine: numberValue(structured.start_line),
-    content: structured.content,
-    notices: stringArrayValue(structured.warnings),
+  const rawText = toolCall.result_preview ?? toolCall.resultPreview ?? (typeof toolCall.result === 'string' ? toolCall.result : '')
+  if (typeof rawText === 'string' && rawText.includes('<path>') && rawText.includes('<type>')) {
+    return unwrapOpenCodeReadXml(rawText)
   }
+  return null
 }
 
 const READ_PREVIEW_MAX_LINES = 12
@@ -1587,7 +1712,7 @@ function getToolTarget(t: I18n, lang: Lang, toolCall: ToolCallRecord): string {
       case 'memory_search':
       case 'session_search':
       case 'search_marketplace':
-        return compactText(firstString(args?.query, stringListTarget(args?.queries)), 140)
+        return compactText(firstString(args?.query, args?.pattern, stringListTarget(args?.queries)), 140)
       case 'memory':
         return compactText([firstString(args?.action), firstString(args?.target, args?.key, args?.content)].filter(Boolean).join(' · '), 140)
       case 'memory_read':
@@ -1829,7 +1954,7 @@ function getArgumentPreview(t: I18n, toolCall: ToolCallRecord): string {
     const commandArgs = shellToolArguments(toolCall, args)
     if (typeof commandArgs?.command === 'string' && commandArgs.command.trim()) {
       const { command, ...options } = commandArgs
-      for (const noiseKey of ['toolSummary', 'WaitMsBeforeAsync', 'NotificationTimeoutSeconds', 'IsDaemon', 'description']) {
+      for (const noiseKey of ['toolSummary', 'WaitMsBeforeAsync', 'NotificationTimeoutSeconds', 'IsDaemon', 'description', 'commandActions']) {
         delete options[noiseKey]
       }
       return Object.keys(options).length ? `${command}\n\n${previewValue(options, 800)}` : command
@@ -2192,7 +2317,7 @@ function DefaultToolCallBlock({
   }, [mcp, toolCall, fileMutation, args])
   const knowledgeHits = useMemo(() => knowledgeSearchHits(toolCall), [toolCall])
   const commandResult = useMemo(
-    () => (partialOutput ? null : parseAntigravityCommandOutput(toolCall, raw, args?.command)),
+    () => (partialOutput ? null : parseAntigravityCommandOutput(toolCall, raw, shellToolArguments(toolCall, args)?.command ?? args?.command)),
     [partialOutput, toolCall, raw, args],
   )
   const structuredResult = webSources || knowledgeHits || advisor?.advice || commandResult

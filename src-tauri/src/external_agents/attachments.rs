@@ -6,6 +6,7 @@
 //! - **文件**：所有协议一律渲染成「文件名/路径/MIME/大小」文本块（对齐 Paseo `uploaded_file`），
 //!   不 inline 内容——CLI 用自己的 read 工具读该路径（附件目录会加进 allowed-dir）。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose, Engine as _};
@@ -20,8 +21,29 @@ pub struct ImageBlock {
     pub path: PathBuf,
 }
 
-/// 按扩展名推断图片 MIME。未知扩展名必须降级，不能把任意字节伪装成 PNG。
+/// Identify images even when the original filename has the wrong extension.
 pub fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let mut header = Vec::with_capacity(14);
+    if path.is_file() {
+        if let Ok(file) = std::fs::File::open(path) {
+            let _ = file.take(14).read_to_end(&mut header);
+        }
+    }
+    sniff_image_mime(&header).or_else(|| image_mime_for_extension(path))
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [137, b'P', b'N', b'G', 13, 10, 26, 10, ..] => Some("image/png"),
+        [255, 216, 255, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        [b'B', b'M', _, _, _, _, 0, 0, 0, 0, _, _, _, _, ..] => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn image_mime_for_extension(path: &Path) -> Option<&'static str> {
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -71,14 +93,6 @@ pub fn load_image_blocks(paths: &[PathBuf], whitelist: &[&str]) -> (Vec<ImageBlo
     let mut native = Vec::new();
     let mut degraded = Vec::new();
     for path in paths {
-        let Some(mime) = image_mime_for_path(path) else {
-            degraded.push(path.clone());
-            continue;
-        };
-        if !mime_allowed(mime, whitelist) {
-            degraded.push(path.clone());
-            continue;
-        }
         if std::fs::metadata(path)
             .map(|metadata| metadata.len() > MAX_NATIVE_IMAGE_BYTES)
             .unwrap_or(false)
@@ -86,13 +100,19 @@ pub fn load_image_blocks(paths: &[PathBuf], whitelist: &[&str]) -> (Vec<ImageBlo
             degraded.push(path.clone());
             continue;
         }
-        match std::fs::read(path) {
-            Ok(bytes) => native.push(ImageBlock {
+        let Ok(bytes) = std::fs::read(path) else {
+            degraded.push(path.clone());
+            continue;
+        };
+        let mime = sniff_image_mime(&bytes).or_else(|| image_mime_for_extension(path));
+        if let Some(mime) = mime.filter(|mime| mime_allowed(mime, whitelist)) {
+            native.push(ImageBlock {
                 data_base64: general_purpose::STANDARD.encode(bytes),
                 mime: mime.to_string(),
                 path: path.clone(),
-            }),
-            Err(_) => degraded.push(path.clone()),
+            });
+        } else {
+            degraded.push(path.clone());
         }
     }
     (native, degraded)
@@ -206,6 +226,23 @@ mod tests {
         assert_eq!(image_mime_for_path(Path::new("a.JPG")), Some("image/jpeg"));
         assert_eq!(image_mime_for_path(Path::new("a.webp")), Some("image/webp"));
         assert_eq!(image_mime_for_path(Path::new("a.bin")), None);
+    }
+
+    #[test]
+    fn batch_a_image_signature_wins_over_filename_and_whitelist_uses_signature() {
+        let temp = tempfile::tempdir().unwrap();
+        let mislabeled = temp.path().join("screenshot.jpg");
+        let no_extension = temp.path().join("animation");
+        std::fs::write(&mislabeled, b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        std::fs::write(&no_extension, b"GIF89afixture").unwrap();
+        assert_eq!(image_mime_for_path(&mislabeled), Some("image/png"));
+        assert_eq!(image_mime_for_path(&no_extension), Some("image/gif"));
+        let (blocks, degraded) =
+            load_image_blocks(&[mislabeled.clone(), no_extension.clone()], &["image/png"]);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].path, mislabeled);
+        assert_eq!(blocks[0].mime, "image/png");
+        assert_eq!(degraded, [no_extension]);
     }
 
     #[test]

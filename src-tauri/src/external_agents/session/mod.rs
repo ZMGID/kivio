@@ -45,10 +45,24 @@ fn is_mcp_tool_approval_form(id: &serde_json::Value, params: &serde_json::Value)
         && schema
             .get("properties")
             .and_then(Value::as_object)
-            .is_some_and(|fields| fields.is_empty())
-        && schema
-            .get("required")
-            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+            .is_some_and(|fields| {
+                fields.iter().all(|(name, field)| {
+                    matches!(name.as_str(), "persist" | "remember") && field["type"] == "boolean"
+                })
+            })
+        && schema.get("required").is_none_or(|value| {
+            value.as_array().is_some_and(|fields| {
+                fields.iter().all(|field| {
+                    field.as_str().is_some_and(|name| {
+                        matches!(name, "persist" | "remember")
+                            && schema
+                                .get("properties")
+                                .and_then(|properties| properties.get(name))
+                                .is_some()
+                    })
+                })
+            })
+        })
         && schema.keys().all(|key| {
             matches!(
                 key.as_str(),

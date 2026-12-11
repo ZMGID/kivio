@@ -36,7 +36,10 @@ pub fn apply_claude_todo_tool(
         "TodoWrite" => todo_state_from_write(input),
         "TaskCreate" => apply_create(current, input, result),
         "TaskUpdate" => apply_update(current, input),
-        "TaskList" => snapshot_from_task_list(result),
+        "TaskList" => snapshot_from_tasks(input).or_else(|| {
+            let snapshot = parse_json_value(result)?;
+            snapshot_from_tasks(&snapshot)
+        }),
         _ => None,
     }
 }
@@ -109,8 +112,7 @@ fn patch_item(item: &mut AgentTodoItem, input: &Value) {
     extend_unique(&mut item.blocked_by, string_list(input.get("addBlockedBy")));
 }
 
-fn snapshot_from_task_list(result: &str) -> Option<AgentTodoState> {
-    let value = parse_json_value(result)?;
+fn snapshot_from_tasks(value: &Value) -> Option<AgentTodoState> {
     let tasks = value
         .get("tasks")
         .and_then(Value::as_array)
@@ -316,6 +318,15 @@ mod tests {
         .expect("list");
         assert_eq!(listed.items[0].id, "3");
         assert_eq!(listed.items[0].blocked_by, vec!["2".to_string()]);
+
+        let listed = apply_claude_todo_tool(
+            &listed,
+            "TaskList",
+            &json!({ "tasks": [] }),
+            "No tasks found",
+        )
+        .expect("structured empty snapshot");
+        assert!(listed.items.is_empty());
 
         let legacy = apply_claude_todo_tool(
             &AgentTodoState::default(),

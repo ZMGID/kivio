@@ -33,6 +33,23 @@ pub(crate) fn silent_command_error(
     })
 }
 
+/// Code Mode reports MCP executions inside the outer ACP tool's result.
+pub(crate) fn completed_html_render_calls(
+    input: &serde_json::Value,
+) -> impl Iterator<Item = &serde_json::Value> {
+    input
+        .pointer("/rawOutput/metadata/toolCalls")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|call| {
+            call["status"] == "completed"
+                && call["tool"]
+                    .as_str()
+                    .is_some_and(super::super::run::is_qualified_html_render_name)
+        })
+}
+
 pub(crate) fn session_mode(sandbox: Option<&str>) -> &str {
     match sandbox.map(str::trim) {
         None | Some("" | "full") => "build",

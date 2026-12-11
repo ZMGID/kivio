@@ -120,16 +120,12 @@ fn runtime_workspace_roots(cwd: &str, extra: &[String]) -> Vec<String> {
 /// when the model asks for workspace permission — echoing the grant is not enough
 /// if this list is empty.
 ///
-/// `thread/resume` sends `threadId` + `excludeTurns` + the thread `config` overrides only. Extra
-/// cwd / sandbox / experimental roots made Codex reject a perfectly good rollout (Windows vs WSL
-/// path, or a capsule that did not exist when the thread was created). Model / sandbox for this
-/// turn go on `turn/start`. `excludeTurns` (0.148+) skips full-history hydration — deprecated for
-/// paginated threads since 0.155 — and we only read `thread.id` back anyway.
+/// Resume applies explicit selections while avoiding replacement of the rollout's workspace roots.
 #[cfg(test)]
 fn build_codex_thread_params(
     cwd: &str,
     sandbox_mode: &str,
-    approval_policy: &str,
+    approval_policy: &Value,
     model: Option<&str>,
     resume_thread: Option<&str>,
     mcp: Option<(&str, &str)>,
@@ -148,7 +144,7 @@ fn build_codex_thread_params(
 fn build_codex_thread_params_with_instructions(
     cwd: &str,
     sandbox_mode: &str,
-    approval_policy: &str,
+    approval_policy: &Value,
     model: Option<&str>,
     resume_thread: Option<&str>,
     mcp: Option<(&str, &str)>,
@@ -157,33 +153,32 @@ fn build_codex_thread_params_with_instructions(
     let developer_instructions = developer_instructions
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(tid) = resume_thread.filter(|tid| !tid.is_empty()) {
-        let mut params = json!({
-            "threadId": tid,
-            "excludeTurns": true,
-            "config": codex_thread_config(mcp),
-        });
-        if let Some(instructions) = developer_instructions {
-            params["developerInstructions"] = json!(instructions);
-        }
-        return ("thread/resume", params);
-    }
     let cwd_abs = absolute_workspace_path(cwd);
-    let mut params = json!({});
+    let resume_thread = resume_thread.filter(|tid| !tid.is_empty());
+    let mut params = json!({
+        "sandbox": sandbox_mode,
+        "config": codex_thread_config(mcp),
+        "approvalPolicy": approval_policy,
+    });
     if !cwd_abs.is_empty() {
         params["cwd"] = json!(cwd_abs);
-        params["runtimeWorkspaceRoots"] = json!([cwd_abs]);
     }
-    params["sandbox"] = json!(sandbox_mode);
-    params["config"] = codex_thread_config(mcp);
-    params["approvalPolicy"] = json!(approval_policy);
     if let Some(model) = model {
         params["model"] = json!(model);
     }
     if let Some(instructions) = developer_instructions {
         params["developerInstructions"] = json!(instructions);
     }
-    ("thread/start", params)
+    if let Some(tid) = resume_thread {
+        params["threadId"] = json!(tid);
+        params["excludeTurns"] = json!(true);
+        ("thread/resume", params)
+    } else {
+        if !cwd_abs.is_empty() {
+            params["runtimeWorkspaceRoots"] = json!([cwd_abs]);
+        }
+        ("thread/start", params)
+    }
 }
 
 /// Per-thread config overrides (T3 Code `CODEX_THREAD_CONFIG`): explicitly enable the
@@ -264,13 +259,16 @@ pub(crate) fn codex_thread_sandbox(tier: &str) -> &'static str {
     }
 }
 
-/// Native Codex TUI default is `on-request`: the sandbox still applies, but escapes
-/// (network, writes outside the workspace, untrusted commands) ask the host.
-/// `danger-full-access` keeps `never` so the 「完全」档 stays silent.
-fn codex_approval_policy(sandbox: Option<&str>) -> &'static str {
+fn codex_approval_policy(sandbox: Option<&str>) -> Value {
     match normalize_codex_sandbox(sandbox) {
-        "danger-full-access" => "never",
-        _ => "on-request",
+        "danger-full-access" => json!({"granular": {
+            "mcp_elicitations": true,
+            "request_permissions": false,
+            "rules": false,
+            "sandbox_approval": false,
+            "skill_approval": false
+        }}),
+        _ => json!("on-request"),
     }
 }
 
@@ -312,7 +310,7 @@ fn is_codex_elicitation(method: &str) -> bool {
 /// 「允许」 answers once, so one click never silently becomes a session grant.
 fn approval_response(method: &str, params: &Value, for_session: bool) -> Option<Value> {
     if is_codex_elicitation(method) {
-        return Some(json!({ "action": "decline", "content": null }));
+        return Some(json!({ "action": "cancel", "content": null }));
     }
     match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
@@ -351,7 +349,7 @@ fn approve_decision(params: &Value, for_session: bool) -> &'static str {
 /// agent continues and tries something else.
 fn approval_deny_response(method: &str, interrupt: bool) -> Option<Value> {
     if is_codex_elicitation(method) {
-        return Some(json!({ "action": "decline", "content": null }));
+        return Some(json!({ "action": "cancel", "content": null }));
     }
     match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
@@ -382,9 +380,24 @@ fn approval_ask_from_params(method: &str, id: &Value, params: &Value) -> Approva
         .unwrap_or_else(|| format!("codex-approve-{request_id}"));
     let (tool_name, input) = match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
-            let command = json_str(params, "command").unwrap_or("");
+            let command = json_str(params, "command")
+                .map(str::to_owned)
+                .or_else(|| {
+                    let args = params.get("command")?.as_array()?;
+                    Some(
+                        args.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    )
+                })
+                .unwrap_or_default();
             let reason = json_str(params, "reason").unwrap_or("");
-            let display = if command.is_empty() { reason } else { command };
+            let display = if command.is_empty() {
+                reason
+            } else {
+                command.as_str()
+            };
             // Input for an already-running terminal is its own tool: a prior 「总是允许」
             // Bash must not cover it, and the card has to say what is being typed where.
             let tool = if json_str(params, "kind") == Some("writeStdin") {
@@ -398,14 +411,16 @@ fn approval_ask_from_params(method: &str, id: &Value, params: &Value) -> Approva
                     "command": display,
                     "cwd": params.get("cwd").cloned().unwrap_or(Value::Null),
                     "reason": reason,
+                    "networkApprovalContext": params.get("networkApprovalContext"),
                 }),
             )
         }
         "item/fileChange/requestApproval" | "applyPatchApproval" => (
             "Edit",
             json!({
-                "path": json_str(params, "grantRoot").unwrap_or(""),
+                "path": json_str(params, "grantRoot").or_else(|| params.pointer("/changes/0/path").and_then(Value::as_str)).unwrap_or(""),
                 "reason": json_str(params, "reason").unwrap_or(""),
+                "changes": params.get("changes").or_else(|| params.get("fileChanges")),
             }),
         ),
         "item/permissions/requestApproval" => (
@@ -500,9 +515,22 @@ struct CodexTurnState {
     compaction_item: Option<String>,
     recount: Option<u64>,
     terminal_error: Option<String>,
+    retry_error: Option<String>,
+    retry_started: Option<tokio::time::Instant>,
+    streaming_answers: HashSet<String>,
+    abandoned_answers: HashSet<String>,
+    file_changes: HashMap<String, Value>,
+    reasoning: HashMap<String, CodexReasoningStream>,
 }
 
 /// Map a single codex app-server notification to zero or more `UnifiedAgentEvent`s.
+#[derive(Default)]
+struct CodexReasoningStream {
+    summary: Option<bool>,
+    last_index: Option<i64>,
+    text: String,
+}
+
 fn map_codex_notification(
     method: &str,
     params: &Value,
@@ -515,7 +543,15 @@ fn map_codex_notification(
             if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
                 if !delta.is_empty() {
                     if let Some(id) = params.get("itemId").and_then(Value::as_str) {
-                        if !emitted_tools.contains(&format!("codex-text-{id}")) {
+                        if !emitted_tools.contains(&format!("codex-text-{id}"))
+                            && !turn_state.abandoned_answers.contains(id)
+                        {
+                            turn_state.retry_started = None;
+                            if turn_state.message_phases.get(id)
+                                == Some(&crate::chat::ChatMessageSegmentPhase::Answer)
+                            {
+                                turn_state.streaming_answers.insert(id.to_owned());
+                            }
                             sink(UnifiedAgentEvent::TextItemDelta {
                                 id: id.to_string(),
                                 delta: delta.to_string(),
@@ -531,10 +567,44 @@ fn map_codex_notification(
             }
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-            if let Some(delta) = params.get("delta").and_then(|v| v.as_str()) {
-                if !delta.is_empty() {
-                    sink(UnifiedAgentEvent::ThinkingDelta {
-                        delta: delta.to_string(),
+            if let Some(delta) = json_str(params, "delta").filter(|delta| !delta.is_empty()) {
+                turn_state.retry_started = None;
+                let summary = method == "item/reasoning/summaryTextDelta";
+                let index = params[if summary {
+                    "summaryIndex"
+                } else {
+                    "contentIndex"
+                }]
+                .as_i64();
+                let mut delta = delta.to_owned();
+                if let Some(id) = json_str(params, "itemId") {
+                    if emitted_tools.contains(&format!("codex-reasoning-{id}")) {
+                        return CodexMapResult::Continue;
+                    }
+                    let stream = turn_state.reasoning.entry(id.to_owned()).or_default();
+                    if *stream.summary.get_or_insert(summary) != summary {
+                        return CodexMapResult::Continue;
+                    }
+                    if stream.last_index.is_some() && index.is_some() && stream.last_index != index
+                    {
+                        delta.insert_str(0, "\n\n");
+                    }
+                    stream.last_index = index;
+                    stream.text.push_str(&delta);
+                }
+                sink(UnifiedAgentEvent::ThinkingDelta { delta });
+            }
+        }
+        "item/plan/delta" => {
+            if let (Some(id), Some(delta)) = (json_str(params, "itemId"), json_str(params, "delta"))
+            {
+                let id = format!("codex-plan-{id}");
+                if !delta.is_empty() && !emitted_tools.contains(&id) {
+                    turn_state.retry_started = None;
+                    sink(UnifiedAgentEvent::TextItemDelta {
+                        id,
+                        delta: delta.to_owned(),
+                        phase: Some(crate::chat::ChatMessageSegmentPhase::Answer),
                     });
                 }
             }
@@ -555,22 +625,43 @@ fn map_codex_notification(
         }
         "item/started" => {
             if let Some(item) = params.get("item").and_then(|v| v.as_object()) {
+                if let Some(id) = map_str(item, "id") {
+                    if map_str(item, "type") == Some("fileChange") {
+                        if let Some(changes) =
+                            item.get("changes").filter(|changes| changes.is_array())
+                        {
+                            turn_state
+                                .file_changes
+                                .insert(id.to_owned(), changes.clone());
+                        }
+                    }
+                    if map_str(item, "type") == Some("agentMessage") {
+                        turn_state.abandoned_answers.remove(id);
+                    }
+                }
                 if map_str(item, "type") == Some("contextCompaction") {
                     turn_state.compaction_item = item_id(item);
                     turn_state.recount = None;
                 } else {
-                    emit_thread_item(
-                        item,
-                        emitted_tools,
-                        &mut turn_state.message_phases,
-                        sink,
-                        false,
-                    );
+                    emit_thread_item(item, emitted_tools, turn_state, sink, false);
                 }
             }
         }
         "item/completed" => {
             if let Some(item) = params.get("item").and_then(|v| v.as_object()) {
+                let mut cached_changes = None;
+                if let Some(id) = map_str(item, "id") {
+                    if turn_state.abandoned_answers.contains(id) {
+                        return CodexMapResult::Continue;
+                    }
+                    turn_state.streaming_answers.remove(id);
+                    cached_changes = turn_state.file_changes.remove(id);
+                }
+                if map_str(item, "type") != Some("agentMessage")
+                    || map_str(item, "text").is_some_and(|text| !text.is_empty())
+                {
+                    turn_state.retry_started = None;
+                }
                 let output =
                     map_str(item, "id").and_then(|id| turn_state.command_output.remove(id));
                 if map_str(item, "type") == Some("contextCompaction") {
@@ -594,25 +685,97 @@ fn map_codex_notification(
                         duration_ms: None,
                     });
                 } else {
-                    let completed_item = output
-                        .filter(|output| !output.is_empty())
-                        .filter(|_| {
-                            item.get("aggregatedOutput")
-                                .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
-                        })
-                        .map(|output| {
-                            let mut item = item.clone();
+                    let output = output.filter(|output| !output.is_empty()).filter(|_| {
+                        item.get("aggregatedOutput")
+                            .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+                    });
+                    let changes = cached_changes.filter(|_| {
+                        item.get("changes")
+                            .and_then(Value::as_array)
+                            .is_none_or(Vec::is_empty)
+                    });
+                    let completed_item = if output.is_some() || changes.is_some() {
+                        let mut item = item.clone();
+                        if let Some(output) = output {
                             item.insert("aggregatedOutput".into(), Value::String(output));
-                            item
-                        });
+                        }
+                        if let Some(changes) = changes {
+                            item.insert("changes".into(), changes);
+                        }
+                        Some(item)
+                    } else {
+                        None
+                    };
                     emit_thread_item(
                         completed_item.as_ref().unwrap_or(item),
                         emitted_tools,
-                        &mut turn_state.message_phases,
+                        turn_state,
                         sink,
                         true,
                     );
                 }
+            }
+        }
+        "item/autoApprovalReview/completed" => {
+            let review = params.get("review").unwrap_or(params);
+            if matches!(
+                json_str(review, "status"),
+                Some("denied" | "timedOut" | "aborted")
+            ) {
+                let text = json_str(review, "rationale")
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("Codex approval review did not authorize the action.");
+                sink(UnifiedAgentEvent::StatusNote {
+                    text: text.to_owned(),
+                });
+            }
+        }
+        "hook/completed" => {
+            let run = params.get("run").unwrap_or(params);
+            let mut notices: Vec<_> = run["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| {
+                    matches!(json_str(entry, "kind"), Some("warning" | "stop" | "error"))
+                })
+                .filter_map(|entry| json_str(entry, "text"))
+                .collect();
+            if matches!(
+                json_str(run, "status"),
+                Some("stopped" | "blocked" | "failed")
+            ) {
+                let reason = json_str(run, "hookStopReason")
+                    .or_else(|| json_str(params, "hookStopReason"))
+                    .or_else(|| json_str(run, "statusMessage"))
+                    .unwrap_or("Codex hook stopped execution.");
+                if !notices.contains(&reason) {
+                    notices.push(reason);
+                }
+            }
+            if !notices.is_empty() {
+                sink(UnifiedAgentEvent::StatusNote {
+                    text: notices.join("\n"),
+                });
+            }
+        }
+        "mcpServer/startupStatus/updated" => {
+            let name = json_str(params, "name")
+                .or_else(|| json_str(params, "serverName"))
+                .unwrap_or("MCP");
+            let reauth = json_str(params, "failureReason") == Some("reauthenticationRequired");
+            if reauth
+                || json_str(params, "status") == Some("failed")
+                || json_str(params, "state") == Some("failed")
+            {
+                let detail = if reauth {
+                    "reauthentication required"
+                } else {
+                    json_str(params, "error").unwrap_or("startup failed")
+                };
+                sink(UnifiedAgentEvent::StatusNote {
+                    text: format!("{name} · {detail}"),
+                });
             }
         }
         "turn/plan/updated" => emit_plan_update(params, sink),
@@ -673,10 +836,19 @@ fn map_codex_notification(
             let last_parts = last.map(CodexUsageTotals::parse);
             let billing = match (last_parts, total) {
                 (Some(last), Some(total)) => {
-                    let base = *turn_state
+                    let base = turn_state
                         .billing_base
                         .get_or_insert_with(|| total.minus(last));
-                    total.minus(base)
+                    if total.input < base.input
+                        || total.output < base.output
+                        || total.cached < base.cached
+                        || total.cache_write < base.cache_write
+                    {
+                        *base = total.minus(last);
+                        last
+                    } else {
+                        total.minus(*base)
+                    }
                 }
                 (Some(only), None) | (None, Some(only)) => only,
                 (None, None) => CodexUsageTotals::default(),
@@ -738,14 +910,24 @@ fn map_codex_notification(
             return match params.pointer("/turn/status").and_then(Value::as_str) {
                 Some("completed") => CodexMapResult::TurnEnded,
                 Some("interrupted") => CodexMapResult::TurnFailed("cancelled".into()),
-                Some("failed") => CodexMapResult::TurnFailed(
-                    params
+                Some("failed") => {
+                    let error = params
                         .pointer("/turn/error")
-                        .filter(|error| error.is_object())
-                        .map(codex_error_message)
-                        .or_else(|| turn_state.terminal_error.take())
-                        .unwrap_or_else(|| "Codex error".to_string()),
-                ),
+                        .filter(|error| error.is_object());
+                    let specific = error.filter(|error| {
+                        !matches!(json_str(error, "codexErrorInfo"), Some("other") | None)
+                            || json_str(error, "additionalDetails")
+                                .is_some_and(|detail| !detail.trim().is_empty())
+                    });
+                    CodexMapResult::TurnFailed(
+                        specific
+                            .map(codex_error_message)
+                            .or_else(|| turn_state.terminal_error.take())
+                            .or_else(|| turn_state.retry_error.take())
+                            .or_else(|| error.map(codex_error_message))
+                            .unwrap_or_else(|| "Codex error".into()),
+                    )
+                }
                 _ => CodexMapResult::TurnFailed("invalid Codex terminal status".into()),
             };
         }
@@ -756,7 +938,20 @@ fn map_codex_notification(
                     turn_state.terminal_error = Some(message);
                     return CodexMapResult::Continue;
                 }
-                Some(true) => turn_state.terminal_error = None,
+                Some(true) => {
+                    turn_state.retry_error = Some(message.clone());
+                    turn_state
+                        .retry_started
+                        .get_or_insert_with(tokio::time::Instant::now);
+                    for id in turn_state.streaming_answers.drain() {
+                        turn_state.abandoned_answers.insert(id.clone());
+                        sink(UnifiedAgentEvent::TextItemCompleted {
+                            id,
+                            text: String::new(),
+                            phase: Some(crate::chat::ChatMessageSegmentPhase::Answer),
+                        });
+                    }
+                }
                 // Older frames leave retry classification to the client.
                 None if crate::external_agents::errors::is_non_retryable_error(
                     &message, "codex",
@@ -860,8 +1055,15 @@ fn web_search_result(item: &serde_json::Map<String, Value>) -> String {
 fn item_failed(item: &serde_json::Map<String, Value>) -> bool {
     matches!(
         item.get("status").and_then(|v| v.as_str()),
-        Some("failed") | Some("declined")
-    )
+        Some("failed" | "declined" | "cancelled" | "interrupted")
+    ) || match map_str(item, "type") {
+        Some("imageGeneration") => item
+            .get("failure")
+            .is_some_and(|failure| !failure.is_null()),
+        Some("mcpToolCall") => item.get("error").is_some_and(|error| !error.is_null()),
+        Some("dynamicToolCall") => item.get("success").and_then(Value::as_bool) == Some(false),
+        _ => false,
+    }
 }
 
 /// Codex TUI / app-server progress: `Reconnecting... 7/50` or the same with a parenthetical
@@ -981,13 +1183,18 @@ fn codex_error_message(error: &Value) -> String {
     };
     let info = match err.get("codexErrorInfo") {
         Some(Value::String(s)) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
-        Some(Value::Object(map)) => map
-            .get("type")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| map.keys().next().cloned()),
+        Some(value @ Value::Object(map)) if !map.is_empty() => Some(value.to_string()),
         _ => None,
     };
+    let invalid_encrypted_content = [message.as_str(), info.as_deref().unwrap_or_default()]
+        .iter()
+        .any(|text| {
+            let text = text.to_ascii_lowercase();
+            text.contains("invalid_encrypted_content") || text.contains("invalidencryptedcontent")
+        });
+    if invalid_encrypted_content {
+        return format!("invalid_encrypted_content: Codex could not continue this conversation. Start a new conversation to continue. {message}");
+    }
     match (info.as_deref(), message.as_str()) {
         (Some(info), "") => info.to_string(),
         (Some(info), msg) => format!("{info}: {msg}"),
@@ -1011,7 +1218,7 @@ pub(crate) fn codex_message_phase(
 fn emit_thread_item(
     item: &serde_json::Map<String, Value>,
     emitted_tools: &mut HashSet<String>,
-    message_phases: &mut HashMap<String, crate::chat::ChatMessageSegmentPhase>,
+    turn_state: &mut CodexTurnState,
     sink: &mut dyn FnMut(UnifiedAgentEvent),
     include_result: bool,
 ) {
@@ -1020,7 +1227,7 @@ fn emit_thread_item(
             if let (Some(id), Some(phase)) =
                 (item_id(item), codex_message_phase(map_str(item, "phase")))
             {
-                message_phases.insert(id, phase);
+                turn_state.message_phases.insert(id, phase);
             }
         }
         Some("agentMessage") if include_result => {
@@ -1028,7 +1235,7 @@ fn emit_thread_item(
                 (item_id(item), item.get("text").and_then(Value::as_str))
             {
                 if emitted_tools.insert(format!("codex-text-{id}")) {
-                    let started_phase = message_phases.remove(&id);
+                    let started_phase = turn_state.message_phases.remove(&id);
                     let phase = codex_message_phase(map_str(item, "phase")).or(started_phase);
                     sink(UnifiedAgentEvent::TextItemCompleted {
                         id,
@@ -1090,6 +1297,43 @@ fn emit_thread_item(
                 is_error: false,
             });
         }
+        Some("reasoning") if include_result => {
+            let Some(id) = item_id(item) else { return };
+            if !emitted_tools.insert(format!("codex-reasoning-{id}")) {
+                return;
+            }
+            let stream = turn_state.reasoning.remove(&id).unwrap_or_default();
+            let snapshot = |key: &str| {
+                item.get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            };
+            let text = match stream.summary {
+                Some(false) => snapshot("content"),
+                Some(true) => snapshot("summary"),
+                None => {
+                    let summary = snapshot("summary");
+                    if summary.is_empty() {
+                        snapshot("content")
+                    } else {
+                        summary
+                    }
+                }
+            };
+            if let Some(delta) = text
+                .strip_prefix(&stream.text)
+                .filter(|delta| !delta.is_empty())
+            {
+                sink(UnifiedAgentEvent::ThinkingDelta {
+                    delta: delta.to_owned(),
+                });
+            }
+        }
         Some("commandExecution") => {
             emit_command_execution(item, emitted_tools, sink, include_result)
         }
@@ -1112,7 +1356,10 @@ fn emit_thread_item(
             let name = format!("mcp__{server}__{tool}");
             let input = item.get("arguments").cloned().unwrap_or(Value::Null);
             let result = if item_failed(item) {
-                value_as_text(item.get("error"))
+                item.get("error")
+                    .and_then(|error| json_str(error, "message"))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value_as_text(item.get("error")))
             } else {
                 value_as_text(item.get("result"))
             };
@@ -1281,20 +1528,19 @@ fn emit_thread_item(
         // `hookPrompt`（用户自己配的 hook 往对话里注入的文本）与 `functionCallOutput`
         // （动态工具的原始输出，已由 dynamicToolCall 卡承载）有意不接：前者与 claude 的
         // hook_* 同理是用户侧配置的回声，后者重复。
-        // 计划模式产出的 `<proposed_plan>`（0.160 `PlanThreadItem {id, text}`）。Codex 把它从
-        // agentMessage 正文里切出来单独成项，不接的话计划本体整个消失。完成项为准、不拼
-        // `item/plan/delta`；作为回答正文（Markdown）输出——它就是这一轮要交付的东西。
         Some("plan") if include_result => {
-            let text = map_str(item, "text").unwrap_or("").trim();
-            let Some(id) = item_id(item) else {
+            let Some(id) = item_id(item).map(|id| format!("codex-plan-{id}")) else {
                 return;
             };
-            if text.is_empty() || !emitted_tools.insert(format!("codex-plan-{id}")) {
-                return;
+            if let Some(text) = map_str(item, "text").filter(|text| !text.trim().is_empty()) {
+                if emitted_tools.insert(id.clone()) {
+                    sink(UnifiedAgentEvent::TextItemCompleted {
+                        id,
+                        text: text.to_owned(),
+                        phase: Some(crate::chat::ChatMessageSegmentPhase::Answer),
+                    });
+                }
             }
-            sink(UnifiedAgentEvent::TextDelta {
-                delta: format!("\n\n{text}\n"),
-            });
         }
         Some("imageView") => {
             let path = map_str(item, "path").unwrap_or("");
@@ -1332,6 +1578,11 @@ fn dynamic_tool_result(item: &serde_json::Map<String, Value>) -> String {
 }
 
 fn image_generation_result(item: &serde_json::Map<String, Value>) -> String {
+    if let Some(failure) = item.get("failure").filter(|failure| !failure.is_null()) {
+        return json_str(failure, "message")
+            .map(str::to_owned)
+            .unwrap_or_else(|| value_as_text(Some(failure)));
+    }
     if let Some(path) = map_str(item, "savedPath") {
         return path.to_string();
     }
@@ -1480,6 +1731,29 @@ fn emit_named_tool(
     let Some(id) = item_id(item) else {
         return;
     };
+    let structured_content = if include_result && map_str(item, "type") == Some("fileChange") {
+        let files = input["files"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let diff = files
+            .iter()
+            .filter_map(|file| json_str(file, "diff"))
+            .filter(|diff| !diff.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!diff.is_empty()).then(|| {
+            let mut data = json!({"diff": diff});
+            if let [file] = files {
+                if let Some(path) = json_str(file, "path") {
+                    data["filePath"] = json!(path);
+                }
+            }
+            data
+        })
+    } else {
+        None
+    };
     if emitted_tools.insert(id.clone()) {
         sink(UnifiedAgentEvent::ToolUse {
             id: id.clone(),
@@ -1503,12 +1777,20 @@ fn emit_named_tool(
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: id,
         content: result,
-        structured_content: None,
+        structured_content,
         is_error: item_failed(item),
     });
 }
 
 fn emit_plan_update(params: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
+    if let Some(text) = json_str(params, "explanation")
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        sink(UnifiedAgentEvent::StatusNote {
+            text: text.to_owned(),
+        });
+    }
     let Some(plan) = params.get("plan").and_then(Value::as_array) else {
         return;
     };
@@ -1822,11 +2104,17 @@ fn emit_subagent_activity(
         return;
     };
     match map_str(item, "kind") {
-        Some("started") => {
+        Some(kind @ ("started" | "interacted")) => {
             let Some(id) = item_id(item) else {
                 return;
             };
-            if codex_subagent_known(emitted_tools, thread_id) {
+            let known = codex_subagent_known(emitted_tools, thread_id);
+            let done_key = format!("{CODEX_SUBAGENT_DONE}{thread_id}");
+            let register = match kind {
+                "interacted" => known && emitted_tools.remove(&done_key),
+                _ => !known,
+            };
+            if !register {
                 return;
             }
             let title = codex_subagent_title(map_str(item, "agentPath"), "");
@@ -2037,16 +2325,29 @@ fn emit_command_execution(
             _ => value.to_string(),
         })
         .unwrap_or_default();
-    let exit_code = item.get("exitCode").and_then(|v| v.as_i64());
-    let status_failed = matches!(
-        item.get("status").and_then(|v| v.as_str()),
-        Some("failed") | Some("declined")
-    );
-    let is_error = exit_code.map(|code| code != 0).unwrap_or(status_failed);
+    let exit_code = item.get("exitCode").and_then(Value::as_i64);
+    let status = match map_str(item, "status") {
+        Some("declined") => Some("declined"),
+        Some("interrupted" | "cancelled") => Some("interrupted"),
+        _ => None,
+    };
+    let is_error = item_failed(item) || exit_code.is_some_and(|code| code != 0);
+    let structured_content = if exit_code.is_some() || status.is_some() {
+        let mut result = json!({});
+        if let Some(code) = exit_code {
+            result["exitCode"] = json!(code);
+        }
+        if let Some(status) = status {
+            result["status"] = json!(status);
+        }
+        Some(result)
+    } else {
+        None
+    };
     sink(UnifiedAgentEvent::ToolResult {
         tool_use_id: id,
         content,
-        structured_content: None,
+        structured_content,
         is_error,
     });
 }
@@ -2094,7 +2395,7 @@ fn build_codex_turn_params(
     model: Option<&str>,
     effort: Option<&str>,
     extra_writable_roots: &[String],
-    approval_policy: &str,
+    approval_policy: &Value,
     sandbox_policy: &Value,
 ) -> Value {
     let mut turn_params = json!({
@@ -2119,6 +2420,23 @@ fn build_codex_turn_params(
     {
         turn_params["runtimeWorkspaceRoots"] =
             json!(runtime_workspace_roots(cwd, extra_writable_roots));
+        if sandbox_policy["type"] == "workspaceWrite" {
+            let existing = sandbox_policy["writableRoots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            let mut roots: Vec<_> = existing.map(str::to_owned).collect();
+            for path in extra_writable_roots
+                .iter()
+                .map(|path| absolute_workspace_path(path))
+            {
+                if !path.is_empty() && !roots.contains(&path) {
+                    roots.push(path);
+                }
+            }
+            turn_params["sandboxPolicy"]["writableRoots"] = json!(roots);
+        }
     }
     turn_params
 }
@@ -2173,8 +2491,8 @@ pub struct CodexAppServerSession {
     child_threads: CodexChildThreads,
     /// Ring-buffered stderr tail (N1), joined on close / error for diagnostics.
     stderr_tail: tokio::task::JoinHandle<String>,
-    /// `on-request` (workspace-write / read-only) asks the host; `never` (完全) auto-allows.
-    approval_policy: &'static str,
+    /// Resolved approval policy sent on thread setup and each turn.
+    approval_policy: Value,
     /// Server-resolved policy for the selected capsule, including configured network/roots.
     sandbox_policy: Value,
     /// 底栏选的是「计划」档：每轮带 `collaborationMode {mode:"plan"}`。
@@ -2274,8 +2592,6 @@ impl CodexAppServerSession {
         let mut child = crate::external_agents::spawn::AgentChild::spawn(
             command
                 .args(args)
-                // Resume must stay narrow, but its config must use the selected capsule rather
-                // than the previous rollout's sandbox. Let Codex resolve network/roots itself.
                 .args(["-c", &format!("sandbox_mode=\"{sandbox_mode}\"")])
                 .current_dir(cwd)
                 .stdin(std::process::Stdio::piped())
@@ -2330,15 +2646,27 @@ impl CodexAppServerSession {
                 ensure_windows_sandbox(&mut reader, &mut stdin, &cwd_str, &mut next_id).await;
             }
 
-            let (method, params) = build_codex_thread_params_with_instructions(
+            let (method, mut params) = build_codex_thread_params_with_instructions(
                 &cwd_str,
                 sandbox_mode,
-                approval_policy,
+                &approval_policy,
                 chosen_model,
                 resume_thread.filter(|t| !t.is_empty()),
                 mcp,
                 developer_instructions,
             );
+            if method == "thread/resume" {
+                if let Some(effort) = args
+                    .windows(2)
+                    .filter(|pair| pair[0] == "-c" || pair[0] == "--config")
+                    .filter_map(|pair| pair[1].strip_prefix("model_reasoning_effort="))
+                    .last()
+                    .and_then(|raw| normalize_codex_effort(Some(raw.trim_matches('"'))))
+                {
+                    params["reasoningEffort"] = json!(effort);
+                    params["config"]["model_reasoning_effort"] = json!(effort);
+                }
+            }
             if let Some(thread_id) = params.get("threadId").and_then(Value::as_str) {
                 pause_goal_before_resume(&mut reader, &mut stdin, &mut next_id, thread_id).await?;
             }
@@ -2681,6 +3009,8 @@ impl CodexAppServerSession {
     async fn apply_developer_instructions_change(
         &mut self,
         desired_raw: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
         control: &mut mpsc::Receiver<SessionCommand>,
     ) -> Result<(), String> {
         let desired = desired_raw.trim();
@@ -2690,12 +3020,28 @@ impl CodexAppServerSession {
         if desired.is_empty() {
             return Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string());
         }
-        let params = json!({
+        let pending_sandbox = self
+            .pending_sandbox
+            .as_ref()
+            .and_then(|sandbox| sandbox.as_deref())
+            .map(|sandbox| codex_thread_sandbox(normalize_codex_sandbox(Some(sandbox))));
+        let approval_policy = pending_sandbox.map(|sandbox| codex_approval_policy(Some(sandbox)));
+        let mut params = json!({
             "threadId": self.thread_id,
             "excludeTurns": true,
+            "cwd": self.cwd,
+            "sandbox": pending_sandbox.or_else(|| self.current_sandbox_mode()),
+            "approvalPolicy": approval_policy.as_ref().unwrap_or(&self.approval_policy),
             "config": self.mcp_config,
             "developerInstructions": desired,
         });
+        if let Some(model) = model {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = effort {
+            params["reasoningEffort"] = json!(effort);
+            params["config"]["model_reasoning_effort"] = json!(effort);
+        }
         let resumed = self
             .request_before_turn(
                 "thread/resume",
@@ -2827,16 +3173,21 @@ impl CodexAppServerSession {
         if let Some(tier) = self.pending_service_tier.take() {
             self.service_tier = tier;
         }
+        let chosen_model = model.filter(|m| !m.is_empty() && *m != "default");
+        let chosen_effort = normalize_codex_effort(reasoning);
         if let Some(desired) = self.pending_developer_instructions.take() {
-            self.apply_developer_instructions_change(&desired, control)
-                .await?;
+            self.apply_developer_instructions_change(
+                &desired,
+                chosen_model,
+                chosen_effort.as_deref(),
+                control,
+            )
+            .await?;
         }
         if let Some(sandbox) = self.pending_sandbox.take() {
             self.apply_turn_sandbox_change(sandbox.as_deref(), control)
                 .await?;
         }
-        let chosen_model = model.filter(|m| !m.is_empty() && *m != "default");
-        let chosen_effort = normalize_codex_effort(reasoning);
         // 本轮计费基线：由本轮第一条 tokenUsage 定下，轮次之间不复用。
         let mut turn_state = CodexTurnState::default();
         let mut goal = GoalRun::default();
@@ -2915,7 +3266,7 @@ impl CodexAppServerSession {
                 chosen_model,
                 chosen_effort.as_deref(),
                 extra_writable_roots,
-                self.approval_policy,
+                &self.approval_policy,
                 &self.sandbox_policy,
             );
             if let Some(mode) = codex_collaboration_mode(
@@ -2944,9 +3295,12 @@ impl CodexAppServerSession {
         let mut interrupt_acked = false;
         let mut terminal_result = None;
         let mut turn_rpc_settled = false;
+        let mut cancel_children = false;
+        let mut interrupted_children = HashSet::new();
         loop {
             match control.try_recv() {
                 Ok(SessionCommand::Cancel) => {
+                    cancel_children = true;
                     goal.stop_result = Some(Err("cancelled".into()));
                     cancel_deadline.get_or_insert_with(|| {
                         tokio::time::Instant::now() + CODEX_CANCEL_DRAIN_TIMEOUT
@@ -3103,7 +3457,12 @@ impl CodexAppServerSession {
                 if let Some(request) = pending_requests.remove(&interaction_id) {
                     // autoResolutionMs belongs to requestUserInput only. An unanswered
                     // question returns no answers; it never grants command/file permissions.
-                    write_rpc_result(&mut self.stdin, &request.id, json!({"answers":{}})).await?;
+                    if is_codex_elicitation(&request.method) {
+                        answer_pending_codex_request(&mut self.stdin, &request, None).await?;
+                    } else {
+                        write_rpc_result(&mut self.stdin, &request.id, json!({"answers":{}}))
+                            .await?;
+                    }
                     let _ = events
                         .send(UnifiedAgentEvent::InteractionResolved { interaction_id })
                         .await;
@@ -3119,10 +3478,48 @@ impl CodexAppServerSession {
                 goal.stop_result.get_or_insert(Ok(()));
                 cancel_deadline.get_or_insert(now + CODEX_CANCEL_DRAIN_TIMEOUT);
             }
+            if cancel_deadline.is_none()
+                && turn_state
+                    .retry_started
+                    .is_some_and(|started| now.duration_since(started) >= CODEX_RETRY_STALL_TIMEOUT)
+            {
+                let cause = turn_state
+                    .terminal_error
+                    .as_deref()
+                    .or(turn_state.retry_error.as_deref())
+                    .unwrap_or("Codex retry");
+                goal.stop_result = Some(Err(format!("{CODEX_RETRY_STALL_ERROR}: {cause}")));
+                cancel_deadline = Some(now + CODEX_CANCEL_DRAIN_TIMEOUT);
+            }
             if let Some(deadline) = cancel_deadline {
+                if cancel_children {
+                    for (child, turn) in &self.child_threads.turns {
+                        if codex_subagent_known(&self.emitted_tools, child)
+                            && interrupted_children.insert((child.clone(), turn.clone()))
+                        {
+                            let rpc_id = self.next_id;
+                            self.next_id += 1;
+                            let _ = write_rpc(
+                                &mut self.stdin,
+                                rpc_id,
+                                "turn/interrupt",
+                                turn_interrupt_params(child, Some(turn)),
+                            )
+                            .await;
+                        }
+                    }
+                }
                 if now >= deadline {
+                    if let Some(Err(error)) = goal.stop_result.take().filter(|result| {
+                        result
+                            .as_ref()
+                            .err()
+                            .is_some_and(|error| error.starts_with(CODEX_RETRY_STALL_ERROR))
+                    }) {
+                        return Err(error);
+                    }
                     return Err(
-                        crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string(),
+                        crate::external_agents::session::live::CANCELLED_SESSION_LOST.into(),
                     );
                 }
                 goal.activate_on_start = false;
@@ -3236,6 +3633,21 @@ impl CodexAppServerSession {
                     }
                     continue;
                 }
+                let mut params = params.clone();
+                if matches!(
+                    method,
+                    "item/fileChange/requestApproval" | "applyPatchApproval"
+                ) && params.get("changes").is_none_or(|changes| {
+                    changes.is_null() || changes.as_array().is_some_and(Vec::is_empty)
+                }) && params.get("fileChanges").is_none_or(Value::is_null)
+                {
+                    if let Some(changes) = json_str(&params, "itemId")
+                        .or_else(|| json_str(&params, "callId"))
+                        .and_then(|item| turn_state.file_changes.get(item))
+                    {
+                        params["changes"] = changes.clone();
+                    }
+                }
                 queue_codex_server_request(
                     &mut self.stdin,
                     method,
@@ -3243,7 +3655,7 @@ impl CodexAppServerSession {
                     &params,
                     approvals.as_deref_mut(),
                     &mut pending_requests,
-                    self.approval_policy != "never",
+                    self.approval_policy == "on-request",
                     &self.child_threads.kivio_tools,
                 )
                 .await?;
@@ -3278,7 +3690,10 @@ impl CodexAppServerSession {
                 let connection_notice = params.get("threadId").is_none()
                     && matches!(
                         method,
-                        "configWarning" | "deprecationNotice" | "account/rateLimits/updated"
+                        "configWarning"
+                            | "deprecationNotice"
+                            | "account/rateLimits/updated"
+                            | "mcpServer/startupStatus/updated"
                     );
                 if !own_thread && !connection_notice {
                     if let Some(update) = self.child_threads.observe(method, &params) {
@@ -3528,7 +3943,10 @@ impl CodexAppServerSession {
     }
 }
 
-const CODEX_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_200);
+const CODEX_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const CODEX_RETRY_STALL_TIMEOUT: Duration = Duration::from_secs(90);
+const CODEX_RETRY_STALL_ERROR: &str = "Codex stopped making progress while retrying";
+const CODEX_ELICITATION_TIMEOUT: Duration = Duration::from_secs(300);
 const CODEX_GOAL_CONTINUATION_WAIT: Duration = Duration::from_secs(5);
 const CODEX_GOAL_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -3604,10 +4022,10 @@ async fn queue_codex_server_request(
         method,
         "mcpServer/elicitation/request" | "openai/elicitation" | "openai/elicitation/create"
     ) && super::is_mcp_tool_approval_form(id, params);
-    if approval_form
-        && (!asks_for_approval
-            || crate::app_mcp::is_granted_kivio_mcp_approval_params(params, kivio_tools))
-    {
+    if is_codex_elicitation(method) && params["mode"] == "url" {
+        return write_rpc_result(stdin, id, json!({"action": "cancel", "content": null})).await;
+    }
+    if approval_form && crate::app_mcp::is_granted_kivio_mcp_approval_params(params, kivio_tools) {
         return write_rpc_result(stdin, id, json!({ "action": "accept", "content": {} })).await;
     }
     if approval && !asks_for_approval {
@@ -3646,10 +4064,16 @@ async fn queue_codex_server_request(
             permission_suggestions: None,
         }
     };
-    let deadline = (method == "item/tool/requestUserInput")
-        .then(|| params.get("autoResolutionMs").and_then(Value::as_u64))
-        .flatten()
-        .and_then(|ms| tokio::time::Instant::now().checked_add(Duration::from_millis(ms)));
+    let deadline = if is_codex_elicitation(method) {
+        Some(tokio::time::Instant::now() + CODEX_ELICITATION_TIMEOUT)
+    } else if method == "item/tool/requestUserInput" {
+        params
+            .get("autoResolutionMs")
+            .and_then(Value::as_u64)
+            .and_then(|ms| tokio::time::Instant::now().checked_add(Duration::from_millis(ms)))
+    } else {
+        None
+    };
     let interaction_id = ask.interaction_id.clone();
     let request = CodexPendingRequest {
         id: id.clone(),
@@ -3692,23 +4116,44 @@ async fn answer_pending_codex_request(
             .await;
     }
     let elicitation = is_codex_elicitation(&request.method);
-    if approved {
-        let payload = decision
-            .and_then(|decision| decision.updated_input)
-            .unwrap_or_else(|| {
-                if elicitation {
-                    json!({"action":"accept","content":{}})
-                } else {
-                    json!({"answers":{}})
-                }
-            });
+    if let Some(decision) = decision.filter(|_| approved) {
+        let always = decision.always;
+        let mut payload = decision.updated_input.unwrap_or_else(|| {
+            if elicitation {
+                json!({"action":"accept","content":{}})
+            } else {
+                json!({"answers":{}})
+            }
+        });
+        if elicitation && super::is_mcp_tool_approval_form(&request.id, &request.params) {
+            let field = if request
+                .params
+                .pointer("/requestedSchema/properties/remember")
+                .is_some()
+            {
+                "remember"
+            } else {
+                "persist"
+            };
+            if request
+                .params
+                .pointer("/requestedSchema/properties")
+                .and_then(Value::as_object)
+                .is_some_and(|fields| fields.contains_key(field))
+            {
+                payload["content"][field] = json!(always);
+            }
+            if always {
+                payload["_meta"]["persist"] = json!(true);
+            }
+        }
         return write_rpc_result(stdin, &request.id, payload).await;
     }
     if elicitation {
         write_rpc_result(
             stdin,
             &request.id,
-            json!({"action":"decline","content":null}),
+            json!({"action":"cancel","content":null}),
         )
         .await
     } else {
@@ -5092,6 +5537,7 @@ pub fn spawn_codex_session_actor(
                         .await;
                     let closed = result.as_ref().err().is_some_and(|error| {
                         error == "closed"
+                            || error.starts_with(CODEX_RETRY_STALL_ERROR)
                             || error
                                 == crate::external_agents::session::live::CANCELLED_SESSION_LOST
                     });
@@ -5149,6 +5595,7 @@ mod tests {
 
         let empty_kivio = HashSet::new();
         let granted_kivio = HashSet::from(["delegate_task".to_string()]);
+        params["requestedSchema"]["properties"] = json!({"remember":{"type":"boolean"}});
         queue_codex_server_request(
             &mut writer,
             method,
@@ -5161,35 +5608,28 @@ mod tests {
         )
         .await
         .unwrap();
-        let reply: Value =
-            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(reply["result"], json!({"action":"accept","content":{}}));
-        assert!(asks.try_recv().is_err());
-        assert!(pending.is_empty());
-
-        queue_codex_server_request(
-            &mut writer,
-            method,
-            &id,
-            &params,
-            Some(&mut bridge),
-            &mut pending,
-            true,
-            &empty_kivio,
-        )
-        .await
-        .unwrap();
         let ask = asks.try_recv().unwrap();
         assert!(!ask.requires_user_interaction && ask.requires_manual_approval);
         assert_eq!(ask.tool_name, super::super::MCP_TOOL_APPROVAL);
         let request = pending.remove(&ask.interaction_id).unwrap();
-        answer_pending_codex_request(&mut writer, &request, None)
+        let decision = crate::external_agents::session::live::ApprovalDecision {
+            interaction_id: ask.interaction_id,
+            approved: true,
+            always: true,
+            updated_input: None,
+            set_permission_mode: None,
+            updated_permissions: None,
+        };
+        answer_pending_codex_request(&mut writer, &request, Some(decision))
             .await
             .unwrap();
         let reply: Value =
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        assert_eq!(reply["result"]["action"], "decline");
-
+        assert_eq!(
+            reply["result"],
+            json!({"action":"accept","content":{"remember":true},"_meta":{"persist":true}})
+        );
+        params["requestedSchema"]["properties"] = json!({});
         // Uninjected session (`empty_kivio`) must NOT auto-accept even if serverName says Kivio-server.
         let mut kivio_params = params.clone();
         kivio_params["serverName"] = json!("Kivio-server");
@@ -5472,7 +5912,7 @@ mod tests {
                 stderr_tail: crate::external_agents::spawn::spawn_stderr_tail(child.stderr.take()),
                 child, thread_id: "thread-1".into(), cwd: "/work".into(), cli_bin: exe,
                 next_id: 1, emitted_tools: HashSet::new(), active_turn_id: None,
-                seen_turn_ids: HashSet::new(), child_threads: CodexChildThreads::default(), approval_policy: "never",
+                seen_turn_ids: HashSet::new(), child_threads: CodexChildThreads::default(), approval_policy: json!("never"),
                 sandbox_policy: json!({"type":"dangerFullAccess"}), plan_mode: false,
                 thread_model: None, service_tier: None,
                 workspace_write_policy: None, pending_sandbox: None, pending_service_tier: None,
@@ -5576,7 +6016,7 @@ mod tests {
                 active_turn_id: None,
                 seen_turn_ids: HashSet::new(),
                 child_threads: CodexChildThreads::default(),
-                approval_policy: "never",
+                approval_policy: json!("never"),
                 sandbox_policy: json!({"type":"dangerFullAccess"}),
                 plan_mode: false,
                 thread_model: None,
@@ -5760,7 +6200,7 @@ mod tests {
                 active_turn_id: None,
                 seen_turn_ids: HashSet::new(),
                 child_threads: CodexChildThreads::default(),
-                approval_policy: "on-request",
+                approval_policy: json!("on-request"),
                 sandbox_policy: json!({"type": "dangerFullAccess"}),
                 plan_mode: false,
                 thread_model: None,
@@ -6093,7 +6533,7 @@ mod tests {
                 active_turn_id: None,
                 seen_turn_ids: HashSet::new(),
                 child_threads: CodexChildThreads::default(),
-                approval_policy: "on-request",
+                approval_policy: json!("on-request"),
                 sandbox_policy: json!({"type":"workspaceWrite"}),
                 plan_mode: false,
                 thread_model: None,
@@ -6552,7 +6992,7 @@ mod tests {
             None,
             None,
             &[],
-            plan.approval_policy,
+            &plan.approval_policy,
             &plan.sandbox_policy,
         );
         // Apply precisely the turn's policy through the offline settings API. Both APIs
@@ -7576,7 +8016,7 @@ mod tests {
             Some("gpt-5.3-codex"),
             Some("high"),
             &[],
-            "on-request",
+            &json!("on-request"),
             &json!({"type": "workspaceWrite", "networkAccess": true}),
         );
         assert_eq!(params["threadId"], json!("thread-1"));
@@ -7599,7 +8039,7 @@ mod tests {
             None,
             None,
             &[],
-            "on-request",
+            &json!("on-request"),
             &json!({"type": "workspaceWrite", "networkAccess": true}),
         );
         assert_eq!(
@@ -7667,7 +8107,7 @@ mod tests {
         let (method, params) = build_codex_thread_params(
             "/work",
             "workspace-write",
-            "on-request",
+            &json!("on-request"),
             Some("gpt-5.6-sol"),
             None,
             Some(("http://127.0.0.1:1234/mcp", "Bearer secret")),
@@ -7697,7 +8137,7 @@ mod tests {
         let (start_method, start_params) = build_codex_thread_params_with_instructions(
             "/work",
             "workspace-write",
-            "on-request",
+            &json!("on-request"),
             Some("gpt-5.6-sol"),
             None,
             None,
@@ -7712,7 +8152,7 @@ mod tests {
         let (resume_method, resume_params) = build_codex_thread_params_with_instructions(
             "/work",
             "workspace-write",
-            "on-request",
+            &json!("on-request"),
             Some("gpt-5.6-sol"),
             Some("thr_1"),
             None,
@@ -7727,7 +8167,7 @@ mod tests {
         let (_, blank_params) = build_codex_thread_params_with_instructions(
             "/work",
             "workspace-write",
-            "on-request",
+            &json!("on-request"),
             None,
             Some("thr_1"),
             None,
@@ -7737,11 +8177,11 @@ mod tests {
     }
 
     #[test]
-    fn build_codex_thread_params_resume_sends_only_thread_id_and_config() {
+    fn build_codex_thread_params_resume_applies_selected_runtime_options() {
         let (method, params) = build_codex_thread_params(
             "/work",
             "workspace-write",
-            "on-request",
+            &json!("on-request"),
             Some("gpt-5.6-sol"),
             Some("thr_1"),
             Some(("http://127.0.0.1:1234/mcp", "Bearer secret")),
@@ -7762,6 +8202,10 @@ mod tests {
             json!({
                 "threadId": "thr_1",
                 "excludeTurns": true,
+                "cwd": "/work",
+                "sandbox": "workspace-write",
+                "model": "gpt-5.6-sol",
+                "approvalPolicy": "on-request",
                 "config": codex_thread_config(Some(("http://127.0.0.1:1234/mcp", "Bearer secret")))
             })
         );
@@ -7839,15 +8283,15 @@ mod tests {
         );
         assert_eq!(
             approval_response("mcpServer/elicitation/request", &empty, true),
-            Some(json!({ "action": "decline", "content": null }))
+            Some(json!({ "action": "cancel", "content": null }))
         );
         assert_eq!(
             approval_response("openai/elicitation/create", &empty, true),
-            Some(json!({ "action": "decline", "content": null }))
+            Some(json!({ "action": "cancel", "content": null }))
         );
         assert_eq!(
             approval_deny_response("openai/elicitation", false),
-            Some(json!({ "action": "decline", "content": null }))
+            Some(json!({ "action": "cancel", "content": null }))
         );
         assert_eq!(
             unknown_server_request_result(),
@@ -8018,22 +8462,32 @@ mod tests {
     }
 
     #[test]
-    fn proposed_plan_item_is_rendered_as_answer_text() {
+    fn proposed_plan_streams_then_reconciles_the_completed_item() {
         let mut events = Vec::new();
         let mut seen = HashSet::new();
-        for _ in 0..2 {
-            map_codex_notification(
+        let mut state = CodexTurnState::default();
+        for (method, params) in [
+            ("item/plan/delta", json!({"itemId":"p1","delta":"# Plan"})),
+            (
                 "item/completed",
-                &json!({"item": {"type": "plan", "id": "p1", "text": "# Plan\n1. Do it"}}),
-                &mut seen,
-                &mut Default::default(),
-                &mut |e| events.push(e),
-            );
+                json!({"item":{"type":"plan","id":"p1","text":"# Plan\n1. Do it"}}),
+            ),
+            (
+                "item/completed",
+                json!({"item":{"type":"plan","id":"p1","text":"# Plan\n1. Do it"}}),
+            ),
+        ] {
+            map_codex_notification(method, &params, &mut seen, &mut state, &mut |e| {
+                events.push(e)
+            });
         }
-        match events.as_slice() {
-            [UnifiedAgentEvent::TextDelta { delta }] => assert!(delta.contains("# Plan")),
-            other => panic!("{other:?}"),
-        }
+        assert!(
+            matches!(events.as_slice(), [
+            UnifiedAgentEvent::TextItemDelta { id: streamed_id, delta, .. },
+            UnifiedAgentEvent::TextItemCompleted { id, text, phase: Some(crate::chat::ChatMessageSegmentPhase::Answer) },
+        ] if id == streamed_id && delta == "# Plan" && text == "# Plan\n1. Do it"),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -8050,10 +8504,16 @@ mod tests {
 
     #[test]
     fn workspace_write_asks_and_full_access_does_not() {
-        assert_eq!(codex_approval_policy(None), "never");
+        assert_eq!(
+            codex_approval_policy(None)["granular"]["mcp_elicitations"],
+            true
+        );
         assert_eq!(codex_approval_policy(Some("workspace-write")), "on-request");
         assert_eq!(codex_approval_policy(Some("read-only")), "on-request");
-        assert_eq!(codex_approval_policy(Some("danger-full-access")), "never");
+        assert_eq!(
+            codex_approval_policy(Some("danger-full-access"))["granular"]["sandbox_approval"],
+            false
+        );
     }
 
     #[test]
@@ -8137,10 +8597,13 @@ mod tests {
     fn plan_update_emits_todo_write_with_normalized_status() {
         let (events, mapped) = collect(
             "turn/plan/updated",
-            r#"{"turnId":"u","plan":[{"step":"读文件","status":"inProgress"},{"step":"改代码","status":"pending"}]}"#,
+            r#"{"turnId":"u","explanation":"Updated steps","plan":[{"step":"读文件","status":"inProgress"},{"step":"改代码","status":"pending"}]}"#,
         );
         assert_eq!(mapped, CodexMapResult::Continue);
-        let UnifiedAgentEvent::TodoWrite { todos } = &events[0] else {
+        assert!(
+            matches!(&events[0], UnifiedAgentEvent::StatusNote { text } if text == "Updated steps")
+        );
+        let UnifiedAgentEvent::TodoWrite { todos } = &events[1] else {
             panic!("expected TodoWrite");
         };
         assert_eq!(todos["todos"][0]["status"], json!("in_progress"));
@@ -8950,7 +9413,10 @@ mod tests {
         // Turn 3: cancel followed by EOF without turn/completed -> CANCELLED_SESSION_LOST.
         let start3: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         assert_eq!(start3["method"], "turn/start");
-        assert_eq!(start3["params"]["approvalPolicy"], "never");
+        assert_eq!(
+            start3["params"]["approvalPolicy"],
+            codex_approval_policy(None)
+        );
         assert_eq!(
             start3["params"]["sandboxPolicy"],
             json!({"type": "dangerFullAccess"})
@@ -8996,7 +9462,7 @@ mod tests {
             active_turn_id: None,
             seen_turn_ids: HashSet::new(),
             child_threads: CodexChildThreads::default(),
-            approval_policy: "on-request",
+            approval_policy: json!("on-request"),
             sandbox_policy: json!({"type": "readOnly"}),
             plan_mode: true,
             thread_model: Some("gpt-5.5".into()),

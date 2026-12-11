@@ -240,8 +240,23 @@ function extractGhChecks(output: string): CommandCheckItem[] | undefined {
 function rawOutputExitCode(toolCall: ToolCallRecord): number | undefined {
   const structured = objectValue(toolCall.structured_content ?? toolCall.structuredContent)
   const rawOutput = objectValue(structured?.rawOutput)
-  const code = rawOutput?.exit_code ?? rawOutput?.exitCode
-  return typeof code === 'number' && Number.isInteger(code) ? code : undefined
+  const rawOutputMeta = objectValue(rawOutput?.metadata)
+  const structuredMeta = objectValue(structured?.metadata)
+  for (const code of [
+    structured?.exitCode,
+    structured?.exit_code,
+    rawOutput?.exit_code,
+    rawOutput?.exitCode,
+    rawOutput?.exit,
+    rawOutputMeta?.exit,
+    rawOutputMeta?.exitCode,
+    rawOutputMeta?.exit_code,
+    structuredMeta?.exit,
+    structuredMeta?.exitCode,
+  ]) {
+    if (typeof code === 'number' && Number.isInteger(code)) return code
+  }
+  return undefined
 }
 
 function localImagePathFromRawOutput(toolCall: ToolCallRecord): string | undefined {
@@ -284,13 +299,15 @@ function rawCommandText(toolCall: ToolCallRecord): string {
   return fromRawOutput || fromStored || fromDirect || fromError
 }
 
+const COMMAND_TOOL_NAMES = new Set(['bash', 'run_command', 'shell', 'powershell', 'manage_task'])
+
 export function parseAntigravityCommandOutput(
   toolCall: ToolCallRecord,
   rawToolName: string,
   command?: unknown,
 ): AntigravityCommandResultView | null {
   if (toolCall.sensitive || toolCall.source !== 'external_cli') return null
-  if (rawToolName !== 'bash' && rawToolName !== 'run_command' && rawToolName !== 'manage_task') return null
+  if (!COMMAND_TOOL_NAMES.has(rawToolName)) return null
 
   const rawSource = rawCommandText(toolCall)
   const exitFromStructured = rawOutputExitCode(toolCall)
@@ -301,6 +318,7 @@ export function parseAntigravityCommandOutput(
   if (!rawSource.trim() && exitFromStructured === undefined && !imagePath) return null
 
   const cleaned = sanitizeCommandOutputText(rawSource)
+  const hadTerminalEscapes = cleaned !== rawSource.replace(/\r\n/g, '\n')
   const lines = cleaned.split('\n')
 
   let truncated = false
@@ -415,7 +433,13 @@ export function parseAntigravityCommandOutput(
     break
   }
 
-  if (!matchedEnvelope && !isGhCommand) return null
+  const isRichCommandOutput = hadTerminalEscapes
+    || Boolean(cwd)
+    || lines.length >= 3
+    || cleaned.length > 120
+    || (toolCall.status === 'error' && lines.length >= 2)
+
+  if (!matchedEnvelope && !isGhCommand && !isRichCommandOutput) return null
 
   const output = lines.slice(bodyStart).join('\n').replace(/^\n+/, '').replace(/\n+$/, '')
   const checks = isGhCommand && output ? extractGhChecks(output) : undefined

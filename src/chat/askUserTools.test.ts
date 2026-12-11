@@ -16,6 +16,11 @@ describe('askUserTools', () => {
     expect(isAskUserToolName('exit_plan_mode')).toBe(true)
     expect(isAskUserToolName('ExitPlanMode')).toBe(false)
     expect(isAskUserToolName('EnterPlanMode')).toBe(false)
+    expect(isAskUserToolName('PiExtensionConfirm')).toBe(true)
+    expect(isAskUserToolName('PiExtensionSelect')).toBe(true)
+    expect(isAskUserToolName('PiExtensionInput')).toBe(true)
+    expect(isAskUserToolName('PiExtensionEditor')).toBe(true)
+    expect(isAskUserToolName('question')).toBe(true)
     expect(isAskUserToolName('bash')).toBe(false)
   })
 

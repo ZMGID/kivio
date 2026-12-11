@@ -62,7 +62,7 @@ pub async fn detect_pi_models(bin: &Path, cwd: &Path, timeout_secs: u64) -> Opti
     let def = &crate::external_agents::providers::pi::PI_AGENT_DEF;
     let mut child = crate::external_agents::spawn::AgentChild::spawn(
         crate::external_agents::spawn::agent_probe_command(def, bin)
-            .args(["--mode", "rpc", "--no-session"])
+            .args(["--mode", "rpc", "--no-session", "--offline"])
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -114,6 +114,8 @@ id: full_id, label: format!("{id} · {provider}"),
         if let Some(state) = state {
             if let Some(model) = state.get("model").filter(|model| model.is_object()) {
                 out.reasoning_by_model.insert("default".to_string(), pi_model_reasoning(model));
+                out.models[0].context_window_tokens = model.get("contextWindow").and_then(Value::as_u64)
+                    .and_then(|tokens| u32::try_from(tokens).ok());
                 out.models[0].capabilities = Some(crate::external_agents::types::ModelCapabilities {
                     input_modalities: model.get("input").and_then(Value::as_array)
                         .map(|types| types.iter().filter_map(Value::as_str).map(str::to_string).collect()),
@@ -271,6 +273,7 @@ pub async fn detect_pi_commands(
 ) -> Option<Vec<ExternalCliSlashCommand>> {
     let mut child = crate::external_agents::spawn::AgentChild::spawn(
         crate::external_agents::spawn::cli_command(bin)
+            .arg("--offline")
             .args(args)
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
@@ -1003,17 +1006,33 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
                             });
                         }
                     }
-                    "error" => {
+                    "error" if ev.get("reason").and_then(Value::as_str) != Some("aborted") => {
                         let message = ev
-                            .get("reason")
-                            .or_else(|| ev.get("delta"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Agent error");
-                        sink(UnifiedAgentEvent::Error {
-                            message: message.to_string(),
-                        });
+                            .get("error")
+                            .and_then(|error| error.get("errorMessage"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|message| {
+                                !message.is_empty() && !matches!(*message, "aborted" | "error")
+                            });
+                        if let Some(message) = message {
+                            sink(UnifiedAgentEvent::Error {
+                                message: message.to_owned(),
+                            });
+                        }
                     }
                     _ => {}
+                }
+            }
+        }
+        "message_end"
+            if value.pointer("/message/role").and_then(Value::as_str) == Some("custom")
+                && value.pointer("/message/display").and_then(Value::as_bool) == Some(true) =>
+        {
+            if let Some(content) = value.pointer("/message/content") {
+                let text = flatten_pi_tool_content(content);
+                if !text.trim().is_empty() {
+                    sink(UnifiedAgentEvent::StatusNote { text });
                 }
             }
         }
@@ -1085,10 +1104,28 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
                 .get("content")
                 .map(flatten_pi_tool_content)
                 .unwrap_or_default();
-            let structured_content = result
-                .get("structuredContent")
-                .filter(|value| value.is_object())
-                .cloned();
+            let structured_content = match tool_name {
+                "bash" | "powershell" => result
+                    .pointer("/details/exitCode")
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        result
+                            .pointer("/structuredContent/exit_code")
+                            .and_then(Value::as_i64)
+                    })
+                    .map(|code| json!({"exitCode": code})),
+                "edit" | "write" => result
+                    .pointer("/details/patch")
+                    .and_then(Value::as_str)
+                    .map(|patch| json!({"diff": patch})),
+                _ => None,
+            }
+            .or_else(|| {
+                result
+                    .get("structuredContent")
+                    .filter(|value| value.is_object())
+                    .cloned()
+            });
             let mut is_error = obj
                 .get("isError")
                 .and_then(|v| v.as_bool())
@@ -1127,6 +1164,12 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
                     }
                 }
             }
+            if matches!(tool_name, "bash" | "powershell") {
+                is_error |= structured_content
+                    .as_ref()
+                    .and_then(|data| data["exitCode"].as_i64())
+                    .is_some_and(|code| code != 0);
+            }
             if !tool_use_id.is_empty() {
                 sink(UnifiedAgentEvent::ToolResult {
                     tool_use_id,
@@ -1143,7 +1186,11 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
             });
         }
         "compaction_end" => {
-            if let Some(result) = obj.get("result").and_then(|v| v.as_object()) {
+            if obj.get("aborted").and_then(Value::as_bool) == Some(true) {
+                sink(UnifiedAgentEvent::StatusNote {
+                    text: String::new(),
+                });
+            } else if let Some(result) = obj.get("result").and_then(|v| v.as_object()) {
                 let reason = obj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
                 sink(UnifiedAgentEvent::CliCompacted {
                     trigger: if reason == "manual" {
@@ -1172,8 +1219,16 @@ pub fn map_pi_rpc_event(value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) 
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Extension error");
-            sink(UnifiedAgentEvent::Error {
-                message: message.to_string(),
+            let path = obj
+                .get("extensionPath")
+                .and_then(Value::as_str)
+                .unwrap_or("Pi extension");
+            let event = obj
+                .get("event")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown event");
+            sink(UnifiedAgentEvent::StatusNote {
+                text: format!("{path} · {event} · {message}"),
             });
         }
         // 结构化重试倒计时（与 claude `api_retry` 同一出口）：Pi 给了 `delayMs`，前端状态行据
@@ -1370,15 +1425,16 @@ where
                 });
             }
         } else if method == "setStatus" {
-            if let Some(text) = value
-                .get("statusText")
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-            {
-                sink(UnifiedAgentEvent::StatusNote {
-                    text: text.to_string(),
-                });
-            }
+            static ANSI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(
+                    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[@-_])",
+                )
+                .expect("ANSI escape pattern")
+            });
+            let text = value["statusText"].as_str().unwrap_or_default();
+            sink(UnifiedAgentEvent::StatusNote {
+                text: ANSI.replace_all(text, "").trim().to_owned(),
+            });
         } else if method == "setWidget" {
             if let Some(lines) = value.get("widgetLines").and_then(Value::as_array) {
                 let is_async_widget = emit_pi_async_subagent_widget(lines, sink)
@@ -1453,6 +1509,17 @@ struct PiSelection {
     reasoning: Option<String>,
 }
 
+fn pi_selection_from_state(state: &Value) -> PiSelection {
+    PiSelection {
+        model: state
+            .pointer("/model/provider")
+            .and_then(Value::as_str)
+            .zip(state.pointer("/model/id").and_then(Value::as_str))
+            .map(|(provider, model)| format!("{provider}/{model}")),
+        reasoning: state["thinkingLevel"].as_str().map(str::to_owned),
+    }
+}
+
 fn normalize_pi_selection(value: Option<&str>) -> Option<&str> {
     value
         .map(str::trim)
@@ -1507,6 +1574,13 @@ fn pi_selection_commands(
     Ok(commands)
 }
 
+// A negative ack is authoritative and leaves the transport usable.
+#[derive(Debug, PartialEq, Eq)]
+enum PiSettingError {
+    Rejected(String),
+    Transport(String),
+}
+
 async fn wait_pi_setting_response<R, W>(
     reader: &mut tokio::io::Lines<BufReader<R>>,
     stdin: &SharedPiWriter<W>,
@@ -1515,15 +1589,18 @@ async fn wait_pi_setting_response<R, W>(
     mut approvals: Option<&mut crate::external_agents::session::live::ApprovalBridge>,
     pending_controls: &PiControlWaiters,
     cancel_check: &impl Fn() -> bool,
-) -> Result<(), String>
+) -> Result<(), PiSettingError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     use crate::external_agents::session::live::CANCELLED_SESSION_LOST;
-    let reconnect = || crate::external_agents::session::acp::NEEDS_RECONNECT.to_string();
+    let reconnect = || {
+        PiSettingError::Transport(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string())
+    };
+    let cancelled = || PiSettingError::Transport(CANCELLED_SESSION_LOST.to_string());
     if cancel_check() {
-        return Err(CANCELLED_SESSION_LOST.to_string());
+        return Err(cancelled());
     }
     let wait = async {
         write_rpc_value(stdin, payload)
@@ -1531,7 +1608,7 @@ where
             .map_err(|_| reconnect())?;
         loop {
             if cancel_check() {
-                return Err(CANCELLED_SESSION_LOST.to_string());
+                return Err(cancelled());
             }
             let line = match timeout(Duration::from_millis(200), reader.next_line()).await {
                 Ok(Ok(Some(line))) => line,
@@ -1541,14 +1618,19 @@ where
             if line.trim().is_empty() {
                 continue;
             }
-            let value = decode_pi_frame(line.trim())?;
+            let Some(value) = decode_pi_frame(line.trim()).map_err(PiSettingError::Transport)?
+            else {
+                continue;
+            };
             if value.get("type").and_then(Value::as_str) == Some("response")
                 && value.get("id") == payload.get("id")
             {
                 return if value.get("success").and_then(Value::as_bool) == Some(true) {
                     Ok(())
                 } else {
-                    Err(reconnect())
+                    let command = payload["type"].as_str().unwrap_or("setting");
+                    let error = value["error"].as_str().unwrap_or("Pi rejected the setting");
+                    Err(PiSettingError::Rejected(format!("Pi {command}: {error}")))
                 };
             }
             if handle_pi_auxiliary_event(
@@ -1574,9 +1656,9 @@ where
             }
         }
     };
-    match timeout(Duration::from_secs(10), wait).await {
+    match timeout(Duration::from_secs(30), wait).await {
         Ok(Ok(())) => Ok(()),
-        _ if cancel_check() => Err(CANCELLED_SESSION_LOST.to_string()),
+        _ if cancel_check() => Err(cancelled()),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(reconnect()),
     }
@@ -1677,14 +1759,18 @@ where
     }
 }
 
-fn decode_pi_frame(line: &str) -> Result<Value, String> {
-    let value: Value =
-        serde_json::from_str(line).map_err(|error| format!("invalid Pi JSON: {error}"))?;
-    let kind = value
+fn decode_pi_frame(line: &str) -> Result<Option<Value>, String> {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        // Extensions may write ordinary console output to stdout.
+        return Ok(None);
+    };
+    let Some(kind) = value
         .get("type")
         .and_then(Value::as_str)
         .filter(|kind| !kind.is_empty())
-        .ok_or("invalid Pi stream envelope")?;
+    else {
+        return Ok(None);
+    };
     if kind == "response"
         && (value
             .get("command")
@@ -1697,7 +1783,7 @@ fn decode_pi_frame(line: &str) -> Result<Value, String> {
     if kind == "agent_settled" && value.get("aborted").is_some_and(|flag| !flag.is_boolean()) {
         return Err("invalid Pi terminal event".into());
     }
-    Ok(value)
+    Ok(Some(value))
 }
 
 async fn run_pi_rpc_io<R, W>(
@@ -1827,6 +1913,119 @@ where
     .await
 }
 
+#[derive(Default)]
+struct PiMessageBlocks {
+    thinking: std::collections::BTreeMap<u64, String>,
+    // The item ID survives duplicate starts so Kivio can replace the preview in place.
+    text: std::collections::BTreeMap<u64, (String, String)>,
+    next_text_id: u64,
+}
+
+impl PiMessageBlocks {
+    fn handle(&mut self, value: &Value, sink: &mut dyn FnMut(UnifiedAgentEvent)) -> bool {
+        let event = &value["assistantMessageEvent"];
+        let Some(index) = event["contentIndex"].as_u64() else {
+            return false;
+        };
+        match event["type"].as_str() {
+            Some("thinking_start") => {
+                self.thinking.insert(index, String::new());
+            }
+            Some("thinking_delta") => {
+                let Some(text) = self.thinking.get_mut(&index) else {
+                    return false;
+                };
+                text.push_str(event["delta"].as_str().unwrap_or_default());
+            }
+            Some("thinking_end") => {
+                if let Some(text) = self.thinking.remove(&index) {
+                    Self::emit_thinking(
+                        event["content"].as_str().map(str::to_owned).unwrap_or(text),
+                        sink,
+                    );
+                }
+                if self.thinking.is_empty() {
+                    for (id, deferred) in self.text.values_mut() {
+                        Self::emit_text(id, std::mem::take(deferred), sink);
+                    }
+                }
+            }
+            Some("text_start") => {
+                if let Some((id, deferred)) = self.text.get_mut(&index) {
+                    deferred.clear();
+                    sink(UnifiedAgentEvent::TextItemCompleted {
+                        id: id.clone(),
+                        text: String::new(),
+                        phase: None,
+                    });
+                } else {
+                    self.next_text_id += 1;
+                    self.text.insert(
+                        index,
+                        (format!("pi-text-{}", self.next_text_id), String::new()),
+                    );
+                }
+            }
+            Some("text_delta") => {
+                let Some((id, deferred)) = self.text.get_mut(&index) else {
+                    return false;
+                };
+                let delta = event["delta"].as_str().unwrap_or_default();
+                if self.thinking.is_empty() {
+                    Self::emit_text(id, delta.to_owned(), sink);
+                } else {
+                    deferred.push_str(delta);
+                }
+            }
+            Some("text_end") => {
+                if let Some((id, deferred)) = self.text.remove(&index) {
+                    if let Some(text) = event["content"].as_str() {
+                        self.flush_thinking(sink);
+                        sink(UnifiedAgentEvent::TextItemCompleted {
+                            id,
+                            text: text.to_owned(),
+                            phase: None,
+                        });
+                    } else {
+                        Self::emit_text(&id, deferred, sink);
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn emit_text(id: &str, delta: String, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
+        if !delta.is_empty() {
+            sink(UnifiedAgentEvent::TextItemDelta {
+                id: id.to_owned(),
+                delta,
+                phase: None,
+            });
+        }
+    }
+
+    fn emit_thinking(delta: String, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
+        if !delta.is_empty() {
+            sink(UnifiedAgentEvent::ThinkingDelta { delta });
+        }
+    }
+
+    fn flush_thinking(&mut self, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
+        for text in std::mem::take(&mut self.thinking).into_values() {
+            Self::emit_thinking(text, sink);
+        }
+    }
+
+    fn flush(&mut self, sink: &mut dyn FnMut(UnifiedAgentEvent)) {
+        self.flush_thinking(sink);
+        for (id, deferred) in std::mem::take(&mut self.text).into_values() {
+            Self::emit_text(&id, deferred, sink);
+        }
+    }
+}
+
 async fn drain_pi_rpc_lines<R, W>(
     reader: &mut tokio::io::Lines<BufReader<R>>,
     stdin: &SharedPiWriter<W>,
@@ -1894,6 +2093,8 @@ where
     // 手动 compact 时若 response 先于/代替事件到达，由 response 兜底合成，靠这个
     // 标志保证两个来源不重复发（重复 = 前端两条分隔线 + 边界计数翻倍）。
     let mut compaction_emitted = false;
+    let mut manual_compact_abort_deadline = None;
+    let mut message_blocks = PiMessageBlocks::default();
     // Pi emits the failed turn before it announces whether an automatic retry will follow.
     // Defer fatal errors until the final agent_end; otherwise a recovered retry still leaves
     // Kivio's turn permanently marked as failed.
@@ -1912,8 +2113,22 @@ where
     const AGENT_END_GRACE: Duration = Duration::from_secs(3);
 
     loop {
-        if cancel_check() && !persistent {
-            return Err("cancelled".to_string());
+        if cancel_check() {
+            if !persistent {
+                return Err("cancelled".to_owned());
+            }
+            if manual_compact {
+                manual_compact_abort_deadline
+                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(1));
+            }
+        }
+        if manual_compact_abort_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            sink(UnifiedAgentEvent::StatusNote {
+                text: String::new(),
+            });
+            return Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.into());
         }
         if !persistent {
             if let Some(since) = ended_at {
@@ -1926,7 +2141,14 @@ where
         let line = match timeout(Duration::from_millis(200), reader.next_line()).await {
             Ok(Ok(Some(line))) => line,
             Ok(Ok(None)) if persistent => {
-                return Err("Pi RPC process exited before agent_settled".to_string());
+                let error = if manual_compact
+                    && (cancel_check() || manual_compact_abort_deadline.is_some())
+                {
+                    crate::external_agents::session::live::CANCELLED_SESSION_LOST
+                } else {
+                    "Pi RPC process exited before agent_settled"
+                };
+                return Err(error.to_owned());
             }
             Ok(Ok(None)) => break,
             Ok(Err(e)) => return Err(e.to_string()),
@@ -1935,7 +2157,9 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let value = decode_pi_frame(line.trim())?;
+        let Some(value) = decode_pi_frame(line.trim())? else {
+            continue;
+        };
 
         // One-shot callers only drain shutdown events after `agent_end`, but Pi 1.1's
         // final settlement still carries the authoritative cancellation result.
@@ -2091,11 +2315,20 @@ where
             {
                 continue;
             }
+            if manual_compact
+                && value["command"] == "compact"
+                && (manual_compact_abort_deadline.is_some() || cancel_check())
+            {
+                sink(UnifiedAgentEvent::StatusNote {
+                    text: String::new(),
+                });
+                return Err("cancelled".into());
+            }
             if value.get("success").and_then(|v| v.as_bool()) == Some(false) {
-                let err = value
-                    .get("error")
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "prompt rejected".to_string());
+                let err = value["error"]
+                    .as_str()
+                    .unwrap_or("Pi rejected the request")
+                    .to_owned();
                 return Err(err);
             }
             // compact RPC 没有 agent_end；事件缺席时从 response 兜底，且只发一条。
@@ -2173,10 +2406,36 @@ where
             continue;
         }
 
-        if value.get("type").and_then(|v| v.as_str()) == Some("auto_retry_end")
-            && value.get("success").and_then(|v| v.as_bool()) == Some(true)
+        let kind = value["type"].as_str().unwrap_or_default();
+        if (kind == "auto_retry_end" && value["success"] == true)
+            || (kind == "compaction_end" && value["willRetry"] == true)
         {
             pending_error = None;
+        }
+        if manual_compact && kind == "compaction_end" && value["aborted"] == true {
+            manual_compact_abort_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(5));
+        }
+        if kind == "message_update" && message_blocks.handle(&value, &mut sink) {
+            if let Some(tokens) = value
+                .pointer("/usage/totalTokens")
+                .and_then(Value::as_u64)
+                .filter(|tokens| *tokens > 0)
+            {
+                sink(UnifiedAgentEvent::Usage {
+                    usage: crate::chat::model::ModelUsage {
+                        context_tokens: Some(tokens),
+                        ..Default::default()
+                    },
+                });
+            }
+            continue;
+        }
+        if matches!(
+            kind,
+            "message_end" | "turn_end" | "tool_execution_start" | "agent_end" | "agent_settled"
+        ) {
+            message_blocks.flush(&mut sink);
         }
 
         // 旧轮次的迟到事件可能留在复用的 stdout 中，不能计入尚未开始的 prompt。
@@ -2189,7 +2448,7 @@ where
 
         let outcome = map_pi_rpc_event(&value, &mut |event| match event {
             UnifiedAgentEvent::Error { message } => {
-                if pending_error.is_none() {
+                if pending_error.is_none() || kind == "turn_end" && message != "Pi agent error" {
                     pending_error = Some(message);
                 }
             }
@@ -2583,8 +2842,17 @@ where
             .map_err(|_| format!("Pi {id} 请求超时"))?
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("Pi 在 {id} 响应前退出"))?;
-        let value: Value = serde_json::from_str(line.trim()).map_err(|error| error.to_string())?;
+        let Some(value) = decode_pi_frame(line.trim())? else {
+            continue;
+        };
         if value.get("type").and_then(Value::as_str) == Some("extension_ui_request") {
+            if value["method"]
+                .as_str()
+                .is_some_and(|method| FIRE_AND_FORGET.contains(&method))
+            {
+                continue;
+            }
+            reject_extension_ui(stdin, &value).await?;
             return Err("Pi 扩展要求交互，Kivio 暂时无法代答".to_string());
         }
         if value.get("type").and_then(Value::as_str) != Some("response")
@@ -2608,7 +2876,7 @@ async fn confirm_pi_import_resume<R, W>(
     stdin: &SharedPiWriter<W>,
     session_id: &str,
     path: &Path,
-) -> Result<(), String>
+) -> Result<PiSelection, String>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -2639,7 +2907,7 @@ where
             crate::external_agents::import::paths_match(actual, &path.to_string_lossy())
         })
     {
-        return Ok(());
+        return Ok(pi_selection_from_state(&response["data"]));
     }
     Err("Pi 未打开原生会话文件中的历史，无法继续导入的会话".into())
 }
@@ -2648,7 +2916,7 @@ async fn fork_pi_for_regenerate_io<R, W>(
     reader: &mut tokio::io::Lines<BufReader<R>>,
     stdin: &SharedPiWriter<W>,
     visible_users: &[PiRegenerateUserMessage],
-) -> Result<PiRegenerateFork, String>
+) -> Result<(PiRegenerateFork, PiSelection), String>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -2724,12 +2992,15 @@ where
         .map(str::trim)
         .filter(|path| !path.is_empty())
         .map(str::to_string);
-    Ok(PiRegenerateFork {
-        session_id,
-        session_path,
-        forked,
-        needs_root_prompt,
-    })
+    Ok((
+        PiRegenerateFork {
+            session_id,
+            session_path,
+            forked,
+            needs_root_prompt,
+        },
+        pi_selection_from_state(state),
+    ))
 }
 
 /// A live Pi RPC connection. The actor owns the child process while stdin/stdout are shared with
@@ -2869,9 +3140,12 @@ impl PiRpcSession {
                 confirm_pi_import_resume(&mut reader, &session.stdin, &session.session_id, path)
                     .await
             };
-            if let Err(error) = result {
-                session.close().await;
-                return Err(error);
+            match result {
+                Ok(selection) => session.selection = selection,
+                Err(error) => {
+                    session.close().await;
+                    return Err(error);
+                }
             }
         }
         Ok(session)
@@ -2894,8 +3168,12 @@ impl PiRpcSession {
         visible_users: &[PiRegenerateUserMessage],
     ) -> Result<PiRegenerateFork, String> {
         let mut reader = self.reader.lock().await;
-        let forked = fork_pi_for_regenerate_io(&mut reader, &self.stdin, visible_users).await?;
+        // The CLI may switch sessions before the status RPC can be read successfully.
+        self.selection = PiSelection::default();
+        let (forked, selection) =
+            fork_pi_for_regenerate_io(&mut reader, &self.stdin, visible_users).await?;
         drop(reader);
+        self.selection = selection;
         self.session_id = forked.session_id.clone();
         self.resumed = true;
         Ok(forked)
@@ -2983,7 +3261,7 @@ pub fn spawn_pi_rpc_session_actor(
                         };
                         let result = async {
                             for command in commands? {
-                                wait_pi_setting_response(
+                                let setting_result = wait_pi_setting_response(
                                     &mut reader,
                                     &stdin,
                                     &command,
@@ -2997,12 +3275,24 @@ pub fn spawn_pi_rpc_session_actor(
                                                 .is_some_and(|token| token.is_cancelled())
                                     },
                                 )
-                                .await?;
+                                .await;
+                                match setting_result {
+                                    Ok(()) => {}
+                                    Err(PiSettingError::Rejected(error)) => {
+                                        // Reporting through the stream makes the host fail this run
+                                        // without classifying a protocol rejection as a lost connection.
+                                        sink(UnifiedAgentEvent::Error { message: error });
+                                        return Ok(());
+                                    }
+                                    Err(PiSettingError::Transport(error)) => return Err(error),
+                                }
                                 match command.get("type").and_then(Value::as_str) {
                                     Some("set_model") => {
                                         selection.model = normalize_pi_selection(model.as_deref())
                                             .map(str::to_string)
-                                            .or_else(|| default_selection.model.clone())
+                                            .or_else(|| default_selection.model.clone());
+                                        // A model switch can reset the effective thinking level.
+                                        selection.reasoning = None;
                                     }
                                     Some("set_thinking_level") => {
                                         selection.reasoning =
@@ -3180,12 +3470,44 @@ pub fn spawn_pi_rpc_session_actor(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn stream_boundary_rejects_corruption_and_malformed_responses() {
+    fn pi_tool_results_expose_exit_codes_and_edit_patches() {
+        for (tool, result, expected, failed) in [
+            (
+                "bash",
+                json!({"details":{"exitCode":9}}),
+                json!({"exitCode":9}),
+                true,
+            ),
+            (
+                "powershell",
+                json!({"structuredContent":{"exit_code":0}}),
+                json!({"exitCode":0}),
+                false,
+            ),
+            (
+                "edit",
+                json!({"details":{"patch":"-old\n+new"}}),
+                json!({"diff":"-old\n+new"}),
+                false,
+            ),
+        ] {
+            let mut events = Vec::new();
+            map_pi_rpc_event(
+                &json!({"type":"tool_execution_end","toolCallId":"tool","toolName":tool,"result":result}),
+                &mut |event| events.push(event),
+            );
+            assert!(matches!(events.as_slice(), [UnifiedAgentEvent::ToolResult {
+                structured_content: Some(data), is_error, ..
+            }] if data == &expected && *is_error == failed));
+        }
+    }
+
+    #[test]
+    fn stream_boundary_ignores_console_output_and_rejects_invalid_protocol_frames() {
+        for line in ["extension loading…", "{", "null", "[]", "{}"] {
+            assert_eq!(decode_pi_frame(line), Ok(None), "{line}");
+        }
         for line in [
-            "{",
-            "null",
-            "[]",
-            "{}",
             r#"{"type":"response","command":"compact"}"#,
             r#"{"type":"response","command":"compact","success":"true"}"#,
             r#"{"type":"agent_settled","aborted":"false"}"#,
@@ -3215,7 +3537,7 @@ mod tests {
             let (stdin, server_stdin) = duplex(1024);
             let (stdout, mut server_stdout) = duplex(1024);
             let response = json!({
-                "type": "response", "id": "kivio-import-state", "success": true,
+                "type": "response", "id": "kivio-import-state", "command": "get_state", "success": true,
                 "data": { "sessionId": id, "sessionFile": source, "messageCount": count }
             });
             let peer = tokio::spawn(async move {
@@ -3227,8 +3549,9 @@ mod tests {
                     .unwrap();
                 let request: Value = serde_json::from_str(&request).unwrap();
                 assert_eq!(request["type"], "get_state");
+                let notice = json!({"type":"extension_ui_request","method":"setStatus","statusText":"loaded"});
                 server_stdout
-                    .write_all(format!("{response}\n").as_bytes())
+                    .write_all(format!("{notice}\n{response}\n").as_bytes())
                     .await
                     .unwrap();
             });
@@ -3438,14 +3761,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_setting_uses_reconnect_sentinel() {
+    async fn rejected_setting_reports_rpc_error() {
         let (client_stdin, server_stdin) = duplex(1024);
         let (client_stdout, mut server_stdout) = duplex(1024);
         let server = tokio::spawn(async move {
             let mut commands = BufReader::new(server_stdin).lines();
             let setting: Value =
                 serde_json::from_str(&commands.next_line().await.unwrap().unwrap()).unwrap();
-            let response = json!({"type":"response","id":setting["id"],"command":setting["type"],"success":false});
+            let response = json!({"type":"response","id":setting["id"],"command":setting["type"],"success":false,"error":"Unknown model"});
             server_stdout
                 .write_all(format!("{response}\n").as_bytes())
                 .await
@@ -3465,7 +3788,9 @@ mod tests {
         .await;
         assert_eq!(
             result,
-            Err(crate::external_agents::session::acp::NEEDS_RECONNECT.to_string())
+            Err(PiSettingError::Rejected(
+                "Pi set_model: Unknown model".into()
+            ))
         );
         server.await.unwrap();
     }
@@ -3496,7 +3821,9 @@ mod tests {
         .await;
         assert_eq!(
             result,
-            Err(crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string())
+            Err(PiSettingError::Transport(
+                crate::external_agents::session::live::CANCELLED_SESSION_LOST.to_string()
+            ))
         );
         server.await.unwrap();
     }
@@ -3947,12 +4274,14 @@ mod tests {
             [UnifiedAgentEvent::StatusNote { text }] if text.contains("quota exceeded")
         ));
 
-        // 中止（result:null、无 errorMessage）什么都不发。
+        // Cancellation clears the status without emitting a compaction boundary.
         let aborted = r#"{"type":"compaction_end","reason":"manual","result":null,"aborted":true}"#;
         let value: Value = serde_json::from_str(aborted).unwrap();
         let mut events = Vec::new();
         map_pi_rpc_event(&value, &mut |e| events.push(e));
-        assert!(events.is_empty());
+        assert!(
+            matches!(events.as_slice(), [UnifiedAgentEvent::StatusNote { text }] if text.is_empty())
+        );
     }
 
     #[test]
@@ -5653,7 +5982,7 @@ mod tests {
         });
 
         let mut reader = BufReader::new(client_stdout).lines();
-        let forked = fork_pi_for_regenerate_io(
+        let (forked, _) = fork_pi_for_regenerate_io(
             &mut reader,
             &stdin,
             &[

@@ -7,7 +7,7 @@
 //! 握手里 `terminal` 为 false（或方法没实现）时，Kimi 会报
 //! `ACP terminal capability is unavailable`——Bash 也会一起死，并不会回到 TUI 后端。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +19,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::external_agents::spawn::AgentChild;
 
+const MAX_LIVE_TERMINALS: usize = 16;
+const MAX_RETAINED_TERMINALS: usize = 32;
+const MAX_RETAINED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OUTPUT_BYTE_LIMIT: usize = 8 * 1024 * 1024;
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const TERMINAL_STOP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -45,6 +48,7 @@ struct Terminal {
     output: Arc<Mutex<OutputState>>,
     exit: Option<TerminalExit>,
     stop: Option<oneshot::Sender<()>>,
+    task: tokio::task::AbortHandle,
 }
 
 pub struct AcpTerminalHost {
@@ -56,7 +60,7 @@ pub struct AcpTerminalHost {
     completed_waits: Vec<(Value, Value)>,
     /// Spec: after `terminal/release` the RPC id is gone, but the Client SHOULD
     /// keep showing the captured output on the tool card.
-    released_output: HashMap<String, Arc<Mutex<OutputState>>>,
+    released_output: VecDeque<(String, String)>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     exit_tx: mpsc::UnboundedSender<(String, TerminalExit)>,
     exit_rx: mpsc::UnboundedReceiver<(String, TerminalExit)>,
@@ -72,7 +76,7 @@ impl AcpTerminalHost {
             pending_waits: HashMap::new(),
             aborted_waits: Vec::new(),
             completed_waits: Vec::new(),
-            released_output: HashMap::new(),
+            released_output: VecDeque::new(),
             tasks: Vec::new(),
             exit_tx,
             exit_rx,
@@ -86,20 +90,33 @@ impl AcpTerminalHost {
             return Some(output);
         }
         self.released_output
-            .get(terminal_id)
-            .map(|output| snapshot_output(output).0)
+            .iter()
+            .find(|(id, _)| id == terminal_id)
+            .map(|(_, output)| output.clone())
     }
 
     #[cfg(test)]
     pub fn seed_output(&mut self, terminal_id: &str, output: impl Into<String>) {
-        self.released_output.insert(
-            terminal_id.to_string(),
-            Arc::new(Mutex::new(OutputState {
-                bytes: output.into().into_bytes(),
-                truncated: false,
-                limit: MAX_OUTPUT_BYTE_LIMIT,
-            })),
-        );
+        self.retain_output(terminal_id, output.into());
+    }
+
+    fn retain_output(&mut self, terminal_id: &str, output: String) {
+        self.released_output
+            .push_back((terminal_id.to_owned(), output));
+        let mut bytes: usize = self
+            .released_output
+            .iter()
+            .map(|(_, output)| output.len())
+            .sum();
+        while self.released_output.len() > MAX_RETAINED_TERMINALS
+            || bytes > MAX_RETAINED_OUTPUT_BYTES
+        {
+            let (_, output) = self
+                .released_output
+                .pop_front()
+                .expect("output exceeds retention");
+            bytes -= output.len();
+        }
     }
 
     pub fn set_extra_roots(&mut self, _roots: &[String]) {
@@ -141,6 +158,7 @@ impl AcpTerminalHost {
         }
         self.terminals.clear();
         self.pending_waits.clear();
+        self.released_output.clear();
     }
 
     pub async fn close_all_and_wait(&mut self) {
@@ -173,6 +191,13 @@ impl AcpTerminalHost {
     }
 
     fn create(&mut self, params: &Value) -> TerminalReply {
+        if self.terminals.len() >= MAX_LIVE_TERMINALS {
+            return TerminalReply::Error {
+                code: -32603,
+                message: "Too many ACP terminals. Release an existing terminal and retry."
+                    .to_owned(),
+            };
+        }
         let command = params
             .get("command")
             .and_then(|v| v.as_str())
@@ -220,6 +245,10 @@ impl AcpTerminalHost {
         for (name, value) in env {
             cmd.env(name, value);
         }
+        crate::external_agents::spawn::strip_parent_session_env(&mut cmd)
+            .env_remove("KIVIO_INTERNAL_CLI_RESOURCE")
+            .env_remove("KIVIO_ACP_MCP_URL")
+            .env_remove("KIVIO_ACP_MCP_AUTHORIZATION");
         let mut child = match AgentChild::spawn(&mut cmd) {
             Ok(child) => child,
             Err(err) => {
@@ -245,7 +274,7 @@ impl AcpTerminalHost {
         let captured = output.clone();
         let (stop, stopped) = oneshot::channel();
         self.tasks.retain(|task| !task.is_finished());
-        self.tasks.push(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let readers = async {
                 tokio::join!(
                     read_pipe(captured.clone(), stdout),
@@ -263,7 +292,9 @@ impl AcpTerminalHost {
                 _ = &mut readers => waiting.await,
             };
             let _ = exit_tx.send((wait_id, exit));
-        }));
+        });
+        let abort = task.abort_handle();
+        self.tasks.push(task);
 
         self.terminals.insert(
             terminal_id.clone(),
@@ -271,6 +302,7 @@ impl AcpTerminalHost {
                 output,
                 exit: None,
                 stop: Some(stop),
+                task: abort,
             },
         );
         TerminalReply::Result(json!({ "terminalId": terminal_id }))
@@ -320,24 +352,29 @@ impl AcpTerminalHost {
         };
         term.stop.take();
         let exit = if let Some(exit) = &term.exit {
-            exit.clone()
-        } else if let Ok(Some(exit)) =
-            tokio::time::timeout(TERMINAL_STOP_TIMEOUT, self.await_exit(terminal_id)).await
-        {
-            exit
+            Some(exit.clone())
         } else {
-            return TerminalReply::Error {
-                code: -32603,
-                message: "Timed out stopping terminal".to_string(),
-            };
+            tokio::time::timeout(TERMINAL_STOP_TIMEOUT, self.await_exit(terminal_id))
+                .await
+                .ok()
+                .flatten()
         };
 
         if release {
             let term = self.terminals.remove(terminal_id).expect("known terminal");
-            self.released_output
-                .insert(terminal_id.to_string(), term.output);
+            if exit.is_none() {
+                term.task.abort();
+            }
+            self.retain_output(terminal_id, snapshot_output(&term.output).0);
             self.abort_waits(terminal_id, "terminal released");
-        } else {
+        }
+        let Some(exit) = exit else {
+            return TerminalReply::Error {
+                code: -32603,
+                message: "Timed out stopping terminal".to_owned(),
+            };
+        };
+        if !release {
             let replies = self.on_exit(terminal_id.to_string(), exit);
             self.completed_waits.extend(replies);
         }
@@ -523,15 +560,40 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     let Some(mut reader) = reader else { return };
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if let Ok(mut state) = output.lock() {
-                    append_output(&mut state, &buf[..n]);
+    let mut buf = [0u8; 8192 + 3];
+    let mut pending = 0;
+    while let Ok(n) = reader.read(&mut buf[pending..]).await {
+        if n == 0 {
+            break;
+        }
+        let len = pending + n;
+        let mut remaining = &buf[..len];
+        if let Ok(mut state) = output.lock() {
+            loop {
+                match std::str::from_utf8(remaining) {
+                    Ok(valid) => {
+                        append_output(&mut state, valid.as_bytes());
+                        remaining = &[];
+                        break;
+                    }
+                    Err(error) => {
+                        append_output(&mut state, &remaining[..error.valid_up_to()]);
+                        remaining = &remaining[error.valid_up_to()..];
+                        let Some(invalid_len) = error.error_len() else {
+                            break;
+                        };
+                        append_output(&mut state, "�".as_bytes());
+                        remaining = &remaining[invalid_len..];
+                    }
                 }
             }
+        }
+        pending = remaining.len();
+        buf.copy_within(len - pending..len, 0);
+    }
+    if pending != 0 {
+        if let Ok(mut state) = output.lock() {
+            append_output(&mut state, "�".as_bytes());
         }
     }
 }
@@ -560,7 +622,7 @@ fn exit_from_status(status: std::process::ExitStatus) -> TerminalExit {
         if let Some(signal) = status.signal() {
             return TerminalExit {
                 exit_code: None,
-                signal: Some(signal.to_string()),
+                signal: Some(unix_signal_name(signal)),
             };
         }
     }
@@ -568,6 +630,37 @@ fn exit_from_status(status: std::process::ExitStatus) -> TerminalExit {
         exit_code: status.code().map(|code| code as i64),
         signal: None,
     }
+}
+
+#[cfg(unix)]
+fn unix_signal_name(signal: i32) -> String {
+    match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGUSR1 => "SIGUSR1",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGUSR2 => "SIGUSR2",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGALRM => "SIGALRM",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGCHLD => "SIGCHLD",
+        libc::SIGCONT => "SIGCONT",
+        libc::SIGSTOP => "SIGSTOP",
+        libc::SIGTSTP => "SIGTSTP",
+        libc::SIGTTIN => "SIGTTIN",
+        libc::SIGTTOU => "SIGTTOU",
+        libc::SIGXCPU => "SIGXCPU",
+        libc::SIGXFSZ => "SIGXFSZ",
+        _ => return format!("SIG{signal}"),
+    }
+    .to_owned()
 }
 
 fn snapshot_output(output: &Arc<Mutex<OutputState>>) -> (String, bool) {
@@ -612,6 +705,45 @@ impl OutputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn batch_a_split_utf8_is_decoded_per_terminal_pipe() {
+        use tokio::io::AsyncWriteExt;
+        let output = Arc::new(Mutex::new(OutputState::new_for_test(1024)));
+        let (mut stdout_w, stdout) = tokio::io::duplex(1);
+        let (mut stderr_w, stderr) = tokio::io::duplex(1);
+        let ((), (), ()) = tokio::join!(
+            read_pipe(output.clone(), Some(stdout)),
+            read_pipe(output.clone(), Some(stderr)),
+            async {
+                stdout_w.write_all(&"日".as_bytes()[..1]).await.unwrap();
+                stderr_w.write_all("本".as_bytes()).await.unwrap();
+                stdout_w.write_all(&"日".as_bytes()[1..]).await.unwrap();
+                stderr_w.shutdown().await.unwrap();
+                stdout_w.shutdown().await.unwrap();
+            },
+        );
+        let (text, truncated) = snapshot_output(&output);
+        assert!(text == "本日" || text == "日本", "{text}");
+        assert!(!truncated);
+    }
+
+    #[tokio::test]
+    async fn batch_a_released_output_is_bounded_and_cleared() {
+        let mut host = AcpTerminalHost::new(std::env::temp_dir());
+        for i in 0..=MAX_RETAINED_TERMINALS {
+            host.seed_output(&i.to_string(), "stdout");
+        }
+        assert_eq!(host.preview_output("0"), None);
+        let large = "汉".repeat(2_000_000);
+        for id in ["large1", "large2", "large3"] {
+            host.seed_output(id, large.clone());
+        }
+        assert_eq!(host.preview_output("large1"), None);
+        assert_eq!(host.preview_output("large3").unwrap().len(), large.len());
+        host.close_all();
+        assert_eq!(host.preview_output("large3"), None);
+    }
 
     #[cfg(windows)]
     #[tokio::test]

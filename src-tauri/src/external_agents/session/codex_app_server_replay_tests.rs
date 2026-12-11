@@ -22,7 +22,7 @@ async fn offline_replay_recorded_codex_turn_emits_text_usage_and_delivery() {
         active_turn_id: None,
         seen_turn_ids: HashSet::new(),
         child_threads: CodexChildThreads::default(),
-        approval_policy: "never",
+        approval_policy: json!("never"), // This recorded turn used the legacy full-access policy.
         sandbox_policy: json!({"type":"dangerFullAccess"}),
         plan_mode: false,
         thread_model: None,
@@ -89,4 +89,64 @@ async fn offline_replay_recorded_codex_turn_emits_text_usage_and_delivery() {
         .success());
     session.close().await;
     assert_eq!(std::fs::read_to_string(receipt).unwrap(), "complete");
+}
+
+#[test]
+fn retry_replay_replaces_the_abandoned_preview_and_preserves_a_specific_failure() {
+    let mut events = Vec::new();
+    let mut seen = HashSet::new();
+    let mut state = CodexTurnState::default();
+    let frames = [
+        (
+            "item/started",
+            json!({"item":{"type":"agentMessage","id":"first","phase":"final_answer"}}),
+        ),
+        (
+            "item/agentMessage/delta",
+            json!({"itemId":"first","delta":"abandoned"}),
+        ),
+        (
+            "error",
+            json!({"willRetry":true,"error":{"message":"upstream","codexErrorInfo":{"responseTooManyFailedAttempts":{"httpStatusCode":429}}}}),
+        ),
+        (
+            "item/agentMessage/delta",
+            json!({"itemId":"first","delta":"late"}),
+        ),
+        (
+            "item/started",
+            json!({"item":{"type":"agentMessage","id":"second","phase":"final_answer"}}),
+        ),
+        (
+            "item/agentMessage/delta",
+            json!({"itemId":"second","delta":"fresh"}),
+        ),
+        (
+            "turn/completed",
+            json!({"turn":{"status":"failed","error":{"message":"failed","codexErrorInfo":"other"}}}),
+        ),
+    ];
+    let mut outcome = CodexMapResult::Continue;
+    for (method, params) in frames {
+        outcome = map_codex_notification(method, &params, &mut seen, &mut state, &mut |event| {
+            events.push(event)
+        });
+    }
+    let mut text = std::collections::BTreeMap::<String, String>::new();
+    for event in events {
+        match event {
+            UnifiedAgentEvent::TextItemDelta { id, delta, .. } => {
+                text.entry(id).or_default().push_str(&delta)
+            }
+            UnifiedAgentEvent::TextItemCompleted {
+                id, text: value, ..
+            } => {
+                text.insert(id, value);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(text.values().cloned().collect::<String>(), "fresh");
+    assert!(matches!(outcome, CodexMapResult::TurnFailed(message)
+        if message.contains("responseTooManyFailedAttempts") && message.contains("\"httpStatusCode\":429")));
 }
