@@ -15,6 +15,20 @@ pub struct HealthResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OAuthProviderStatus {
+    pub id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthProvidersResponse {
+    pub password_auth_enabled: bool,
+    pub oauth_providers: Vec<OAuthProviderStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RelayStatusResponse {
     pub ok: bool,
     pub service: String,
@@ -26,6 +40,10 @@ pub struct RelayStatusResponse {
     pub cloud_mint_public_key: String,
     pub cloud_mint_key_thumbprint: String,
     pub active_tunnels: usize,
+    #[serde(default)]
+    pub password_auth_enabled: bool,
+    #[serde(default)]
+    pub oauth_providers: Vec<OAuthProviderStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +95,10 @@ pub struct AuthUserDto {
     pub email: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_provider: Option<String>,
     pub email_verified: bool,
     pub created_at: String,
 }
@@ -94,10 +116,39 @@ impl AuthUserDto {
             user_id,
             email,
             display_name,
+            avatar_url: None,
+            auth_provider: None,
             email_verified,
             created_at,
         }
     }
+
+    pub fn with_profile(
+        user_id: String,
+        email: String,
+        display_name: Option<String>,
+        avatar_url: Option<String>,
+        auth_provider: Option<String>,
+        email_verified: bool,
+        created_at: String,
+    ) -> Self {
+        Self {
+            id: user_id.clone(),
+            user_id,
+            email,
+            display_name,
+            avatar_url,
+            auth_provider,
+            email_verified,
+            created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthExchangeRequest {
+    pub code: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +175,8 @@ pub struct AuthTokenResponse {
     pub token_type: String,
     pub expires_at: String,
 }
+
+pub type AuthSessionResponse = AuthTokenResponse;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

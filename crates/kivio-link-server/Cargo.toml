@@ -26,7 +26,9 @@ kivio-link-proto = { path = "../kivio-link-proto" }
 parking_lot = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls-no-provider"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -35,9 +37,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 tower-http = { version = "0.6", features = ["cors"] }
 url = "2.5"
 uuid = { version = "1", features = ["v4", "serde"] }
+webpki-roots = "1"
 
 [dev-dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["json", "form"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"
 

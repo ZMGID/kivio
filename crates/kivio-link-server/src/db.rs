@@ -10,8 +10,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::crypto::{
-    future_iso_secs, generate_opaque_token, generate_short_id, hash_password, now_epoch_secs,
-    now_iso, sha256_b64url, verify_password, verify_pkce_s256,
+    future_iso_secs, generate_opaque_token, generate_pkce_verifier, generate_short_id,
+    hash_password, now_epoch_secs, now_iso, sha256_b64url, verify_password, verify_pkce_s256,
 };
 use crate::signer::ensure_parent_dir_0700;
 
@@ -51,6 +51,20 @@ pub enum DevicePollOutcome {
     Expired,
     NotFound,
     Approved { user_id: String, scope: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedOAuthState {
+    pub state: String,
+    pub code_verifier: String,
+    pub code_challenge: String,
+    pub user_code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConsumedOAuthState {
+    pub code_verifier: String,
+    pub user_code: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -353,9 +367,49 @@ impl LinkDatabase {
             );
             CREATE INDEX IF NOT EXISTS idx_link_held_webhooks_env_hook
                 ON link_held_webhooks (environment_id, hook_id, seq);
+
+            CREATE TABLE IF NOT EXISTS oauth_states (
+                state_hash TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                code_verifier TEXT NOT NULL,
+                user_code TEXT,
+                expires_at_epoch INTEGER NOT NULL,
+                consumed_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_oauth_states_expires
+                ON oauth_states (expires_at_epoch);
+
+            CREATE TABLE IF NOT EXISTS oauth_identities (
+                provider TEXT NOT NULL,
+                provider_subject TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                email TEXT NOT NULL,
+                display_name TEXT,
+                avatar_url TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (provider, provider_subject)
+            );
+            CREATE INDEX IF NOT EXISTS idx_oauth_identities_user
+                ON oauth_identities (user_id);
+
+            CREATE TABLE IF NOT EXISTS oauth_exchange_codes (
+                code_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                expires_at_epoch INTEGER NOT NULL,
+                consumed_at TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_oauth_exchange_codes_expires
+                ON oauth_exchange_codes (expires_at_epoch);
             ",
         )
         .map_err(|e| format!("migrate SQLite schema: {e}"))?;
+
+        ensure_table_column(&conn, "link_users", "avatar_url", "TEXT")?;
+        ensure_table_column(&conn, "link_users", "auth_provider", "TEXT")?;
         Ok(())
     }
 
@@ -452,60 +506,428 @@ impl LinkDatabase {
         password: &str,
     ) -> Result<Option<AuthUserDto>, String> {
         let normalized_email = email.trim().to_ascii_lowercase();
-        let row: Option<(String, String, String, Option<String>, i64, String)> = {
+        let row: Option<(String, AuthUserDto)> = {
             let conn = self.conn.lock();
             conn.query_row(
-                "SELECT user_id, email, password_hash, display_name, email_verified, created_at
+                "SELECT user_id, email, password_hash, display_name, avatar_url, auth_provider, email_verified, created_at
                  FROM link_users WHERE email = ?1",
                 params![normalized_email],
                 |r| {
-                    Ok((
+                    let pw_hash: String = r.get(2)?;
+                    let user = AuthUserDto::with_profile(
                         r.get(0)?,
                         r.get(1)?,
-                        r.get(2)?,
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
-                    ))
+                        r.get::<_, i64>(6)? != 0,
+                        r.get(7)?,
+                    );
+                    Ok((pw_hash, user))
                 },
             )
             .optional()
             .map_err(|e| format!("lookup user: {e}"))?
         };
 
-        let Some((user_id, db_email, pw_hash, display_name, verified, created_at)) = row else {
+        let Some((pw_hash, user)) = row else {
             return Ok(None);
         };
-        if !verify_password(password, &pw_hash) {
+        if pw_hash.is_empty()
+            || !pw_hash.starts_with("pbkdf2_sha256$")
+            || !verify_password(password, &pw_hash)
+        {
             return Ok(None);
         }
-        Ok(Some(AuthUserDto::new(
-            user_id,
-            db_email,
-            display_name,
-            verified != 0,
-            created_at,
-        )))
+        Ok(Some(user))
     }
 
     pub fn get_user_by_id(&self, user_id: &str) -> Result<Option<AuthUserDto>, String> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT user_id, email, display_name, email_verified, created_at
+            "SELECT user_id, email, display_name, avatar_url, auth_provider, email_verified, created_at
              FROM link_users WHERE user_id = ?1",
             params![user_id],
             |r| {
-                Ok(AuthUserDto::new(
+                Ok(AuthUserDto::with_profile(
                     r.get(0)?,
                     r.get(1)?,
                     r.get(2)?,
-                    r.get::<_, i64>(3)? != 0,
+                    r.get(3)?,
                     r.get(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                    r.get(6)?,
                 ))
             },
         )
         .optional()
         .map_err(|e| format!("get user: {e}"))
+    }
+
+    // -----------------------------------------------------------------------
+    // Google & GitHub OAuth 2.0 State, Identity Linking & 60s Exchange Codes
+    // -----------------------------------------------------------------------
+
+    pub fn create_oauth_state(
+        &self,
+        provider: &str,
+        raw_user_code: Option<&str>,
+        ttl_secs: i64,
+    ) -> Result<CreatedOAuthState, String> {
+        let state = generate_opaque_token("kvl_st");
+        let state_hash = sha256_b64url(&state);
+        let code_verifier = generate_pkce_verifier();
+        let code_challenge = sha256_b64url(&code_verifier);
+        let user_code = sanitize_optional_user_code(raw_user_code);
+        let (_, expires_epoch) = future_iso_secs(ttl_secs);
+        let now = now_iso();
+
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO oauth_states (
+                state_hash, provider, code_verifier, user_code, expires_at_epoch, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                state_hash,
+                provider,
+                code_verifier,
+                user_code,
+                expires_epoch,
+                now
+            ],
+        )
+        .map_err(|e| format!("insert oauth_state: {e}"))?;
+
+        Ok(CreatedOAuthState {
+            state,
+            code_verifier,
+            code_challenge,
+            user_code,
+        })
+    }
+
+    pub fn consume_oauth_state(
+        &self,
+        provider: &str,
+        raw_state: &str,
+        now_epoch: i64,
+    ) -> Result<Option<ConsumedOAuthState>, String> {
+        let trimmed = raw_state.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let state_hash = sha256_b64url(trimmed);
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin consume oauth_state tx: {e}"))?;
+        let row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT code_verifier, user_code
+                 FROM oauth_states
+                 WHERE state_hash = ?1
+                   AND provider = ?2
+                   AND consumed_at IS NULL
+                   AND expires_at_epoch > ?3",
+                params![state_hash, provider, now_epoch],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("lookup oauth_state: {e}"))?;
+        let Some((code_verifier, user_code)) = row else {
+            return Ok(None);
+        };
+        let now = now_iso();
+        let updated = tx
+            .execute(
+                "UPDATE oauth_states
+                 SET consumed_at = ?1
+                 WHERE state_hash = ?2 AND provider = ?3 AND consumed_at IS NULL",
+                params![now, state_hash, provider],
+            )
+            .map_err(|e| format!("mark oauth_state consumed: {e}"))?;
+        if updated != 1 {
+            return Ok(None);
+        }
+        tx.commit()
+            .map_err(|e| format!("commit consume oauth_state: {e}"))?;
+        Ok(Some(ConsumedOAuthState {
+            code_verifier,
+            user_code,
+        }))
+    }
+
+    pub fn upsert_oauth_identity_user(
+        &self,
+        provider: &str,
+        provider_subject: &str,
+        verified_email: &str,
+        display_name: Option<&str>,
+        avatar_url: Option<&str>,
+    ) -> Result<AuthUserDto, String> {
+        let subject = provider_subject.trim();
+        if subject.is_empty() {
+            return Err("OAuth provider_subject cannot be empty".to_string());
+        }
+        let normalized_email = verified_email.trim().to_ascii_lowercase();
+        if !normalized_email.contains('@') || normalized_email.len() < 3 {
+            return Err("OAuth verified_email is invalid".to_string());
+        }
+        let clean_display = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect::<String>());
+        let clean_avatar = avatar_url
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && (s.starts_with("https://") || s.starts_with("http://"))
+                    && s.len() <= 1024
+            })
+            .map(ToOwned::to_owned);
+        let now = now_iso();
+
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin upsert oauth identity tx: {e}"))?;
+
+        let existing_identity_uid: Option<String> = tx
+            .query_row(
+                "SELECT user_id FROM oauth_identities WHERE provider = ?1 AND provider_subject = ?2",
+                params![provider, subject],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("lookup oauth_identity: {e}"))?;
+
+        let resolved_user_id = if let Some(uid) = existing_identity_uid {
+            let user_exists: Option<String> = tx
+                .query_row(
+                    "SELECT user_id FROM link_users WHERE user_id = ?1",
+                    params![uid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("verify linked user exists: {e}"))?;
+            if user_exists.is_some() {
+                tx.execute(
+                    "UPDATE link_users
+                     SET display_name = COALESCE(link_users.display_name, ?1),
+                         avatar_url = COALESCE(?2, link_users.avatar_url),
+                         auth_provider = ?3,
+                         email_verified = 1,
+                         updated_at = ?4
+                     WHERE user_id = ?5",
+                    params![clean_display, clean_avatar, provider, now, uid],
+                )
+                .map_err(|e| format!("update linked oauth user: {e}"))?;
+                Some(uid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let user_id = match resolved_user_id {
+            Some(uid) => uid,
+            None => {
+                let by_email: Option<String> = tx
+                    .query_row(
+                        "SELECT user_id FROM link_users WHERE email = ?1",
+                        params![normalized_email],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("lookup user by verified email: {e}"))?;
+                if let Some(uid) = by_email {
+                    tx.execute(
+                        "UPDATE link_users
+                         SET display_name = COALESCE(link_users.display_name, ?1),
+                             avatar_url = COALESCE(?2, link_users.avatar_url),
+                             auth_provider = ?3,
+                             email_verified = 1,
+                             updated_at = ?4
+                         WHERE user_id = ?5",
+                        params![clean_display, clean_avatar, provider, now, uid],
+                    )
+                    .map_err(|e| format!("link existing user to oauth: {e}"))?;
+                    uid
+                } else {
+                    let uid = format!("usr_{}", Uuid::new_v4().simple());
+                    let email_digest = host_request_address_digest(&normalized_email);
+                    // Empty password_hash ensures password login can NEVER authenticate OAuth accounts.
+                    tx.execute(
+                        "INSERT INTO link_users (
+                            user_id, email, email_digest, password_hash, display_name,
+                            avatar_url, auth_provider, email_verified, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, '', ?4, ?5, ?6, 1, ?7, ?7)",
+                        params![
+                            uid,
+                            normalized_email,
+                            email_digest,
+                            clean_display,
+                            clean_avatar,
+                            provider,
+                            now
+                        ],
+                    )
+                    .map_err(|e| format!("insert oauth user: {e}"))?;
+                    uid
+                }
+            }
+        };
+
+        tx.execute(
+            "INSERT INTO oauth_identities (
+                provider, provider_subject, user_id, email, display_name, avatar_url, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT (provider, provider_subject) DO UPDATE SET
+                user_id = excluded.user_id,
+                email = excluded.email,
+                display_name = COALESCE(excluded.display_name, oauth_identities.display_name),
+                avatar_url = COALESCE(excluded.avatar_url, oauth_identities.avatar_url),
+                updated_at = excluded.updated_at",
+            params![
+                provider,
+                subject,
+                user_id,
+                normalized_email,
+                clean_display,
+                clean_avatar,
+                now
+            ],
+        )
+        .map_err(|e| format!("upsert oauth_identity: {e}"))?;
+
+        let user = tx
+            .query_row(
+                "SELECT user_id, email, display_name, avatar_url, auth_provider, email_verified, created_at
+                 FROM link_users WHERE user_id = ?1",
+                params![user_id],
+                |r| {
+                    Ok(AuthUserDto::with_profile(
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get::<_, i64>(5)? != 0,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .map_err(|e| format!("reload upserted oauth user: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("commit upsert oauth identity: {e}"))?;
+        Ok(user)
+    }
+
+    pub fn create_oauth_exchange_code(
+        &self,
+        user_id: &str,
+        provider: &str,
+        ttl_secs: i64,
+    ) -> Result<String, String> {
+        let code = generate_opaque_token("kvl_oxc");
+        let code_hash = sha256_b64url(&code);
+        let (_, expires_epoch) = future_iso_secs(ttl_secs);
+        let now = now_iso();
+
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO oauth_exchange_codes (
+                code_hash, user_id, provider, expires_at_epoch, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![code_hash, user_id, provider, expires_epoch, now],
+        )
+        .map_err(|e| format!("insert oauth_exchange_code: {e}"))?;
+        Ok(code)
+    }
+
+    pub fn consume_oauth_exchange_code(
+        &self,
+        raw_code: &str,
+        now_epoch: i64,
+    ) -> Result<Option<AuthUserDto>, String> {
+        let trimmed = raw_code.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let code_hash = sha256_b64url(trimmed);
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin consume oauth_exchange_code tx: {e}"))?;
+        let user_id: Option<String> = tx
+            .query_row(
+                "SELECT user_id
+                 FROM oauth_exchange_codes
+                 WHERE code_hash = ?1
+                   AND consumed_at IS NULL
+                   AND expires_at_epoch > ?2",
+                params![code_hash, now_epoch],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("lookup oauth_exchange_code: {e}"))?;
+        let Some(uid) = user_id else {
+            return Ok(None);
+        };
+        let now = now_iso();
+        let updated = tx
+            .execute(
+                "UPDATE oauth_exchange_codes
+                 SET consumed_at = ?1
+                 WHERE code_hash = ?2 AND consumed_at IS NULL",
+                params![now, code_hash],
+            )
+            .map_err(|e| format!("mark oauth_exchange_code consumed: {e}"))?;
+        if updated != 1 {
+            return Ok(None);
+        }
+        let user = tx
+            .query_row(
+                "SELECT user_id, email, display_name, avatar_url, auth_provider, email_verified, created_at
+                 FROM link_users WHERE user_id = ?1",
+                params![uid],
+                |r| {
+                    Ok(AuthUserDto::with_profile(
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get::<_, i64>(5)? != 0,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| format!("read user for oauth_exchange_code: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit consume oauth_exchange_code: {e}"))?;
+        Ok(user)
+    }
+
+    pub fn prune_expired_oauth_ephemerals(&self, now_epoch: i64) -> Result<usize, String> {
+        let cutoff = now_epoch - 60;
+        let conn = self.conn.lock();
+        let a = conn
+            .execute(
+                "DELETE FROM oauth_states WHERE expires_at_epoch < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| format!("prune oauth_states: {e}"))?;
+        let b = conn
+            .execute(
+                "DELETE FROM oauth_exchange_codes WHERE expires_at_epoch < ?1",
+                params![cutoff],
+            )
+            .map_err(|e| format!("prune oauth_exchange_codes: {e}"))?;
+        Ok(a + b)
     }
 
     pub fn issue_session(
@@ -567,7 +989,7 @@ impl LinkDatabase {
         let conn = self.conn.lock();
         conn.query_row(
             "SELECT s.session_id, s.dpop_thumbprint, s.scope,
-                    u.user_id, u.email, u.display_name, u.email_verified, u.created_at
+                    u.user_id, u.email, u.display_name, u.avatar_url, u.auth_provider, u.email_verified, u.created_at
              FROM link_auth_sessions s
              JOIN link_users u ON u.user_id = s.user_id
              WHERE s.access_token_hash = ?1
@@ -579,12 +1001,14 @@ impl LinkDatabase {
                     session_id: r.get(0)?,
                     dpop_thumbprint: r.get(1)?,
                     scope: r.get(2)?,
-                    user: AuthUserDto::new(
+                    user: AuthUserDto::with_profile(
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
-                        r.get::<_, i64>(6)? != 0,
+                        r.get(6)?,
                         r.get(7)?,
+                        r.get::<_, i64>(8)? != 0,
+                        r.get(9)?,
                     ),
                 })
             },
@@ -2019,6 +2443,54 @@ impl LinkDatabase {
             params![now_epoch],
         )
         .map_err(|e| format!("prune expired webhooks: {e}"))
+    }
+}
+
+fn ensure_table_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    sql_type: &str,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("inspect {table} columns: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("query {table} columns: {e}"))?;
+    for row in rows {
+        let name = row.map_err(|e| format!("read {table} column: {e}"))?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(());
+        }
+    }
+    drop(stmt);
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {sql_type}"),
+        [],
+    )
+    .map_err(|e| format!("add column {table}.{column}: {e}"))?;
+    Ok(())
+}
+
+pub fn sanitize_optional_user_code(raw: Option<&str>) -> Option<String> {
+    let input = raw?.trim();
+    if input.is_empty() {
+        return None;
+    }
+    let cleaned: String = input
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .take(12)
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() == 8 {
+        Some(format!("{}-{}", &cleaned[..4], &cleaned[4..]))
+    } else {
+        Some(cleaned)
     }
 }
 

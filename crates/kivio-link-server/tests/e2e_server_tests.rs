@@ -27,15 +27,16 @@ async fn spawn_test_server_on_subpath(
     drop(probe);
 
     let public_raw = format!("http://{addr}{subpath}");
-    let config = ServerConfig {
-        bind_addr: addr,
-        db_path: temp_dir.path().join("private/kivio-link.sqlite"),
-        signing_key_path: temp_dir.path().join("private/cloud_mint_key.json"),
-        public_url: PublicUrlConfig::parse(&public_raw).unwrap(),
-        idle_reap_grace_secs,
-        never_connected_reap_grace_secs: 3600,
-        reap_sweep_interval_ms: 100,
-    };
+    let mut config = ServerConfig::new(
+        addr,
+        temp_dir.path().join("private/kivio-link.sqlite"),
+        temp_dir.path().join("private/cloud_mint_key.json"),
+        PublicUrlConfig::parse(&public_raw).unwrap(),
+    );
+    config.allow_password_auth = true;
+    config.idle_reap_grace_secs = idle_reap_grace_secs;
+    config.never_connected_reap_grace_secs = 3600;
+    config.reap_sweep_interval_ms = 100;
     start_server(config).await.expect("start kivio-link-server")
 }
 

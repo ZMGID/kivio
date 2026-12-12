@@ -1,6 +1,7 @@
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use kivio_link_proto::OAuthProviderStatus;
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -35,6 +36,8 @@ struct ConsoleBootPayload<'a> {
     cloud_mint_public_key: &'a str,
     cloud_mint_key_thumbprint: &'a str,
     active_tunnels: usize,
+    password_auth_enabled: bool,
+    oauth_providers: &'a [OAuthProviderStatus],
 }
 
 /// Renders the self-contained Kivio Link Status & Web Console HTML with redacted public bootstrap JSON.
@@ -52,6 +55,8 @@ pub fn render_console_html(state: &AppState) -> String {
         cloud_mint_public_key: &status.cloud_mint_public_key,
         cloud_mint_key_thumbprint: &status.cloud_mint_key_thumbprint,
         active_tunnels: status.active_tunnels,
+        password_auth_enabled: status.password_auth_enabled,
+        oauth_providers: &status.oauth_providers,
     };
     let raw_json = serde_json::to_string(&boot).unwrap_or_else(|_| "{}".to_string());
     // Escape `</` so closing script tags can never break out of `<script type="application/json">`.

@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::extract::{FromRequestParts, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
@@ -9,10 +9,12 @@ use base64::Engine;
 use bytes::Bytes;
 use kivio_link_proto::*;
 use parking_lot::Mutex;
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tower_http::cors::{Any, CorsLayer};
+use url::Url;
 use uuid::Uuid;
 
 use crate::config::ServerConfig;
@@ -33,9 +35,30 @@ pub struct AppState {
     pub signer: CloudMintSigner,
     pub db: LinkDatabase,
     pub tunnel_hub: TunnelHub,
+    pub http_client: reqwest::Client,
     started_at: String,
     started_instant: Instant,
     draining_hook_envs: Mutex<HashSet<String>>,
+}
+
+fn build_oauth_http_client() -> reqwest::Client {
+    crate::config::ensure_rustls_crypto_provider();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls safe default protocol versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls_config)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .expect("build pure-rustls OAuth HTTP client")
 }
 
 impl AppState {
@@ -45,6 +68,7 @@ impl AppState {
             signer,
             db,
             tunnel_hub: TunnelHub::new(),
+            http_client: build_oauth_http_client(),
             started_at: now_iso(),
             started_instant: Instant::now(),
             draining_hook_envs: Mutex::new(HashSet::new()),
@@ -64,6 +88,8 @@ impl AppState {
             cloud_mint_public_key: self.signer.public_key_pem().to_string(),
             cloud_mint_key_thumbprint: self.signer.keypair().thumbprint().to_string(),
             active_tunnels: self.tunnel_hub.active_count(),
+            password_auth_enabled: self.config.allow_password_auth,
+            oauth_providers: self.config.oauth_provider_statuses(),
         }
     }
 }
@@ -113,7 +139,19 @@ fn core_routes(state: Arc<AppState>) -> Router {
         )
         .route("/api/v1/health", get(handle_health))
         .route("/api/v1/status", get(handle_status))
-        // Account & OAuth CLI / Device / PKCE auth
+        // Account & OAuth CLI / Device / PKCE / Google & GitHub OAuth 2.0 auth
+        .route("/api/v1/auth/providers", get(handle_auth_providers))
+        .route("/api/v1/auth/google/start", get(handle_google_oauth_start))
+        .route(
+            "/api/v1/auth/google/callback",
+            get(handle_google_oauth_callback),
+        )
+        .route("/api/v1/auth/github/start", get(handle_github_oauth_start))
+        .route(
+            "/api/v1/auth/github/callback",
+            get(handle_github_oauth_callback),
+        )
+        .route("/api/v1/auth/exchange", post(handle_oauth_exchange))
         .route("/api/v1/auth/register", post(handle_register))
         .route("/api/v1/auth/login", post(handle_login))
         .route("/api/v1/auth/me", get(handle_me))
@@ -398,13 +436,758 @@ async fn handle_status(State(state): State<Arc<AppState>>) -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Account & CLI OAuth (Register, Login, Me, PKCE, Device Grant, Token)
+// 2. Account, Google/GitHub OAuth 2.0 & CLI OAuth (Device Grant, PKCE, Token)
 // ---------------------------------------------------------------------------
+
+const OAUTH_USER_AGENT: &str = "kivio-link-server";
+const OAUTH_STATE_TTL_SECS: i64 = 600;
+const OAUTH_EXCHANGE_CODE_TTL_SECS: i64 = 60;
+const DEFAULT_SESSION_SCOPE: &str = "environment:connect environment:status";
+const DEFAULT_CONSOLE_SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+
+#[derive(Debug, Default, Deserialize)]
+struct OAuthStartQuery {
+    #[serde(default)]
+    user_code: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OAuthCallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProviderTokenExchangePayload {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoogleUserInfoPayload {
+    sub: String,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: Option<bool>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    picture: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubUserProfilePayload {
+    id: serde_json::Value,
+    login: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    avatar_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubUserEmailEntry {
+    email: String,
+    #[serde(default)]
+    verified: bool,
+    #[serde(default)]
+    primary: bool,
+}
+
+fn redirect_no_store(target_url: &str) -> Result<Response, ApiError> {
+    let loc = header::HeaderValue::from_str(target_url)
+        .map_err(|e| ApiError::internal(format!("invalid redirect location: {e}")))?;
+    let mut resp = StatusCode::FOUND.into_response();
+    let headers = resp.headers_mut();
+    headers.insert(header::LOCATION, loc);
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+fn build_console_oauth_redirect(
+    relay_issuer: &str,
+    user_code: Option<&str>,
+    fragment_key: &str,
+    fragment_val: &str,
+) -> String {
+    let base = format!("{}/", relay_issuer.trim_end_matches('/'));
+    let encoded_frag_val: String =
+        url::form_urlencoded::byte_serialize(fragment_val.as_bytes()).collect();
+    if let Some(code) = crate::db::sanitize_optional_user_code(user_code) {
+        let encoded_code: String = url::form_urlencoded::byte_serialize(code.as_bytes()).collect();
+        format!("{base}?user_code={encoded_code}#{fragment_key}={encoded_frag_val}")
+    } else {
+        format!("{base}#{fragment_key}={encoded_frag_val}")
+    }
+}
+
+fn is_plausible_verified_email(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3 || trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+}
+
+fn stringify_provider_subject(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+async fn handle_auth_providers(State(state): State<Arc<AppState>>) -> Response {
+    let payload = AuthProvidersResponse {
+        password_auth_enabled: state.config.allow_password_auth,
+        oauth_providers: state.config.oauth_provider_statuses(),
+    };
+    let mut resp = Json(payload).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+async fn handle_google_oauth_start(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<OAuthStartQuery>,
+) -> Result<Response, ApiError> {
+    let Some(client_id) = state
+        .config
+        .google_client_id
+        .as_deref()
+        .filter(|_| state.config.google_oauth_enabled())
+    else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth_provider_not_configured",
+            "oauth_provider_not_configured",
+            "Google OAuth is not configured on this server.",
+        ));
+    };
+
+    let created = state
+        .db
+        .create_oauth_state("google", query.user_code.as_deref(), OAUTH_STATE_TTL_SECS)
+        .map_err(ApiError::internal)?;
+    let redirect_uri = format!(
+        "{}/api/v1/auth/google/callback",
+        state.config.public_url.relay_issuer
+    );
+
+    let mut auth_url = Url::parse(&state.config.google_auth_url)
+        .map_err(|e| ApiError::internal(format!("invalid google_auth_url: {e}")))?;
+    auth_url
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("scope", "openid email profile")
+        .append_pair("state", &created.state)
+        .append_pair("code_challenge", &created.code_challenge)
+        .append_pair("code_challenge_method", "S256");
+
+    redirect_no_store(auth_url.as_str())
+}
+
+async fn handle_google_oauth_callback(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<OAuthCallbackQuery>,
+) -> Result<Response, ApiError> {
+    let (Some(client_id), Some(client_secret)) = (
+        state.config.google_client_id.as_deref(),
+        state.config.google_client_secret.as_deref(),
+    ) else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth_provider_not_configured",
+            "oauth_provider_not_configured",
+            "Google OAuth is not configured on this server.",
+        ));
+    };
+    if !state.config.google_oauth_enabled() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth_provider_not_configured",
+            "oauth_provider_not_configured",
+            "Google OAuth is not configured on this server.",
+        ));
+    }
+
+    let raw_state = query
+        .state
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request("invalid_oauth_state", "Missing OAuth state parameter.")
+        })?;
+    let consumed = state
+        .db
+        .consume_oauth_state("google", raw_state, now_epoch_secs())
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_oauth_state",
+                "Invalid, expired, or already consumed OAuth state.",
+            )
+        })?;
+
+    if let Some(provider_err) = query.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        let dest = build_console_oauth_redirect(
+            &state.config.public_url.relay_issuer,
+            consumed.user_code.as_deref(),
+            "oauth_error",
+            provider_err,
+        );
+        return redirect_no_store(&dest);
+    }
+
+    let code = query
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "missing_oauth_code",
+                "Missing OAuth authorization code parameter.",
+            )
+        })?;
+
+    let redirect_uri = format!(
+        "{}/api/v1/auth/google/callback",
+        state.config.public_url.relay_issuer
+    );
+    let token_resp = state
+        .http_client
+        .post(&state.config.google_token_url)
+        .header(header::ACCEPT, "application/json")
+        .header(header::USER_AGENT, OAUTH_USER_AGENT)
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("code_verifier", consumed.code_verifier.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "oauth_upstream_error",
+                "token_exchange_unreachable",
+                format!("Failed to reach Google token endpoint: {e}"),
+            )
+        })?;
+    let token_status = token_resp.status();
+    let token_payload: ProviderTokenExchangePayload = token_resp.json().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_upstream_error",
+            "invalid_token_response",
+            format!("Invalid Google token response: {e}"),
+        )
+    })?;
+    if !token_status.is_success() || token_payload.error.is_some() {
+        let detail = token_payload
+            .error_description
+            .or(token_payload.error)
+            .unwrap_or_else(|| format!("Google token exchange failed ({token_status})"));
+        let status = if token_status.is_client_error() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return Err(ApiError::new(
+            status,
+            "oauth_token_exchange_failed",
+            "oauth_token_exchange_failed",
+            detail,
+        ));
+    }
+    let google_access_token = token_payload
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "oauth_token_exchange_failed",
+                "missing_access_token",
+                "Google token endpoint did not return an access_token.",
+            )
+        })?;
+
+    let userinfo_resp = state
+        .http_client
+        .get(&state.config.google_userinfo_url)
+        .header(header::ACCEPT, "application/json")
+        .header(header::USER_AGENT, OAUTH_USER_AGENT)
+        .bearer_auth(google_access_token)
+        .send()
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "oauth_upstream_error",
+                "userinfo_unreachable",
+                format!("Failed to fetch Google OIDC userinfo: {e}"),
+            )
+        })?;
+    if !userinfo_resp.status().is_success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_userinfo_failed",
+            "oauth_userinfo_failed",
+            format!(
+                "Google OIDC userinfo endpoint returned HTTP {}.",
+                userinfo_resp.status()
+            ),
+        ));
+    }
+    let userinfo: GoogleUserInfoPayload = userinfo_resp.json().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_userinfo_failed",
+            "invalid_userinfo_json",
+            format!("Invalid Google OIDC userinfo response: {e}"),
+        )
+    })?;
+
+    if userinfo.sub.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "oauth_invalid_profile",
+            "Google userinfo is missing subject identifier.",
+        ));
+    }
+    if userinfo.email_verified != Some(true) {
+        return Err(ApiError::forbidden(
+            "oauth_email_unverified",
+            "email_not_verified",
+            "Google account must have a verified email address.",
+        ));
+    }
+    let verified_email = userinfo
+        .email
+        .as_deref()
+        .filter(|e| is_plausible_verified_email(e))
+        .ok_or_else(|| {
+            ApiError::forbidden(
+                "oauth_email_unverified",
+                "email_not_verified",
+                "Google account did not provide a valid verified email address.",
+            )
+        })?;
+
+    let user = state
+        .db
+        .upsert_oauth_identity_user(
+            "google",
+            userinfo.sub.trim(),
+            verified_email,
+            userinfo.name.as_deref(),
+            userinfo.picture.as_deref(),
+        )
+        .map_err(ApiError::internal)?;
+    let exchange_code = state
+        .db
+        .create_oauth_exchange_code(&user.user_id, "google", OAUTH_EXCHANGE_CODE_TTL_SECS)
+        .map_err(ApiError::internal)?;
+
+    let dest = build_console_oauth_redirect(
+        &state.config.public_url.relay_issuer,
+        consumed.user_code.as_deref(),
+        "oauth_code",
+        &exchange_code,
+    );
+    redirect_no_store(&dest)
+}
+
+async fn handle_github_oauth_start(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<OAuthStartQuery>,
+) -> Result<Response, ApiError> {
+    let Some(client_id) = state
+        .config
+        .github_client_id
+        .as_deref()
+        .filter(|_| state.config.github_oauth_enabled())
+    else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth_provider_not_configured",
+            "oauth_provider_not_configured",
+            "GitHub OAuth is not configured on this server.",
+        ));
+    };
+
+    let created = state
+        .db
+        .create_oauth_state("github", query.user_code.as_deref(), OAUTH_STATE_TTL_SECS)
+        .map_err(ApiError::internal)?;
+    let redirect_uri = format!(
+        "{}/api/v1/auth/github/callback",
+        state.config.public_url.relay_issuer
+    );
+
+    let mut auth_url = Url::parse(&state.config.github_auth_url)
+        .map_err(|e| ApiError::internal(format!("invalid github_auth_url: {e}")))?;
+    auth_url
+        .query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", &redirect_uri)
+        .append_pair("scope", "read:user user:email")
+        .append_pair("state", &created.state)
+        .append_pair("code_challenge", &created.code_challenge)
+        .append_pair("code_challenge_method", "S256");
+
+    redirect_no_store(auth_url.as_str())
+}
+
+async fn handle_github_oauth_callback(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<OAuthCallbackQuery>,
+) -> Result<Response, ApiError> {
+    let (Some(client_id), Some(client_secret)) = (
+        state.config.github_client_id.as_deref(),
+        state.config.github_client_secret.as_deref(),
+    ) else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth_provider_not_configured",
+            "oauth_provider_not_configured",
+            "GitHub OAuth is not configured on this server.",
+        ));
+    };
+    if !state.config.github_oauth_enabled() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "oauth_provider_not_configured",
+            "oauth_provider_not_configured",
+            "GitHub OAuth is not configured on this server.",
+        ));
+    }
+
+    let raw_state = query
+        .state
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request("invalid_oauth_state", "Missing OAuth state parameter.")
+        })?;
+    let consumed = state
+        .db
+        .consume_oauth_state("github", raw_state, now_epoch_secs())
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "invalid_oauth_state",
+                "Invalid, expired, or already consumed OAuth state.",
+            )
+        })?;
+
+    if let Some(provider_err) = query.error.as_deref().filter(|s| !s.trim().is_empty()) {
+        let dest = build_console_oauth_redirect(
+            &state.config.public_url.relay_issuer,
+            consumed.user_code.as_deref(),
+            "oauth_error",
+            provider_err,
+        );
+        return redirect_no_store(&dest);
+    }
+
+    let code = query
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "missing_oauth_code",
+                "Missing OAuth authorization code parameter.",
+            )
+        })?;
+
+    let redirect_uri = format!(
+        "{}/api/v1/auth/github/callback",
+        state.config.public_url.relay_issuer
+    );
+    let token_resp = state
+        .http_client
+        .post(&state.config.github_token_url)
+        .header(header::ACCEPT, "application/json")
+        .header(header::USER_AGENT, OAUTH_USER_AGENT)
+        .form(&[
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("code", code),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("code_verifier", consumed.code_verifier.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "oauth_upstream_error",
+                "token_exchange_unreachable",
+                format!("Failed to reach GitHub token endpoint: {e}"),
+            )
+        })?;
+    let token_status = token_resp.status();
+    let token_payload: ProviderTokenExchangePayload = token_resp.json().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_upstream_error",
+            "invalid_token_response",
+            format!("Invalid GitHub token response: {e}"),
+        )
+    })?;
+    if !token_status.is_success() || token_payload.error.is_some() {
+        let detail = token_payload
+            .error_description
+            .or(token_payload.error)
+            .unwrap_or_else(|| format!("GitHub token exchange failed ({token_status})"));
+        let status = if token_status.is_client_error() || token_status.is_success() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        return Err(ApiError::new(
+            status,
+            "oauth_token_exchange_failed",
+            "oauth_token_exchange_failed",
+            detail,
+        ));
+    }
+    let github_access_token = token_payload
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "oauth_token_exchange_failed",
+                "missing_access_token",
+                "GitHub token endpoint did not return an access_token.",
+            )
+        })?;
+
+    let api_base = state.config.github_api_base_url.trim_end_matches('/');
+    let user_url = format!("{api_base}/user");
+    let emails_url = format!("{api_base}/user/emails");
+
+    let (profile_res, emails_res) = tokio::join!(
+        state
+            .http_client
+            .get(&user_url)
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header(header::USER_AGENT, OAUTH_USER_AGENT)
+            .bearer_auth(github_access_token)
+            .send(),
+        state
+            .http_client
+            .get(&emails_url)
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header(header::USER_AGENT, OAUTH_USER_AGENT)
+            .bearer_auth(github_access_token)
+            .send()
+    );
+
+    let profile_resp = profile_res.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_upstream_error",
+            "github_user_unreachable",
+            format!("Failed to fetch GitHub /user: {e}"),
+        )
+    })?;
+    if !profile_resp.status().is_success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_userinfo_failed",
+            "github_user_failed",
+            format!("GitHub /user returned HTTP {}.", profile_resp.status()),
+        ));
+    }
+    let profile: GitHubUserProfilePayload = profile_resp.json().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_userinfo_failed",
+            "invalid_github_user_json",
+            format!("Invalid GitHub /user response: {e}"),
+        )
+    })?;
+
+    let emails_resp = emails_res.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_upstream_error",
+            "github_emails_unreachable",
+            format!("Failed to fetch GitHub /user/emails: {e}"),
+        )
+    })?;
+    if !emails_resp.status().is_success() {
+        return Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_userinfo_failed",
+            "github_emails_failed",
+            format!(
+                "GitHub /user/emails returned HTTP {}.",
+                emails_resp.status()
+            ),
+        ));
+    }
+    let emails: Vec<GitHubUserEmailEntry> = emails_resp.json().await.map_err(|e| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "oauth_userinfo_failed",
+            "invalid_github_emails_json",
+            format!("Invalid GitHub /user/emails response: {e}"),
+        )
+    })?;
+
+    let provider_subject = stringify_provider_subject(&profile.id).ok_or_else(|| {
+        ApiError::bad_request(
+            "oauth_invalid_profile",
+            "GitHub /user profile is missing numeric or string id.",
+        )
+    })?;
+
+    // Strictly select primary verified email first, falling back to another verified email.
+    // Never accept unverified emails so `kivio link --for <email>` host requests cannot be hijacked.
+    let verified_email = emails
+        .iter()
+        .find(|e| e.verified && e.primary && is_plausible_verified_email(&e.email))
+        .or_else(|| {
+            emails
+                .iter()
+                .find(|e| e.verified && is_plausible_verified_email(&e.email))
+        })
+        .map(|e| e.email.trim())
+        .ok_or_else(|| {
+            ApiError::forbidden(
+                "oauth_email_unverified",
+                "email_not_verified",
+                "GitHub account does not have a verified email address.",
+            )
+        })?;
+
+    let display_name = profile
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let login = profile.login.trim();
+            if login.is_empty() {
+                None
+            } else {
+                Some(login)
+            }
+        });
+
+    let user = state
+        .db
+        .upsert_oauth_identity_user(
+            "github",
+            &provider_subject,
+            verified_email,
+            display_name,
+            profile.avatar_url.as_deref(),
+        )
+        .map_err(ApiError::internal)?;
+    let exchange_code = state
+        .db
+        .create_oauth_exchange_code(&user.user_id, "github", OAUTH_EXCHANGE_CODE_TTL_SECS)
+        .map_err(ApiError::internal)?;
+
+    let dest = build_console_oauth_redirect(
+        &state.config.public_url.relay_issuer,
+        consumed.user_code.as_deref(),
+        "oauth_code",
+        &exchange_code,
+    );
+    redirect_no_store(&dest)
+}
+
+async fn handle_oauth_exchange(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let req: OAuthExchangeRequest = decode_json_or_form(&headers, &body)?;
+    let user = state
+        .db
+        .consume_oauth_exchange_code(&req.code, now_epoch_secs())
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "Invalid, expired, or already used OAuth exchange code.",
+            )
+        })?;
+
+    let issued = state
+        .db
+        .issue_session(
+            &user.user_id,
+            None,
+            DEFAULT_SESSION_SCOPE,
+            DEFAULT_CONSOLE_SESSION_TTL_SECS,
+        )
+        .map_err(ApiError::internal)?;
+
+    let mut resp = Json(AuthTokenResponse {
+        user,
+        access_token: issued.access_token,
+        token_type: "Bearer".to_string(),
+        expires_at: issued.expires_at,
+    })
+    .into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
 
 async fn handle_register(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<RegisterRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<(StatusCode, Json<AuthTokenResponse>), ApiError> {
+    if !state.config.allow_password_auth {
+        return Err(ApiError::forbidden(
+            "password_auth_disabled",
+            "password_auth_disabled",
+            "Use Google or GitHub sign-in.",
+        ));
+    }
+    let req: RegisterRequest = decode_json_or_form(&headers, &body)?;
     let user = match state
         .db
         .register_user(&req.email, &req.password, req.display_name.as_deref())
@@ -438,8 +1221,8 @@ async fn handle_register(
         .issue_session(
             &user.user_id,
             None,
-            "environment:connect environment:status",
-            7 * 24 * 3600,
+            DEFAULT_SESSION_SCOPE,
+            DEFAULT_CONSOLE_SESSION_TTL_SECS,
         )
         .map_err(ApiError::internal)?;
 
@@ -456,8 +1239,17 @@ async fn handle_register(
 
 async fn handle_login(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<LoginRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<AuthTokenResponse>, ApiError> {
+    if !state.config.allow_password_auth {
+        return Err(ApiError::forbidden(
+            "password_auth_disabled",
+            "password_auth_disabled",
+            "Use Google or GitHub sign-in.",
+        ));
+    }
+    let req: LoginRequest = decode_json_or_form(&headers, &body)?;
     let user = state
         .db
         .authenticate_user(&req.email, &req.password)
@@ -471,8 +1263,8 @@ async fn handle_login(
         .issue_session(
             &user.user_id,
             None,
-            "environment:connect environment:status",
-            7 * 24 * 3600,
+            DEFAULT_SESSION_SCOPE,
+            DEFAULT_CONSOLE_SESSION_TTL_SECS,
         )
         .map_err(ApiError::internal)?;
 

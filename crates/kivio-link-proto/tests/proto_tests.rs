@@ -466,6 +466,17 @@ fn relay_status_response_serializes_expected_camel_case_fields() {
         cloud_mint_public_key: relay_key.public_key_pem().to_string(),
         cloud_mint_key_thumbprint: relay_key.thumbprint().to_string(),
         active_tunnels: 3,
+        password_auth_enabled: false,
+        oauth_providers: vec![
+            OAuthProviderStatus {
+                id: "google".to_string(),
+                enabled: true,
+            },
+            OAuthProviderStatus {
+                id: "github".to_string(),
+                enabled: false,
+            },
+        ],
     };
     let val = serde_json::to_value(&dto).expect("serialize RelayStatusResponse");
     assert_eq!(val["ok"], true);
@@ -478,6 +489,11 @@ fn relay_status_response_serializes_expected_camel_case_fields() {
     assert_eq!(val["cloudMintPublicKey"], relay_key.public_key_pem());
     assert_eq!(val["cloudMintKeyThumbprint"], relay_key.thumbprint());
     assert_eq!(val["activeTunnels"], 3);
+    assert_eq!(val["passwordAuthEnabled"], false);
+    assert_eq!(val["oauthProviders"][0]["id"], "google");
+    assert_eq!(val["oauthProviders"][0]["enabled"], true);
+    assert_eq!(val["oauthProviders"][1]["id"], "github");
+    assert_eq!(val["oauthProviders"][1]["enabled"], false);
     let roundtrip: RelayStatusResponse = serde_json::from_value(val).expect("deserialize");
     assert_eq!(roundtrip, dto);
 }
