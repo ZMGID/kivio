@@ -1482,3 +1482,211 @@ async fn root_origin_signer_persistence_concurrent_multiplexing_generation_race_
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn status_and_web_console_routes_and_zero_pii_invariants() {
+    let tmp = TempDir::new().unwrap();
+    let server = spawn_test_server_on_subpath(&tmp, "/kivio-link", 300).await;
+    let root_base = format!("http://{}", server.local_addr);
+    let sub_base = format!("{root_base}/kivio-link");
+    let http = reqwest::Client::new();
+
+    // 1. Create a user + linked environment + active reverse tunnel so DB & TunnelHub hold live data
+    let secret_email = "pii-secret-owner@example.com";
+    let secret_name = "Secret Owner PII";
+    let secret_env_id = "env-secret-uuid-999";
+    let secret_label = "Secret Workstation PII";
+
+    let reg: AuthTokenResponse = http
+        .post(format!("{sub_base}/api/v1/auth/register"))
+        .json(&RegisterRequest {
+            email: secret_email.to_string(),
+            password: "strong-password-123".to_string(),
+            display_name: Some(secret_name.to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let chal: EnvironmentLinkChallengeResponse = http
+        .post(format!("{sub_base}/api/v1/environments/link-challenge"))
+        .bearer_auth(&reg.access_token)
+        .json(&EnvironmentLinkChallengeRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let host_key = Ed25519KeyPair::generate().unwrap();
+    let now = now_secs();
+    let link_proof = host_key
+        .sign_jwt(
+            LINK_PROOF_TYP,
+            &LinkProofClaims {
+                iss: env_issuer(secret_env_id),
+                aud: sub_base.clone(),
+                sub: secret_env_id.to_string(),
+                jti: Uuid::new_v4().to_string(),
+                iat: now,
+                exp: now + 120,
+                environment_id: secret_env_id.to_string(),
+                environment_public_key: host_key.public_key_pem().to_string(),
+                descriptor: json!({
+                    "environmentId": secret_env_id,
+                    "label": secret_label,
+                    "serverVersion": "0.9.9",
+                    "platform": { "os": "darwin", "arch": "arm64", "machine": "laptop" }
+                }),
+                challenge: Some(chal.challenge),
+                nonce: None,
+                scopes: vec![
+                    "managed_tunnels".to_string(),
+                    "agent_activity_notifications".to_string(),
+                ],
+            },
+        )
+        .unwrap();
+
+    let linked: EnvironmentLinkResponse = http
+        .post(format!("{sub_base}/api/v1/environments/link"))
+        .bearer_auth(&reg.access_token)
+        .json(&EnvironmentLinkRequest {
+            proof: link_proof,
+            label: Some(secret_label.to_string()),
+            managed_tunnels_enabled: true,
+            notifications_enabled: true,
+            hold_webhooks_while_offline: true,
+            device_id: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let host_ctx = SimulatedHostContext {
+        env_id: secret_env_id.to_string(),
+        host_key: host_key.clone(),
+        relay_issuer: sub_base.clone(),
+        cloud_mint_pub_pem: linked.cloud_mint_public_key.clone(),
+        minted_credentials: Arc::new(Mutex::new(Vec::new())),
+        received_webhooks: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (stop_tunnel, _) = connect_simulated_host_tunnel(
+        &linked.tunnel_connect_url,
+        &linked.environment_credential,
+        host_ctx,
+    )
+    .await;
+
+    // 2. Verify `GET /api/v1/status` & `GET /kivio-link/api/v1/status` report activeTunnels=1 and zero PII
+    for status_url in [
+        format!("{root_base}/api/v1/status"),
+        format!("{sub_base}/api/v1/status"),
+    ] {
+        let res = http.get(&status_url).send().await.unwrap();
+        assert_eq!(res.status(), 200, "GET {status_url}");
+        assert!(res.headers().contains_key("x-kivio-server-time-ms"));
+        let raw_text = res.text().await.unwrap();
+        for forbidden in [secret_email, secret_name, secret_env_id, secret_label] {
+            assert!(
+                !raw_text.contains(forbidden),
+                "public status response must never leak '{forbidden}'"
+            );
+        }
+        let parsed: RelayStatusResponse = serde_json::from_str(&raw_text).unwrap();
+        assert!(parsed.ok);
+        assert_eq!(parsed.service, "kivio-link");
+        assert_eq!(parsed.relay_issuer, sub_base);
+        assert_eq!(parsed.active_tunnels, 1);
+        assert_eq!(
+            parsed.cloud_mint_key_thumbprint,
+            server.state.signer.keypair().thumbprint()
+        );
+        assert_eq!(
+            parsed.cloud_mint_public_key,
+            server.state.signer.public_key_pem()
+        );
+    }
+
+    // 3. Verify `GET /`, `GET /kivio-link`, `GET /kivio-link/`, and `/device?user_code=...` HTML console
+    let dev_grant: DeviceAuthResponse = http
+        .post(format!("{sub_base}/oauth/device"))
+        .json(&DeviceAuthRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dev_grant.verification_uri, format!("{sub_base}/device"));
+    assert_eq!(
+        dev_grant.verification_uri_complete,
+        format!("{sub_base}/device?user_code={}", dev_grant.user_code)
+    );
+
+    for html_url in [
+        format!("{root_base}/"),
+        sub_base.clone(),
+        format!("{sub_base}/"),
+        dev_grant.verification_uri.clone(),
+        dev_grant.verification_uri_complete.clone(),
+        format!(
+            "{sub_base}/oauth/device/verify?user_code={}",
+            dev_grant.user_code
+        ),
+        format!("{root_base}/device?user_code={}", dev_grant.user_code),
+    ] {
+        let res = http.get(&html_url).send().await.unwrap();
+        assert_eq!(res.status(), 200, "GET {html_url} should return 200 HTML");
+        let ct = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains("text/html"),
+            "expected text/html for {html_url}, got {ct}"
+        );
+        assert_eq!(
+            res.headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let html = res.text().await.unwrap();
+        assert!(html.contains("id=\"kivio-link-boot\""));
+        // Verify exact IndexedDB DPoP schema constants matching `src/environment-runtime/dpop.ts`
+        assert!(html.contains("'kivio:cloud-auth'"));
+        assert!(html.contains("'relay-dpop-proof-key'"));
+        assert!(html.contains("id=\"inp-device-code\""));
+        assert!(!html.contains("__KIVIO_LINK_BOOT_JSON__"));
+        for forbidden in [secret_email, secret_name, secret_env_id, secret_label] {
+            assert!(
+                !html.contains(forbidden),
+                "public HTML console at {html_url} must never leak '{forbidden}'"
+            );
+        }
+    }
+
+    // 4. Disconnect simulated tunnel and confirm `activeTunnels` drops back to 0
+    let _ = stop_tunnel.send(()).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let after: RelayStatusResponse = http
+        .get(format!("{sub_base}/api/v1/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after.active_tunnels, 0);
+
+    server.shutdown().await;
+}

@@ -1,0 +1,2520 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Kivio Link · Relay Status &amp; Web Console</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231c1f24'/%3E%3Cpath d='M10 9v14M10 16l9-7M13.5 13.5L22 23' stroke='%23ffffff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Ccircle cx='22' cy='9' r='2.4' fill='%234c82f7'/%3E%3C/svg%3E" />
+  <script>
+    (function () {
+      try {
+        var savedTheme = localStorage.getItem('kivio-link:theme');
+        var dark = savedTheme ? savedTheme === 'dark' : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+        var savedLang = localStorage.getItem('kivio-link:lang');
+        var zh = savedLang ? savedLang === 'zh' : ((navigator.language || '').toLowerCase().indexOf('zh') === 0);
+        document.documentElement.setAttribute('lang', zh ? 'zh-CN' : 'en');
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+    :root,
+    html[data-theme="light"] {
+      --bg-canvas: #f5f6f8;
+      --surface: #ffffff;
+      --surface-soft: #f8f9fb;
+      --surface-muted: #eef1f5;
+      --surface-hover: #eaedf2;
+      --border: #e2e5ea;
+      --border-strong: #cdd2da;
+      --text: #1c1f24;
+      --text-muted: #575e69;
+      --text-faint: #737b87;
+      --primary-bg: #1c1f24;
+      --primary-hover: #2d323a;
+      --primary-fg: #ffffff;
+      --accent: #2b60ce;
+      --accent-hover: #2250b2;
+      --accent-soft: #e8f0fe;
+      --accent-border: #bfd3f8;
+      --success: #059669;
+      --success-soft: #e6f6f0;
+      --success-border: #a7e3cc;
+      --warning: #b45309;
+      --warning-soft: #fef3c7;
+      --warning-border: #f5d08a;
+      --danger: #c4341c;
+      --danger-soft: #fdecea;
+      --danger-border: #f5bfb6;
+      --focus-ring: rgba(43, 96, 206, 0.22);
+      --shadow-card: 0 1px 2px rgba(16, 20, 28, 0.04), 0 0 0 1px rgba(16, 20, 28, 0.01);
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Cascadia Mono", "PingFang SC", monospace;
+      color-scheme: light;
+    }
+
+    html[data-theme="dark"] {
+      --bg-canvas: #0e1013;
+      --surface: #15181d;
+      --surface-soft: #1a1e24;
+      --surface-muted: #222730;
+      --surface-hover: #282e38;
+      --border: #272c35;
+      --border-strong: #373e4b;
+      --text: #eceef2;
+      --text-muted: #9ca3af;
+      --text-faint: #6f7785;
+      --primary-bg: #eceef2;
+      --primary-hover: #ffffff;
+      --primary-fg: #121418;
+      --accent: #4c82f7;
+      --accent-hover: #6594f9;
+      --accent-soft: rgba(76, 130, 247, 0.15);
+      --accent-border: rgba(76, 130, 247, 0.36);
+      --success: #34d399;
+      --success-soft: rgba(52, 211, 153, 0.14);
+      --success-border: rgba(52, 211, 153, 0.32);
+      --warning: #fbbf24;
+      --warning-soft: rgba(251, 191, 36, 0.14);
+      --warning-border: rgba(251, 191, 36, 0.32);
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.14);
+      --danger-border: rgba(248, 113, 113, 0.32);
+      --focus-ring: rgba(76, 130, 247, 0.32);
+      --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.28);
+      color-scheme: dark;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg-canvas);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: var(--border-strong);
+      border-radius: 999px;
+      border: 2px solid transparent;
+      background-clip: content-box;
+    }
+
+    .shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 22px 24px 44px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    /* Top Header */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      padding-bottom: 4px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--primary-bg);
+      color: var(--primary-fg);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      box-shadow: var(--shadow-card);
+    }
+
+    .brand-text h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-tag {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--surface-muted);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+    }
+
+    .brand-text p {
+      margin: 1px 0 0;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .topbar-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Pills & Badges */
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .status-pill.is-ok {
+      background: var(--success-soft);
+      border-color: var(--success-border);
+      color: var(--success);
+    }
+
+    .status-pill.is-warn {
+      background: var(--warning-soft);
+      border-color: var(--warning-border);
+      color: var(--warning);
+    }
+
+    .status-pill.is-err {
+      background: var(--danger-soft);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+
+    .status-pill.is-ok .dot {
+      box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.16);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      background: var(--surface-muted);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    .badge.is-accent {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent-border);
+    }
+
+    .badge.is-warn {
+      background: var(--warning-soft);
+      color: var(--warning);
+      border-color: var(--warning-border);
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Buttons & Inputs */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 550;
+      cursor: pointer;
+      white-space: nowrap;
+      text-decoration: none;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    .btn:focus-visible,
+    .input:focus-visible {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--focus-ring);
+    }
+
+    .btn:disabled {
+      opacity: 0.52;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--primary-bg);
+      border-color: var(--primary-bg);
+      color: var(--primary-fg);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+
+    .btn-accent {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-accent:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-danger {
+      background: var(--danger-soft);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #ffffff;
+    }
+
+    .btn-sm {
+      height: 26px;
+      padding: 0 9px;
+      font-size: 11.5px;
+      border-radius: 6px;
+    }
+
+    .input {
+      width: 100%;
+      height: 33px;
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+
+    .input::placeholder {
+      color: var(--text-faint);
+    }
+
+    /* Cards & Sections */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: var(--shadow-card);
+      overflow: hidden;
+    }
+
+    .card.is-highlighted {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--focus-ring), var(--shadow-card);
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .section-title-group {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: 13.5px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .section-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .section-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Section A: Relay Metrics Grid */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-bottom: 1px solid var(--border);
+    }
+
+    .metric-cell {
+      padding: 14px 18px;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .metric-cell:last-child {
+      border-right: none;
+    }
+
+    .metric-label {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    .metric-value {
+      font-size: 20px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+    }
+
+    .metric-foot {
+      font-size: 11.5px;
+      color: var(--text-faint);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .identity-strip {
+      padding: 12px 18px;
+      background: var(--surface-soft);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .identity-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .identity-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .identity-key {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .code-chip {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      color: var(--text);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .pem-drawer {
+      margin: 4px 0 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--text-muted);
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    /* Notice Banner */
+    .notice {
+      padding: 10px 14px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 12.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .notice.is-err {
+      background: var(--danger-soft);
+      border-color: var(--danger-border);
+      color: var(--danger);
+    }
+
+    .notice.is-ok {
+      background: var(--success-soft);
+      border-color: var(--success-border);
+      color: var(--success);
+    }
+
+    .notice.is-info {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+    }
+
+    /* Two-column layouts */
+    .two-col {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 16px;
+    }
+
+    .card-body {
+      padding: 16px 18px;
+    }
+
+    /* Auth Tabs & Forms */
+    .segmented {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 8px;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      gap: 2px;
+      margin-bottom: 14px;
+    }
+
+    .seg-btn {
+      height: 26px;
+      padding: 0 12px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .seg-btn.is-active {
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    .form-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field label {
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--text-muted);
+    }
+
+    /* Quick Guide */
+    .cmd-block {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+    }
+
+    .cmd-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-weight: 550;
+    }
+
+    .cmd-line {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text);
+      word-break: break-all;
+      line-height: 1.45;
+    }
+
+    /* Console lists: Environments & Host Requests */
+    .console-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .item-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .env-row {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .env-row:last-child {
+      border-bottom: none;
+    }
+
+    .env-main {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 240px;
+      flex: 1;
+    }
+
+    .env-title-line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .env-name {
+      font-size: 14px;
+      font-weight: 650;
+      color: var(--text);
+    }
+
+    .env-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .activity-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-top: 2px;
+    }
+
+    .activity-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 9px;
+      border-radius: 7px;
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text);
+      max-width: 100%;
+      flex-wrap: wrap;
+    }
+
+    .env-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-self: center;
+    }
+
+    .empty-box {
+      padding: 22px 18px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 12.5px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .verify-code-box {
+      font-family: var(--font-mono);
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      padding: 3px 10px;
+      border-radius: 7px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+    }
+
+    .device-input {
+      font-family: var(--font-mono);
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      height: 36px;
+    }
+
+    .inline-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .footer-note {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--text-faint);
+      padding: 2px 4px;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    @media (max-width: 880px) {
+      .metrics-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .metric-cell:nth-child(2) {
+        border-right: none;
+      }
+      .metric-cell:nth-child(1),
+      .metric-cell:nth-child(2) {
+        border-bottom: 1px solid var(--border);
+      }
+      .two-col {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    @media (max-width: 540px) {
+      .shell {
+        padding: 14px 14px 32px;
+      }
+      .metrics-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .metric-cell {
+        border-right: none !important;
+        border-bottom: 1px solid var(--border);
+      }
+      .metric-cell:last-child {
+        border-bottom: none;
+      }
+      .env-actions {
+        width: 100%;
+        justify-content: flex-start;
+      }
+    }
+  </style>
+</head>
+<body>
+  <script id="kivio-link-boot" type="application/json">__KIVIO_LINK_BOOT_JSON__</script>
+
+  <div class="shell">
+    <!-- Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 4v16" />
+            <path d="M6 12l10-8" />
+            <path d="M10 9l8 11" />
+            <circle cx="18" cy="4" r="2" fill="currentColor" stroke="none" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>
+            <span>Kivio Link</span>
+            <span class="brand-tag" id="hdr-version">v0.1.0</span>
+          </h1>
+          <p id="hdr-subtitle">Zero-Trust DPoP Relay &amp; Web Console</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="status-pill is-ok" id="hdr-status-pill" role="status">
+          <span class="dot"></span>
+          <span id="hdr-status-text">Operational</span>
+        </div>
+        <button type="button" class="btn" id="btn-lang" aria-label="Switch language">中文</button>
+        <button type="button" class="btn" id="btn-theme" aria-label="Switch color theme">
+          <span id="theme-icon" aria-hidden="true"></span>
+          <span id="theme-label">Dark</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="global-notice" class="notice" role="status" hidden>
+      <span id="global-notice-text"></span>
+      <button type="button" class="btn btn-sm" id="btn-dismiss-notice">✕</button>
+    </div>
+
+    <!-- Section A: Live Relay Status -->
+    <section class="card" aria-labelledby="sec-relay-title">
+      <div class="section-head">
+        <div class="section-title-group">
+          <h2 class="section-title" id="sec-relay-title">Live Relay Status</h2>
+          <span class="section-sub" id="relay-poll-note">Auto-refreshes every 10s</span>
+        </div>
+        <div class="section-actions">
+          <span class="section-sub tabular" id="relay-last-checked"></span>
+          <button type="button" class="btn btn-sm" id="btn-refresh-status">Refresh</button>
+        </div>
+      </div>
+
+      <div class="metrics-grid">
+        <div class="metric-cell">
+          <span class="metric-label" id="lbl-service-state">Relay State</span>
+          <div class="metric-value">
+            <span id="val-service-state">Operational</span>
+          </div>
+          <span class="metric-foot mono" id="val-service-meta">kivio-link</span>
+        </div>
+
+        <div class="metric-cell">
+          <span class="metric-label" id="lbl-rtt">Browser → Relay RTT</span>
+          <div class="metric-value">
+            <span id="val-rtt">—</span>
+          </div>
+          <span class="metric-foot" id="val-rtt-foot">Measured over HTTPS fetch</span>
+        </div>
+
+        <div class="metric-cell">
+          <span class="metric-label" id="lbl-uptime">Server Uptime</span>
+          <div class="metric-value">
+            <span id="val-uptime">—</span>
+          </div>
+          <span class="metric-foot mono" id="val-started-at">—</span>
+        </div>
+
+        <div class="metric-cell">
+          <span class="metric-label" id="lbl-tunnels">Active Host Tunnels</span>
+          <div class="metric-value">
+            <span id="val-tunnels">0</span>
+          </div>
+          <span class="metric-foot" id="val-tunnels-foot">Multiplexed outbound sessions</span>
+        </div>
+      </div>
+
+      <div class="identity-strip">
+        <div class="identity-row">
+          <div class="identity-item">
+            <span class="identity-key" id="lbl-issuer">Relay Issuer</span>
+            <code class="code-chip" id="val-issuer">—</code>
+            <button type="button" class="btn btn-sm" id="btn-copy-issuer">Copy URL</button>
+          </div>
+          <div class="identity-item" id="browser-dpop-chip" hidden>
+            <span class="identity-key" id="lbl-browser-dpop">Browser DPoP Key</span>
+            <code class="code-chip" id="val-browser-dpop">—</code>
+          </div>
+        </div>
+
+        <div class="identity-row">
+          <div class="identity-item">
+            <span class="identity-key" id="lbl-mint-key">Cloud Mint Key (Ed25519)</span>
+            <code class="code-chip" id="val-mint-thumb">—</code>
+          </div>
+          <div class="identity-item">
+            <button type="button" class="btn btn-sm" id="btn-copy-thumb">Copy Thumbprint</button>
+            <button type="button" class="btn btn-sm" id="btn-copy-pem">Copy Public Key</button>
+            <button type="button" class="btn btn-sm" id="btn-toggle-pem">View PEM</button>
+          </div>
+        </div>
+        <pre class="pem-drawer" id="val-mint-pem" hidden></pre>
+      </div>
+    </section>
+
+    <!-- Section B: My Kivio Link Console -->
+    <section aria-label="Kivio Link Console" id="console-root">
+      <!-- Signed-out View -->
+      <div id="view-signed-out" class="two-col">
+        <div class="card">
+          <div class="section-head">
+            <div class="section-title-group">
+              <h2 class="section-title" id="auth-card-title">My Kivio Link Console</h2>
+            </div>
+            <span class="badge" id="auth-storage-badge">sessionStorage</span>
+          </div>
+          <div class="card-body">
+            <div id="pending-device-callout" class="notice is-info" style="margin-bottom: 12px;" hidden>
+              <span id="pending-device-callout-text"></span>
+            </div>
+
+            <div class="segmented" role="tablist">
+              <button type="button" class="seg-btn is-active" id="tab-login" role="tab" aria-selected="true">Sign In</button>
+              <button type="button" class="seg-btn" id="tab-register" role="tab" aria-selected="false">Create Account</button>
+            </div>
+
+            <form id="form-auth" class="form-stack" autocomplete="on">
+              <div class="field" id="field-display-name" hidden>
+                <label for="inp-display-name" id="lbl-display-name">Display Name (optional)</label>
+                <input id="inp-display-name" class="input" type="text" autocomplete="name" maxlength="80" />
+              </div>
+
+              <div class="field">
+                <label for="inp-email" id="lbl-email">Email</label>
+                <input id="inp-email" class="input" type="email" autocomplete="email" required />
+              </div>
+
+              <div class="field">
+                <label for="inp-password" id="lbl-password">Password</label>
+                <input id="inp-password" class="input" type="password" autocomplete="current-password" minlength="8" required />
+              </div>
+
+              <div id="auth-error" class="notice is-err" hidden></div>
+
+              <button type="submit" class="btn btn-primary" id="btn-auth-submit" style="height: 34px; margin-top: 2px;">
+                Sign In to Console
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <div class="section-title-group">
+              <h2 class="section-title" id="guide-card-title">Host &amp; CLI Quick Connect</h2>
+            </div>
+            <span class="badge is-accent">ES256 DPoP + Ed25519</span>
+          </div>
+          <div class="card-body" style="display: flex; flex-direction: column; gap: 11px;">
+            <p style="margin: 0; font-size: 12.5px; color: var(--text-muted);" id="guide-intro">
+              Link any macOS, Linux, or Windows Kivio host outbound without opening firewall ports. Credentials stay bound to non-extractable device keys.
+            </p>
+
+            <div class="cmd-block">
+              <div class="cmd-head">
+                <span id="guide-cmd1-label">1. Start &amp; link a host machine</span>
+                <button type="button" class="btn btn-sm" id="btn-copy-cmd1">Copy</button>
+              </div>
+              <code class="cmd-line" id="val-cmd1">kivio up --link</code>
+            </div>
+
+            <div class="cmd-block">
+              <div class="cmd-head">
+                <span id="guide-cmd2-label">2. Request unattended approval by email</span>
+                <button type="button" class="btn btn-sm" id="btn-copy-cmd2">Copy</button>
+              </div>
+              <code class="cmd-line" id="val-cmd2">kivio link --for you@example.com</code>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Signed-in Console View -->
+      <div id="view-signed-in" class="console-stack" hidden>
+        <!-- Account Toolbar Card -->
+        <div class="card">
+          <div class="section-head" style="border-bottom: none;">
+            <div class="section-title-group">
+              <h2 class="section-title" id="console-welcome-title">My Kivio Link Console</h2>
+              <span class="badge is-accent mono" id="console-user-email">—</span>
+              <span class="section-sub" id="console-activity-summary"></span>
+            </div>
+            <div class="section-actions">
+              <button type="button" class="btn btn-sm" id="btn-refresh-console">Refresh Console</button>
+              <button type="button" class="btn btn-sm" id="btn-sign-out">Sign Out</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="console-cards-slot" class="console-stack">
+          <!-- Linked Machines Card -->
+          <div class="card" id="card-machines">
+            <div class="section-head">
+              <div class="section-title-group">
+                <h3 class="section-title" id="machines-title">Linked Machines</h3>
+                <span class="badge tabular" id="machines-count-badge">0</span>
+              </div>
+              <span class="section-sub" id="machines-sub">1-click zero-trust DPoP browser pairing</span>
+            </div>
+            <div id="machines-list" class="item-list"></div>
+          </div>
+
+          <!-- Bottom 2-column Grid: Pending Host Approvals + CLI Device Login Approval -->
+          <div class="two-col" id="console-secondary-grid">
+            <!-- Pending Host Approvals -->
+            <div class="card" id="card-host-requests">
+              <div class="section-head">
+                <div class="section-title-group">
+                  <h3 class="section-title" id="host-req-title">Pending Host Approvals</h3>
+                  <span class="badge tabular" id="host-req-count-badge">0</span>
+                </div>
+              </div>
+              <div id="host-req-list" class="item-list"></div>
+            </div>
+
+            <!-- CLI Device Login Approval -->
+            <div class="card" id="card-device-approve">
+              <div class="section-head">
+                <div class="section-title-group">
+                  <h3 class="section-title" id="device-approve-title">CLI Device Login Approval</h3>
+                </div>
+                <span class="badge mono">/oauth/device</span>
+              </div>
+              <div class="card-body">
+                <p style="margin: 0 0 11px; font-size: 12.5px; color: var(--text-muted);" id="device-approve-desc">
+                  Enter the 8-character verification code displayed by your terminal to authorize a CLI session.
+                </p>
+                <form id="form-device-approve" class="form-stack">
+                  <div class="inline-row">
+                    <input
+                      id="inp-device-code"
+                      class="input device-input"
+                      type="text"
+                      placeholder="XXXX-XXXX"
+                      maxlength="12"
+                      autocomplete="off"
+                      spellcheck="false"
+                      required
+                    />
+                    <button type="submit" class="btn btn-primary" id="btn-approve-device" style="height: 36px; padding: 0 14px;">
+                      Approve
+                    </button>
+                  </div>
+                  <div id="device-approve-feedback" class="notice" hidden></div>
+                </form>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer-note">
+      <span id="footer-security-note">End-to-end zero-trust DPoP (RFC 9449 ES256) · Zero plaintext secrets or PII on public endpoints.</span>
+      <span class="mono" id="footer-clock"></span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // -----------------------------------------------------------------------
+      // 1. Bootstrap & Same-Origin Path Resolution (Zero Hardcoded Hosts/IPs)
+      // -----------------------------------------------------------------------
+      var bootEl = document.getElementById('kivio-link-boot');
+      var BOOT = {};
+      try {
+        BOOT = JSON.parse(bootEl ? bootEl.textContent : '{}') || {};
+      } catch (_) {
+        BOOT = {};
+      }
+
+      var configuredPrefix = String(BOOT.pathPrefix || '').replace(/\/+$/, '');
+      var currentPathname = window.location.pathname || '/';
+      var API_PREFIX =
+        configuredPrefix &&
+        (currentPathname === configuredPrefix || currentPathname.indexOf(configuredPrefix + '/') === 0)
+          ? configuredPrefix
+          : '';
+
+      function apiUrl(routePath) {
+        var clean = routePath.charAt(0) === '/' ? routePath : '/' + routePath;
+        return API_PREFIX + clean;
+      }
+
+      function joinBaseUrl(base, routePath) {
+        var trimmed = String(base || '').replace(/\/+$/, '');
+        var clean = routePath.charAt(0) === '/' ? routePath : '/' + routePath;
+        return trimmed + clean;
+      }
+
+      // -----------------------------------------------------------------------
+      // 2. Bilingual Dictionary (zh / en)
+      // -----------------------------------------------------------------------
+      var I18N = {
+        en: {
+          subtitle: 'Zero-Trust DPoP Relay & Web Console',
+          operational: 'Operational',
+          degraded: 'Unreachable',
+          langToggle: '中文',
+          themeLight: 'Light',
+          themeDark: 'Dark',
+          relayTitle: 'Live Relay Status',
+          pollNote: 'Auto-refreshes every 10s',
+          refresh: 'Refresh',
+          checkedAt: 'Updated ',
+          serviceState: 'Relay State',
+          rttLabel: 'Browser → Relay RTT',
+          rttFoot: 'Live HTTPS round-trip latency',
+          uptimeLabel: 'Server Uptime',
+          startedPrefix: 'Started ',
+          tunnelsLabel: 'Active Host Tunnels',
+          tunnelsFoot: 'Multiplexed outbound sessions',
+          issuerLabel: 'Relay Issuer',
+          browserDpopLabel: 'Browser DPoP Device',
+          mintKeyLabel: 'Cloud Mint Key (Ed25519)',
+          copyUrl: 'Copy URL',
+          copyThumb: 'Copy Thumbprint',
+          copyPem: 'Copy Public Key',
+          viewPem: 'View PEM',
+          hidePem: 'Hide PEM',
+          copied: 'Copied',
+          copy: 'Copy',
+          authTitle: 'My Kivio Link Console',
+          tabLogin: 'Sign In',
+          tabRegister: 'Create Account',
+          displayName: 'Display Name (optional)',
+          displayNamePh: 'e.g. Alex',
+          email: 'Email',
+          emailPh: 'you@example.com',
+          password: 'Password',
+          passwordPh: 'At least 8 characters',
+          signInSubmit: 'Sign In to Console',
+          registerSubmit: 'Create Account & Sign In',
+          busyWait: 'Working…',
+          pendingDeviceBanner: 'CLI verification code {code} detected — sign in below to approve.',
+          guideTitle: 'Host & CLI Quick Connect',
+          guideIntro: 'Link any macOS, Linux, or Windows Kivio host outbound without opening firewall ports. Credentials stay bound to non-extractable device keys.',
+          cmd1Label: '1. Start & link a host machine',
+          cmd2Label: '2. Request unattended approval by email',
+          refreshConsole: 'Refresh Console',
+          signOut: 'Sign Out',
+          machinesTitle: 'Linked Machines',
+          machinesSub: '1-click zero-trust DPoP browser workspace pairing',
+          machinesEmptyTitle: 'No machines linked to this account yet.',
+          machinesEmptyHint: 'Run the command below on your host machine to establish an outbound tunnel:',
+          online: 'Online',
+          offline: 'Offline',
+          offlineReleased: 'Offline · Idle tunnel released',
+          offlineDown: 'Offline · Tunnel disconnected',
+          runningCount: '{n} running',
+          attentionCount: '{n} needs attention',
+          activeSummary: '{n} active agent tasks',
+          noActiveTasks: 'Idle · 0 active tasks',
+          openWorkspace: 'Open Web Workspace',
+          openingWorkspace: 'Minting DPoP Pass…',
+          unlink: 'Unlink',
+          confirmUnlink: 'Confirm Unlink',
+          cancel: 'Cancel',
+          unlinkedToast: 'Unlinked machine "{name}".',
+          hostReqTitle: 'Pending Host Approvals',
+          hostReqEmpty: 'No pending unattended host requests for your email.',
+          approve: 'Approve',
+          reject: 'Reject',
+          approvedHostToast: 'Approved host request ({code}). Waiting for host to claim link…',
+          rejectedHostToast: 'Rejected host request.',
+          deviceTitle: 'CLI Device Login Approval',
+          deviceDesc: 'Enter the 8-character verification code displayed by your terminal to authorize a CLI session.',
+          approveDeviceBtn: 'Approve',
+          deviceApprovedMsg: 'Approved device code {code}. You can return to your terminal now.',
+          footerSecurity: 'End-to-end zero-trust DPoP (RFC 9449 ES256) · Zero plaintext secrets or PII on public endpoints.',
+          phase_starting: 'Starting',
+          phase_running: 'Running',
+          phase_waiting_for_approval: 'Needs Approval',
+          phase_waiting_for_input: 'Waiting Input',
+          phase_completed: 'Completed',
+          phase_failed: 'Failed',
+          phase_stale: 'Stale'
+        },
+        zh: {
+          subtitle: '零信任 DPoP 中继状态与远程工作区控制台',
+          operational: '运行正常',
+          degraded: '连接异常',
+          langToggle: 'EN',
+          themeLight: '浅色',
+          themeDark: '深色',
+          relayTitle: '中继实时状态',
+          pollNote: '每 10 秒自动刷新',
+          refresh: '刷新',
+          checkedAt: '更新于 ',
+          serviceState: '服务状态',
+          rttLabel: '浏览器 → 中继延迟',
+          rttFoot: '实测 HTTPS 往返耗时',
+          uptimeLabel: '服务运行时长',
+          startedPrefix: '启动于 ',
+          tunnelsLabel: '活跃主机隧道',
+          tunnelsFoot: '已建立反向多路复用连接',
+          issuerLabel: '中继签发源 (Issuer)',
+          browserDpopLabel: '当前浏览器 DPoP 设备码',
+          mintKeyLabel: 'Cloud Mint 公钥指纹 (Ed25519)',
+          copyUrl: '复制地址',
+          copyThumb: '复制指纹',
+          copyPem: '复制公钥',
+          viewPem: '查看 PEM',
+          hidePem: '收起 PEM',
+          copied: '已复制',
+          copy: '复制',
+          authTitle: '我的 Kivio Link 控制台',
+          tabLogin: '登录账号',
+          tabRegister: '注册新账号',
+          displayName: '显示名称（选填）',
+          displayNamePh: '例如：开发主机账号',
+          email: '邮箱地址',
+          emailPh: 'you@example.com',
+          password: '密码',
+          passwordPh: '至少 8 位字符',
+          signInSubmit: '登录控制台',
+          registerSubmit: '注册并登录',
+          busyWait: '处理中…',
+          pendingDeviceBanner: '已识别终端设备授权码 {code}，请先登录或注册以一键批准。',
+          guideTitle: '宿主机与 CLI 快速接入',
+          guideIntro: '无需公网 IP 或开放防火墙入站端口，宿主机纯出站连接中继，访问凭据全程绑定不可导出的设备密钥。',
+          cmd1Label: '1. 启动并关联一台宿主机',
+          cmd2Label: '2. 按邮箱发起无人值守主机审批',
+          refreshConsole: '刷新控制台',
+          signOut: '退出登录',
+          machinesTitle: '已关联主机',
+          machinesSub: '同源 ES256 DPoP 零信任一键直达远程工作区',
+          machinesEmptyTitle: '当前账号暂未关联任何宿主机。',
+          machinesEmptyHint: '在需要接入的电脑或服务器上执行以下命令即可建立反向隧道：',
+          online: '在线',
+          offline: '离线',
+          offlineReleased: '离线 · 闲置隧道已释放',
+          offlineDown: '离线 · 隧道未连接',
+          runningCount: '{n} 个运行中',
+          attentionCount: '{n} 个待确认',
+          activeSummary: '{n} 项活跃代理任务',
+          noActiveTasks: '空闲 · 无活跃代理任务',
+          openWorkspace: '打开远程工作区',
+          openingWorkspace: '正在签发 DPoP 凭据…',
+          unlink: '解除关联',
+          confirmUnlink: '确认解绑',
+          cancel: '取消',
+          unlinkedToast: '已解除主机「{name}」的关联。',
+          hostReqTitle: '待批准主机接入请求',
+          hostReqEmpty: '暂无发往当前邮箱的待审批主机请求。',
+          approve: '批准接入',
+          reject: '拒绝',
+          approvedHostToast: '已批准主机请求（{code}），等待宿主机自动完成绑定…',
+          rejectedHostToast: '已拒绝该主机接入请求。',
+          deviceTitle: 'CLI 终端设备登录授权',
+          deviceDesc: '输入终端显示的 8 位设备验证码（XXXX-XXXX），直接批准 CLI 登录会话。',
+          approveDeviceBtn: '批准授权',
+          deviceApprovedMsg: '已批准设备授权码 {code}，现在可返回终端继续操作。',
+          footerSecurity: '端到端零信任 DPoP (RFC 9449 ES256) · 公开状态接口零明文密钥、零用户隐私暴露。',
+          phase_starting: '启动中',
+          phase_running: '运行中',
+          phase_waiting_for_approval: '等待审批',
+          phase_waiting_for_input: '等待输入',
+          phase_completed: '已完成',
+          phase_failed: '失败',
+          phase_stale: '已过期'
+        }
+      };
+
+      // -----------------------------------------------------------------------
+      // 3. Exact Same-Origin IndexedDB ES256 DPoP Implementation
+      //    MUST match `src/environment-runtime/dpop.ts` byte-for-byte:
+      //    DB: 'kivio:cloud-auth' (v1), Store: 'keys', Key: 'relay-dpop-proof-key'
+      //    Record: { privateKey: CryptoKey(non-extractable P-256), publicJwk, thumbprint }
+      // -----------------------------------------------------------------------
+      var PAIRING_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+      var BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+      var DPOP_IDB_NAME = 'kivio:cloud-auth';
+      var DPOP_IDB_VERSION = 1;
+      var DPOP_IDB_STORE = 'keys';
+      var DPOP_IDB_KEY_ID = 'relay-dpop-proof-key';
+      var cachedDpopKeyPromise = null;
+
+      function base64UrlEncode(bytes) {
+        var binary = '';
+        for (var i = 0; i < bytes.length; i += 1) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+      }
+
+      function utf8Bytes(text) {
+        return new TextEncoder().encode(text);
+      }
+
+      async function sha256Base64Url(input) {
+        var data = typeof input === 'string' ? utf8Bytes(input) : input;
+        var copy = new Uint8Array(data.byteLength);
+        copy.set(data);
+        var digest = await crypto.subtle.digest('SHA-256', copy);
+        return base64UrlEncode(new Uint8Array(digest));
+      }
+
+      async function computeDpopJwkThumbprint(jwk) {
+        var canonical = JSON.stringify({
+          crv: jwk.crv,
+          kty: jwk.kty,
+          x: jwk.x,
+          y: jwk.y
+        });
+        return sha256Base64Url(canonical);
+      }
+
+      function connectDeviceVerificationCode(proofKeyThumbprint) {
+        var code = '';
+        var slice = String(proofKeyThumbprint || '').slice(0, 8);
+        for (var i = 0; i < slice.length; i += 1) {
+          var idx = Math.max(0, BASE64URL_ALPHABET.indexOf(slice.charAt(i)));
+          code += PAIRING_CODE_ALPHABET.charAt(idx % PAIRING_CODE_ALPHABET.length);
+        }
+        return code.slice(0, 4) + '-' + code.slice(4);
+      }
+
+      function normalizeDpopHtu(rawUrl) {
+        try {
+          var parsed = new URL(rawUrl, window.location.origin);
+          parsed.hash = '';
+          parsed.search = '';
+          return parsed.toString();
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function randomUuidV4() {
+        if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+          return crypto.randomUUID();
+        }
+        var bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        var hex = Array.from(bytes, function (b) {
+          return b.toString(16).padStart(2, '0');
+        }).join('');
+        return (
+          hex.slice(0, 8) + '-' +
+          hex.slice(8, 12) + '-' +
+          hex.slice(12, 16) + '-' +
+          hex.slice(16, 20) + '-' +
+          hex.slice(20)
+        );
+      }
+
+      function isValidPublicJwk(value) {
+        return (
+          typeof value === 'object' &&
+          value !== null &&
+          value.kty === 'EC' &&
+          value.crv === 'P-256' &&
+          typeof value.x === 'string' &&
+          value.x.length > 0 &&
+          typeof value.y === 'string' &&
+          value.y.length > 0
+        );
+      }
+
+      function openDpopIndexedDb() {
+        return new Promise(function (resolve, reject) {
+          var req = indexedDB.open(DPOP_IDB_NAME, DPOP_IDB_VERSION);
+          req.addEventListener('error', function () {
+            reject(req.error || new Error('IndexedDB open failed'));
+          });
+          req.addEventListener('upgradeneeded', function () {
+            if (!req.result.objectStoreNames.contains(DPOP_IDB_STORE)) {
+              req.result.createObjectStore(DPOP_IDB_STORE);
+            }
+          });
+          req.addEventListener('success', function () {
+            resolve(req.result);
+          });
+        });
+      }
+
+      async function readIndexedDbDpopRecord() {
+        if (typeof indexedDB === 'undefined') return null;
+        var db = null;
+        try {
+          db = await openDpopIndexedDb();
+          var result = await new Promise(function (resolve, reject) {
+            var tx = db.transaction(DPOP_IDB_STORE, 'readonly');
+            var req = tx.objectStore(DPOP_IDB_STORE).get(DPOP_IDB_KEY_ID);
+            req.addEventListener('error', function () { reject(req.error); });
+            req.addEventListener('success', function () { resolve(req.result); });
+          });
+          if (
+            typeof result === 'object' &&
+            result !== null &&
+            'privateKey' in result &&
+            'publicJwk' in result &&
+            'thumbprint' in result &&
+            isValidPublicJwk(result.publicJwk) &&
+            typeof result.thumbprint === 'string'
+          ) {
+            return result;
+          }
+          return null;
+        } catch (_) {
+          return null;
+        } finally {
+          if (db) db.close();
+        }
+      }
+
+      async function writeIndexedDbDpopRecord(record) {
+        if (typeof indexedDB === 'undefined') return;
+        var db = null;
+        try {
+          db = await openDpopIndexedDb();
+          await new Promise(function (resolve, reject) {
+            var tx = db.transaction(DPOP_IDB_STORE, 'readwrite');
+            tx.addEventListener('error', function () { reject(tx.error); });
+            tx.addEventListener('complete', function () { resolve(); });
+            tx.objectStore(DPOP_IDB_STORE).put(record, DPOP_IDB_KEY_ID);
+          });
+        } catch (_) {
+          // Keep in-memory non-extractable key if IndexedDB is blocked in private mode
+        } finally {
+          if (db) db.close();
+        }
+      }
+
+      function makeProofKey(privateKey, publicJwk, thumbprint) {
+        return {
+          publicJwk: publicJwk,
+          thumbprint: thumbprint,
+          verificationCode: connectDeviceVerificationCode(thumbprint),
+          sign: async function (signingInput) {
+            var copy = new Uint8Array(signingInput.byteLength);
+            copy.set(signingInput);
+            var sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, copy);
+            return new Uint8Array(sig);
+          }
+        };
+      }
+
+      async function generateFreshKeyMaterial() {
+        var generated = await crypto.subtle.generateKey(
+          { name: 'ECDSA', namedCurve: 'P-256' },
+          true,
+          ['sign', 'verify']
+        );
+        var privateJwk = await crypto.subtle.exportKey('jwk', generated.privateKey);
+        var exportedPub = await crypto.subtle.exportKey('jwk', generated.publicKey);
+        if (!isValidPublicJwk({ kty: exportedPub.kty, crv: exportedPub.crv, x: exportedPub.x, y: exportedPub.y })) {
+          throw new Error('Generated P-256 JWK is invalid');
+        }
+        var publicJwk = {
+          kty: 'EC',
+          crv: 'P-256',
+          x: exportedPub.x,
+          y: exportedPub.y
+        };
+        var privateKeyNonExtractable = await crypto.subtle.importKey(
+          'jwk',
+          privateJwk,
+          { name: 'ECDSA', namedCurve: 'P-256' },
+          false,
+          ['sign']
+        );
+        var thumbprint = await computeDpopJwkThumbprint(publicJwk);
+        return {
+          privateKeyNonExtractable: privateKeyNonExtractable,
+          publicJwk: publicJwk,
+          thumbprint: thumbprint
+        };
+      }
+
+      function loadOrCreateDpopProofKey() {
+        if (cachedDpopKeyPromise) return cachedDpopKeyPromise;
+        cachedDpopKeyPromise = (async function () {
+          var existing = await readIndexedDbDpopRecord();
+          if (existing) {
+            return makeProofKey(existing.privateKey, existing.publicJwk, existing.thumbprint);
+          }
+          var fresh = await generateFreshKeyMaterial();
+          await writeIndexedDbDpopRecord({
+            privateKey: fresh.privateKeyNonExtractable,
+            publicJwk: fresh.publicJwk,
+            thumbprint: fresh.thumbprint
+          });
+          return makeProofKey(fresh.privateKeyNonExtractable, fresh.publicJwk, fresh.thumbprint);
+        })().catch(function (err) {
+          cachedDpopKeyPromise = null;
+          throw err;
+        });
+        return cachedDpopKeyPromise;
+      }
+
+      async function createDpopProof(input) {
+        var htu = normalizeDpopHtu(input.url);
+        if (!htu) throw new Error('Invalid DPoP target URL');
+        var headerSegment = base64UrlEncode(
+          utf8Bytes(
+            JSON.stringify({
+              typ: 'dpop+jwt',
+              alg: 'ES256',
+              jwk: input.key.publicJwk
+            })
+          )
+        );
+        var ath = input.accessToken ? await sha256Base64Url(input.accessToken) : undefined;
+        var payloadObj = {
+          htm: String(input.method).toUpperCase(),
+          htu: htu,
+          jti: randomUuidV4(),
+          iat: Math.floor((input.nowMs || Date.now()) / 1000)
+        };
+        if (ath) payloadObj.ath = ath;
+        var payloadSegment = base64UrlEncode(utf8Bytes(JSON.stringify(payloadObj)));
+        var signingInput = utf8Bytes(headerSegment + '.' + payloadSegment);
+        var signature = await input.key.sign(signingInput);
+        return headerSegment + '.' + payloadSegment + '.' + base64UrlEncode(signature);
+      }
+
+      // -----------------------------------------------------------------------
+      // 4. Console State & Session Storage
+      // -----------------------------------------------------------------------
+      var SESSION_STORAGE_KEY = 'kivio-link:console-session';
+      var initialParams = new URLSearchParams(window.location.search || '');
+      var urlUserCode = normalizeDeviceCode(initialParams.get('user_code') || initialParams.get('code') || '');
+      var isDeviceRoute =
+        /\/device\/?$/.test(currentPathname) ||
+        /\/oauth\/device\/verify\/?$/.test(currentPathname) ||
+        Boolean(urlUserCode);
+
+      var state = {
+        lang: document.documentElement.getAttribute('lang') === 'zh-CN' ? 'zh' : 'en',
+        theme: document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
+        status: {
+          ok: BOOT.ok !== false,
+          service: BOOT.service || 'kivio-link',
+          version: BOOT.version || '0.1.0',
+          startedAt: BOOT.startedAt || '',
+          uptimeSeconds: typeof BOOT.uptimeSeconds === 'number' ? BOOT.uptimeSeconds : 0,
+          uptimeAnchorMs: Date.now(),
+          serverTimeMs: BOOT.serverTimeMs || Date.now(),
+          relayIssuer: BOOT.relayIssuer || (window.location.origin + configuredPrefix),
+          cloudMintPublicKey: BOOT.cloudMintPublicKey || '',
+          cloudMintKeyThumbprint: BOOT.cloudMintKeyThumbprint || '',
+          activeTunnels: typeof BOOT.activeTunnels === 'number' ? BOOT.activeTunnels : 0,
+          rttMs: null,
+          reachable: true,
+          checkedAt: null
+        },
+        clockOffsetMs: BOOT.serverTimeMs ? (BOOT.serverTimeMs - Date.now()) : 0,
+        pemExpanded: false,
+        browserDpopKey: null,
+        authMode: 'login',
+        authBusy: false,
+        session: loadStoredSession(),
+        environments: [],
+        activities: [],
+        hostRequests: [],
+        confirmUnlinkId: null,
+        connectingEnvId: null,
+        busyRequestIds: {},
+        prefillDeviceCode: urlUserCode
+      };
+
+      function t(key, vars) {
+        var dict = I18N[state.lang] || I18N.en;
+        var str = dict[key] || I18N.en[key] || key;
+        if (vars) {
+          Object.keys(vars).forEach(function (k) {
+            str = str.replace('{' + k + '}', String(vars[k]));
+          });
+        }
+        return str;
+      }
+
+      function normalizeDeviceCode(raw) {
+        var cleaned = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+        if (cleaned.length > 4) {
+          return cleaned.slice(0, 4) + '-' + cleaned.slice(4);
+        }
+        return cleaned;
+      }
+
+      function loadStoredSession() {
+        try {
+          var raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+          if (!raw) return null;
+          var parsed = JSON.parse(raw);
+          if (parsed && typeof parsed.accessToken === 'string' && parsed.accessToken && parsed.user) {
+            return parsed;
+          }
+        } catch (_) {}
+        return null;
+      }
+
+      function saveSession(sess) {
+        state.session = sess;
+        try {
+          if (sess) {
+            sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(sess));
+          } else {
+            sessionStorage.removeItem(SESSION_STORAGE_KEY);
+          }
+        } catch (_) {}
+      }
+
+      // -----------------------------------------------------------------------
+      // 5. Safe DOM Helpers & Formatting
+      // -----------------------------------------------------------------------
+      function $(id) {
+        return document.getElementById(id);
+      }
+
+      function el(tag, attrs, children) {
+        var node = document.createElement(tag);
+        if (attrs) {
+          Object.keys(attrs).forEach(function (k) {
+            var v = attrs[k];
+            if (v === undefined || v === null || v === false) return;
+            if (k === 'className') node.className = v;
+            else if (k === 'text') node.textContent = String(v);
+            else if (k === 'disabled') node.disabled = Boolean(v);
+            else if (typeof v === 'function' && k.indexOf('on') === 0) {
+              node.addEventListener(k.slice(2).toLowerCase(), v);
+            } else {
+              node.setAttribute(k, String(v));
+            }
+          });
+        }
+        if (Array.isArray(children)) {
+          children.forEach(function (c) {
+            if (c === null || c === undefined || c === false) return;
+            node.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+          });
+        }
+        return node;
+      }
+
+      function formatUptime(totalSecs) {
+        var s = Math.max(0, Math.floor(totalSecs || 0));
+        var days = Math.floor(s / 86400);
+        var hrs = Math.floor((s % 86400) / 3600);
+        var mins = Math.floor((s % 3600) / 60);
+        var secs = s % 60;
+        if (days > 0) {
+          return days + 'd ' + String(hrs).padStart(2, '0') + 'h ' + String(mins).padStart(2, '0') + 'm';
+        }
+        if (hrs > 0) {
+          return hrs + 'h ' + String(mins).padStart(2, '0') + 'm ' + String(secs).padStart(2, '0') + 's';
+        }
+        return mins + 'm ' + String(secs).padStart(2, '0') + 's';
+      }
+
+      function formatShortIso(iso) {
+        if (!iso) return '—';
+        try {
+          var d = new Date(iso);
+          if (isNaN(d.getTime())) return iso;
+          return d.toLocaleTimeString(state.lang === 'zh' ? 'zh-CN' : 'en-US', {
+            hour12: false,
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit'
+          });
+        } catch (_) {
+          return iso;
+        }
+      }
+
+      function formatDateTime(iso) {
+        if (!iso) return '—';
+        try {
+          var d = new Date(iso);
+          if (isNaN(d.getTime())) return iso;
+          return d.toLocaleString(state.lang === 'zh' ? 'zh-CN' : 'en-US', {
+            hour12: false,
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit'
+          });
+        } catch (_) {
+          return iso;
+        }
+      }
+
+      function truncateMiddle(str, head, tail) {
+        var s = String(str || '');
+        if (s.length <= head + tail + 3) return s;
+        return s.slice(0, head) + '…' + s.slice(-tail);
+      }
+
+      function showNotice(message, kind) {
+        var box = $('global-notice');
+        var txt = $('global-notice-text');
+        if (!message) {
+          box.hidden = true;
+          return;
+        }
+        box.className = 'notice ' + (kind === 'err' ? 'is-err' : kind === 'ok' ? 'is-ok' : 'is-info');
+        txt.textContent = message;
+        box.hidden = false;
+      }
+
+      async function copyWithFeedback(btn, value, defaultLabelKey) {
+        if (!value) return;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(value);
+          } else {
+            var ta = document.createElement('textarea');
+            ta.value = value;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+          }
+          btn.textContent = '✓ ' + t('copied');
+          setTimeout(function () {
+            btn.textContent = t(defaultLabelKey);
+          }, 1500);
+        } catch (_) {}
+      }
+
+      // -----------------------------------------------------------------------
+      // 6. HTTP Client Helpers
+      // -----------------------------------------------------------------------
+      async function apiRequest(routePath, options) {
+        var opts = options || {};
+        var headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
+        if (opts.auth && state.session && state.session.accessToken) {
+          headers.Authorization = 'Bearer ' + state.session.accessToken;
+        }
+        var body = opts.body;
+        if (body !== undefined && typeof body !== 'string') {
+          headers['Content-Type'] = 'application/json';
+          body = JSON.stringify(body);
+        }
+        var res = await fetch(apiUrl(routePath), {
+          method: opts.method || 'GET',
+          headers: headers,
+          body: body,
+          cache: 'no-store'
+        });
+        var serverHeader = res.headers.get('x-kivio-server-time-ms');
+        if (serverHeader && !isNaN(Number(serverHeader))) {
+          state.clockOffsetMs = Number(serverHeader) - Date.now();
+        }
+        var data = null;
+        try {
+          data = await res.json();
+        } catch (_) {
+          data = null;
+        }
+        if (!res.ok) {
+          if (res.status === 401 && opts.auth) {
+            saveSession(null);
+            renderAll();
+          }
+          var msg =
+            (data && (data.message || data.error_description || data.error || data.code)) ||
+            ('HTTP ' + res.status);
+          var err = new Error(msg);
+          err.status = res.status;
+          err.payload = data;
+          throw err;
+        }
+        return data;
+      }
+
+      // -----------------------------------------------------------------------
+      // 7. Live Status Refresh & Console Data Actions
+      // -----------------------------------------------------------------------
+      async function refreshRelayStatus() {
+        var t0 = performance.now();
+        try {
+          var data = await apiRequest('/api/v1/status', { method: 'GET' });
+          var rtt = Math.max(1, Math.round(performance.now() - t0));
+          if (typeof data.serverTimeMs === 'number') {
+            state.clockOffsetMs = data.serverTimeMs - Date.now();
+          }
+          state.status = {
+            ok: Boolean(data.ok),
+            service: data.service || 'kivio-link',
+            version: data.version || state.status.version,
+            startedAt: data.startedAt || state.status.startedAt,
+            uptimeSeconds: typeof data.uptimeSeconds === 'number' ? data.uptimeSeconds : 0,
+            uptimeAnchorMs: Date.now(),
+            serverTimeMs: data.serverTimeMs || Date.now(),
+            relayIssuer: data.relayIssuer || state.status.relayIssuer,
+            cloudMintPublicKey: data.cloudMintPublicKey || state.status.cloudMintPublicKey,
+            cloudMintKeyThumbprint: data.cloudMintKeyThumbprint || state.status.cloudMintKeyThumbprint,
+            activeTunnels: typeof data.activeTunnels === 'number' ? data.activeTunnels : 0,
+            rttMs: rtt,
+            reachable: true,
+            checkedAt: new Date().toISOString()
+          };
+        } catch (_) {
+          state.status.reachable = false;
+          state.status.checkedAt = new Date().toISOString();
+        }
+        renderStatusSection();
+      }
+
+      async function refreshConsoleData() {
+        if (!state.session) return;
+        try {
+          var results = await Promise.all([
+            apiRequest('/api/v1/auth/me', { auth: true }),
+            apiRequest('/api/v1/environments', { auth: true }),
+            apiRequest('/api/v1/activity', { auth: true }),
+            apiRequest('/api/v1/host-requests', { auth: true })
+          ]);
+          if (results[0] && results[0].user) {
+            saveSession(Object.assign({}, state.session, { user: results[0].user }));
+          }
+          state.environments = (results[1] && Array.isArray(results[1].environments)) ? results[1].environments : [];
+          state.activities = (results[2] && Array.isArray(results[2].activities)) ? results[2].activities : [];
+          var reqs = (results[3] && Array.isArray(results[3].requests)) ? results[3].requests : [];
+          state.hostRequests = reqs.filter(function (r) { return r.status === 'pending'; });
+          renderConsoleSection();
+        } catch (err) {
+          if (err && err.status !== 401) {
+            showNotice(err.message, 'err');
+          }
+        }
+      }
+
+      function buildWorkspacePairingUrl(httpBaseUrl, credential, label) {
+        var parsed = new URL(httpBaseUrl, window.location.origin);
+        if (parsed.pathname && parsed.pathname !== '/') {
+          parsed.searchParams.set('host', parsed.origin + parsed.pathname);
+          if (label) parsed.searchParams.set('label', label);
+        }
+        var cleanBase = parsed.toString().split('#')[0];
+        return cleanBase + '#pair=' + encodeURIComponent(credential);
+      }
+
+      async function handleOpenWebWorkspace(env) {
+        if (!state.session || state.connectingEnvId) return;
+        state.connectingEnvId = env.environmentId;
+        renderMachinesList();
+        try {
+          var dpopKey = await loadOrCreateDpopProofKey();
+          state.browserDpopKey = dpopKey;
+          renderStatusSection();
+
+          var route = '/api/v1/environments/' + encodeURIComponent(env.environmentId) + '/connect';
+          var canonicalHtu = joinBaseUrl(state.status.relayIssuer, route);
+          var dpopProof = await createDpopProof({
+            method: 'POST',
+            url: canonicalHtu,
+            accessToken: state.session.accessToken,
+            key: dpopKey,
+            nowMs: Date.now() + state.clockOffsetMs
+          });
+
+          var connected = await apiRequest(route, {
+            method: 'POST',
+            auth: true,
+            headers: { DPoP: dpopProof },
+            body: { clientProofKeyThumbprint: dpopKey.thumbprint }
+          });
+
+          var targetBase =
+            (connected && connected.endpoint && connected.endpoint.httpBaseUrl) ||
+            (env.endpoint && env.endpoint.httpBaseUrl);
+          if (!targetBase || !connected || !connected.credential) {
+            throw new Error('Relay did not return a valid bootstrap endpoint or credential.');
+          }
+          var destUrl = buildWorkspacePairingUrl(targetBase, connected.credential, env.label);
+          window.location.assign(destUrl);
+        } catch (err) {
+          showNotice(err.message || 'Failed to open remote workspace.', 'err');
+        } finally {
+          state.connectingEnvId = null;
+          renderMachinesList();
+        }
+      }
+
+      async function handleUnlinkEnvironment(env) {
+        try {
+          await apiRequest('/api/v1/environments/' + encodeURIComponent(env.environmentId), {
+            method: 'DELETE',
+            auth: true
+          });
+          state.confirmUnlinkId = null;
+          showNotice(t('unlinkedToast', { name: env.label || env.environmentId }), 'ok');
+          await Promise.all([refreshConsoleData(), refreshRelayStatus()]);
+        } catch (err) {
+          showNotice(err.message, 'err');
+        }
+      }
+
+      async function handleDecideHostRequest(reqItem, action) {
+        if (state.busyRequestIds[reqItem.requestId]) return;
+        state.busyRequestIds[reqItem.requestId] = true;
+        renderHostRequestsList();
+        try {
+          var route = '/api/v1/host-requests/' + encodeURIComponent(reqItem.requestId) + '/' + action;
+          var body = action === 'approve'
+            ? {
+                hostKeyThumbprint: reqItem.hostKeyThumbprint,
+                verificationCode: reqItem.verificationCode
+              }
+            : {};
+          await apiRequest(route, { method: 'POST', auth: true, body: body });
+          showNotice(
+            action === 'approve'
+              ? t('approvedHostToast', { code: reqItem.verificationCode })
+              : t('rejectedHostToast'),
+            'ok'
+          );
+          await refreshConsoleData();
+        } catch (err) {
+          showNotice(err.message, 'err');
+        } finally {
+          delete state.busyRequestIds[reqItem.requestId];
+          renderHostRequestsList();
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // 8. Rendering
+      // -----------------------------------------------------------------------
+      function extractDescriptorBadges(descriptor) {
+        if (!descriptor || typeof descriptor !== 'object') return [];
+        var pills = [];
+        var plat = descriptor.platform;
+        if (plat && typeof plat === 'object') {
+          var osArch = [plat.os, plat.arch].filter(Boolean).join('/');
+          if (osArch) pills.push(osArch);
+          if (plat.machine) pills.push(String(plat.machine));
+        } else {
+          var legacyOs = [descriptor.os || plat, descriptor.arch].filter(Boolean).join('/');
+          if (legacyOs) pills.push(legacyOs);
+        }
+        var ver = descriptor.serverVersion || descriptor.version;
+        if (ver) pills.push('v' + String(ver).replace(/^v/, ''));
+        return pills;
+      }
+
+      function renderHeaderAndTheme() {
+        document.documentElement.setAttribute('data-theme', state.theme);
+        document.documentElement.setAttribute('lang', state.lang === 'zh' ? 'zh-CN' : 'en');
+        $('hdr-version').textContent = 'v' + String(state.status.version || '0.1.0').replace(/^v/, '');
+        $('hdr-subtitle').textContent = t('subtitle');
+        $('btn-lang').textContent = t('langToggle');
+
+        var nextIsDark = state.theme === 'light';
+        $('theme-icon').textContent = nextIsDark ? '☾' : '☀';
+        $('theme-label').textContent = nextIsDark ? t('themeDark') : t('themeLight');
+        $('footer-security-note').textContent = t('footerSecurity');
+        $('footer-clock').textContent = 'RFC 9449 · Ed25519 + ES256';
+      }
+
+      function renderLiveUptimeOnly() {
+        var elapsedSincePoll = Math.max(0, Math.floor((Date.now() - state.status.uptimeAnchorMs) / 1000));
+        $('val-uptime').textContent = formatUptime(state.status.uptimeSeconds + elapsedSincePoll);
+      }
+
+      function renderStatusSection() {
+        var ok = state.status.reachable && state.status.ok;
+        var pill = $('hdr-status-pill');
+        pill.className = 'status-pill ' + (ok ? 'is-ok' : 'is-err');
+        $('hdr-status-text').textContent = ok ? t('operational') : t('degraded');
+
+        $('sec-relay-title').textContent = t('relayTitle');
+        $('relay-poll-note').textContent = t('pollNote');
+        $('btn-refresh-status').textContent = t('refresh');
+        $('relay-last-checked').textContent = state.status.checkedAt
+          ? (t('checkedAt') + formatShortIso(state.status.checkedAt))
+          : '';
+
+        $('lbl-service-state').textContent = t('serviceState');
+        $('val-service-state').textContent = ok ? t('operational') : t('degraded');
+        $('val-service-meta').textContent = state.status.service + ' · v' + String(state.status.version).replace(/^v/, '');
+
+        $('lbl-rtt').textContent = t('rttLabel');
+        $('val-rtt').textContent = state.status.rttMs !== null ? (state.status.rttMs + ' ms') : '—';
+        $('val-rtt-foot').textContent = t('rttFoot');
+
+        $('lbl-uptime').textContent = t('uptimeLabel');
+        renderLiveUptimeOnly();
+        $('val-started-at').textContent = state.status.startedAt
+          ? (t('startedPrefix') + formatDateTime(state.status.startedAt))
+          : '—';
+
+        $('lbl-tunnels').textContent = t('tunnelsLabel');
+        $('val-tunnels').textContent = String(state.status.activeTunnels);
+        $('val-tunnels-foot').textContent = t('tunnelsFoot');
+
+        $('lbl-issuer').textContent = t('issuerLabel');
+        $('val-issuer').textContent = state.status.relayIssuer || '—';
+        $('btn-copy-issuer').textContent = t('copyUrl');
+
+        $('lbl-mint-key').textContent = t('mintKeyLabel');
+        $('val-mint-thumb').textContent = state.status.cloudMintKeyThumbprint || '—';
+        $('val-mint-pem').textContent = state.status.cloudMintPublicKey || '';
+        $('val-mint-pem').hidden = !state.pemExpanded;
+        $('btn-copy-thumb').textContent = t('copyThumb');
+        $('btn-copy-pem').textContent = t('copyPem');
+        $('btn-toggle-pem').textContent = state.pemExpanded ? t('hidePem') : t('viewPem');
+
+        if (state.browserDpopKey) {
+          $('browser-dpop-chip').hidden = false;
+          $('lbl-browser-dpop').textContent = t('browserDpopLabel');
+          $('val-browser-dpop').textContent =
+            state.browserDpopKey.verificationCode + ' (' + truncateMiddle(state.browserDpopKey.thumbprint, 8, 6) + ')';
+        }
+
+        // Update Quick Connect commands dynamically from relayIssuer
+        var issuerArg = state.status.relayIssuer ? (' --relay-url ' + state.status.relayIssuer) : '';
+        $('val-cmd1').textContent = 'kivio up --link' + issuerArg;
+        $('val-cmd2').textContent = 'kivio link --for you@example.com' + issuerArg;
+      }
+
+      function renderMachinesList() {
+        var container = $('machines-list');
+        container.textContent = '';
+        $('machines-count-badge').textContent = String(state.environments.length);
+
+        if (state.environments.length === 0) {
+          var issuerArg = state.status.relayIssuer ? (' --relay-url ' + state.status.relayIssuer) : '';
+          var cmd = 'kivio up --link' + issuerArg;
+          var copyBtn = el('button', {
+            type: 'button',
+            className: 'btn btn-sm',
+            text: t('copy'),
+            onClick: function () { copyWithFeedback(copyBtn, cmd, 'copy'); }
+          });
+          container.appendChild(
+            el('div', { className: 'empty-box' }, [
+              el('div', { text: t('machinesEmptyTitle') }),
+              el('div', { className: 'section-sub', text: t('machinesEmptyHint') }),
+              el('div', { className: 'inline-row' }, [
+                el('code', { className: 'code-chip', text: cmd }),
+                copyBtn
+              ])
+            ])
+          );
+          return;
+        }
+
+        state.environments.forEach(function (env) {
+          var isOnline = env.status === 'online';
+          var envActs = state.activities.filter(function (a) {
+            return a.environmentId === env.environmentId;
+          });
+          var runningCount = envActs.filter(function (a) {
+            return a.phase === 'starting' || a.phase === 'running';
+          }).length;
+          var attentionCount = envActs.filter(function (a) {
+            return a.phase === 'waiting_for_approval' || a.phase === 'waiting_for_input';
+          }).length;
+
+          var statusText = isOnline
+            ? t('online')
+            : (env.offlineReason === 'tunnel_released' ? t('offlineReleased') : t('offlineDown'));
+
+          var metaChildren = [
+            el('span', { className: 'badge mono', text: truncateMiddle(env.environmentId, 10, 6) })
+          ];
+          extractDescriptorBadges(env.descriptor).forEach(function (b) {
+            metaChildren.push(el('span', { className: 'badge mono', text: b }));
+          });
+          if (runningCount > 0) {
+            metaChildren.push(el('span', { className: 'badge is-accent', text: t('runningCount', { n: runningCount }) }));
+          }
+          if (attentionCount > 0) {
+            metaChildren.push(el('span', { className: 'badge is-warn', text: t('attentionCount', { n: attentionCount }) }));
+          }
+          if (runningCount === 0 && attentionCount === 0) {
+            metaChildren.push(el('span', { className: 'section-sub', text: t('noActiveTasks') }));
+          }
+
+          var actNodes = envActs.slice(0, 4).map(function (act) {
+            var phaseKey = 'phase_' + String(act.phase || 'running');
+            var prefix = [act.projectTitle, act.threadTitle].filter(Boolean).join(' / ');
+            return el('div', { className: 'activity-item' }, [
+              el('span', {
+                className: 'badge ' + (act.phase.indexOf('waiting') === 0 ? 'is-warn' : 'is-accent'),
+                text: t(phaseKey)
+              }),
+              prefix ? el('strong', { text: prefix }) : null,
+              act.headline ? el('span', { className: 'section-sub', text: act.headline }) : null,
+              act.modelTitle ? el('span', { className: 'badge mono', text: act.modelTitle }) : null
+            ]);
+          });
+
+          var isConnecting = state.connectingEnvId === env.environmentId;
+          var openBtn = el('button', {
+            type: 'button',
+            className: 'btn btn-accent',
+            disabled: !isOnline || Boolean(state.connectingEnvId),
+            text: isConnecting ? t('openingWorkspace') : t('openWorkspace'),
+            onClick: function () { handleOpenWebWorkspace(env); }
+          });
+
+          var actionNodes = [openBtn];
+          if (state.confirmUnlinkId === env.environmentId) {
+            actionNodes.push(
+              el('button', {
+                type: 'button',
+                className: 'btn btn-danger btn-sm',
+                text: t('confirmUnlink'),
+                onClick: function () { handleUnlinkEnvironment(env); }
+              }),
+              el('button', {
+                type: 'button',
+                className: 'btn btn-sm',
+                text: t('cancel'),
+                onClick: function () {
+                  state.confirmUnlinkId = null;
+                  renderMachinesList();
+                }
+              })
+            );
+          } else {
+            actionNodes.push(
+              el('button', {
+                type: 'button',
+                className: 'btn btn-sm',
+                text: t('unlink'),
+                onClick: function () {
+                  state.confirmUnlinkId = env.environmentId;
+                  renderMachinesList();
+                }
+              })
+            );
+          }
+
+          container.appendChild(
+            el('div', { className: 'env-row' }, [
+              el('div', { className: 'env-main' }, [
+                el('div', { className: 'env-title-line' }, [
+                  el('span', { className: 'env-name', text: env.label || env.environmentId }),
+                  el('span', {
+                    className: 'status-pill ' + (isOnline ? 'is-ok' : ''),
+                    style: 'height: 22px; font-size: 11px; padding: 0 8px;'
+                  }, [
+                    el('span', { className: 'dot' }),
+                    el('span', { text: statusText })
+                  ])
+                ]),
+                el('div', { className: 'env-meta' }, metaChildren),
+                actNodes.length > 0 ? el('div', { className: 'activity-list' }, actNodes) : null
+              ]),
+              el('div', { className: 'env-actions' }, actionNodes)
+            ])
+          );
+        });
+      }
+
+      function renderHostRequestsList() {
+        var container = $('host-req-list');
+        container.textContent = '';
+        $('host-req-count-badge').textContent = String(state.hostRequests.length);
+
+        if (state.hostRequests.length === 0) {
+          container.appendChild(
+            el('div', { className: 'empty-box', text: t('hostReqEmpty') })
+          );
+          return;
+        }
+
+        state.hostRequests.forEach(function (reqItem) {
+          var rep = reqItem.reported || {};
+          var repInfo = [rep.platform, rep.arch, rep.version ? ('v' + String(rep.version).replace(/^v/, '')) : '']
+            .filter(Boolean)
+            .join(' · ');
+          var busy = Boolean(state.busyRequestIds[reqItem.requestId]);
+
+          container.appendChild(
+            el('div', { className: 'env-row' }, [
+              el('div', { className: 'env-main' }, [
+                el('div', { className: 'env-title-line' }, [
+                  el('span', { className: 'env-name', text: rep.hostName || reqItem.label || reqItem.environmentId }),
+                  el('span', { className: 'verify-code-box', text: reqItem.verificationCode })
+                ]),
+                el('div', { className: 'env-meta' }, [
+                  repInfo ? el('span', { className: 'badge mono', text: repInfo }) : null,
+                  el('span', {
+                    className: 'badge mono',
+                    title: reqItem.hostKeyThumbprint,
+                    text: 'key:' + truncateMiddle(reqItem.hostKeyThumbprint, 8, 6)
+                  })
+                ])
+              ]),
+              el('div', { className: 'env-actions' }, [
+                el('button', {
+                  type: 'button',
+                  className: 'btn btn-primary btn-sm',
+                  disabled: busy,
+                  text: t('approve'),
+                  onClick: function () { handleDecideHostRequest(reqItem, 'approve'); }
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'btn btn-danger btn-sm',
+                  disabled: busy,
+                  text: t('reject'),
+                  onClick: function () { handleDecideHostRequest(reqItem, 'reject'); }
+                })
+              ])
+            ])
+          );
+        });
+      }
+
+      function renderConsoleSection() {
+        var signedIn = Boolean(state.session && state.session.accessToken);
+        $('view-signed-out').hidden = signedIn;
+        $('view-signed-in').hidden = !signedIn;
+
+        if (!signedIn) {
+          $('auth-card-title').textContent = t('authTitle');
+          $('tab-login').textContent = t('tabLogin');
+          $('tab-register').textContent = t('tabRegister');
+          $('tab-login').classList.toggle('is-active', state.authMode === 'login');
+          $('tab-register').classList.toggle('is-active', state.authMode === 'register');
+          $('tab-login').setAttribute('aria-selected', state.authMode === 'login' ? 'true' : 'false');
+          $('tab-register').setAttribute('aria-selected', state.authMode === 'register' ? 'true' : 'false');
+
+          $('field-display-name').hidden = state.authMode !== 'register';
+          $('lbl-display-name').textContent = t('displayName');
+          $('inp-display-name').placeholder = t('displayNamePh');
+          $('lbl-email').textContent = t('email');
+          $('inp-email').placeholder = t('emailPh');
+          $('lbl-password').textContent = t('password');
+          $('inp-password').placeholder = t('passwordPh');
+          $('inp-password').autocomplete = state.authMode === 'register' ? 'new-password' : 'current-password';
+          $('btn-auth-submit').disabled = state.authBusy;
+          $('btn-auth-submit').textContent = state.authBusy
+            ? t('busyWait')
+            : (state.authMode === 'register' ? t('registerSubmit') : t('signInSubmit'));
+
+          if (state.prefillDeviceCode) {
+            $('pending-device-callout').hidden = false;
+            $('pending-device-callout-text').textContent = t('pendingDeviceBanner', { code: state.prefillDeviceCode });
+          } else {
+            $('pending-device-callout').hidden = true;
+          }
+
+          $('guide-card-title').textContent = t('guideTitle');
+          $('guide-intro').textContent = t('guideIntro');
+          $('guide-cmd1-label').textContent = t('cmd1Label');
+          $('guide-cmd2-label').textContent = t('cmd2Label');
+          $('btn-copy-cmd1').textContent = t('copy');
+          $('btn-copy-cmd2').textContent = t('copy');
+          return;
+        }
+
+        // Signed-in labels & lists
+        $('console-welcome-title').textContent = t('authTitle');
+        var u = state.session.user || {};
+        $('console-user-email').textContent = u.displayName ? (u.displayName + ' · ' + u.email) : (u.email || '—');
+        var activeTaskTotal = state.activities.filter(function (a) {
+          return (
+            a.phase === 'starting' ||
+            a.phase === 'running' ||
+            a.phase === 'waiting_for_approval' ||
+            a.phase === 'waiting_for_input'
+          );
+        }).length;
+        $('console-activity-summary').textContent = activeTaskTotal > 0 ? t('activeSummary', { n: activeTaskTotal }) : '';
+
+        $('btn-refresh-console').textContent = t('refreshConsole');
+        $('btn-sign-out').textContent = t('signOut');
+
+        $('machines-title').textContent = t('machinesTitle');
+        $('machines-sub').textContent = t('machinesSub');
+        $('host-req-title').textContent = t('hostReqTitle');
+        $('device-approve-title').textContent = t('deviceTitle');
+        $('device-approve-desc').textContent = t('deviceDesc');
+        $('btn-approve-device').textContent = t('approveDeviceBtn');
+
+        // Highlight device approval card when opened via `/device` or `?user_code=...`
+        var deviceCard = $('card-device-approve');
+        deviceCard.classList.toggle('is-highlighted', isDeviceRoute);
+        if (state.prefillDeviceCode && !$('inp-device-code').value) {
+          $('inp-device-code').value = state.prefillDeviceCode;
+        }
+
+        renderMachinesList();
+        renderHostRequestsList();
+      }
+
+      function renderAll() {
+        renderHeaderAndTheme();
+        renderStatusSection();
+        renderConsoleSection();
+      }
+
+      // -----------------------------------------------------------------------
+      // 9. Event Listeners & Lifecycle
+      // -----------------------------------------------------------------------
+      $('btn-lang').addEventListener('click', function () {
+        state.lang = state.lang === 'zh' ? 'en' : 'zh';
+        try { localStorage.setItem('kivio-link:lang', state.lang); } catch (_) {}
+        renderAll();
+      });
+
+      $('btn-theme').addEventListener('click', function () {
+        state.theme = state.theme === 'dark' ? 'light' : 'dark';
+        try { localStorage.setItem('kivio-link:theme', state.theme); } catch (_) {}
+        renderHeaderAndTheme();
+      });
+
+      $('btn-dismiss-notice').addEventListener('click', function () {
+        showNotice('', '');
+      });
+
+      $('btn-refresh-status').addEventListener('click', function () {
+        refreshRelayStatus();
+      });
+
+      $('btn-copy-issuer').addEventListener('click', function () {
+        copyWithFeedback($('btn-copy-issuer'), state.status.relayIssuer, 'copyUrl');
+      });
+
+      $('btn-copy-thumb').addEventListener('click', function () {
+        copyWithFeedback($('btn-copy-thumb'), state.status.cloudMintKeyThumbprint, 'copyThumb');
+      });
+
+      $('btn-copy-pem').addEventListener('click', function () {
+        copyWithFeedback($('btn-copy-pem'), state.status.cloudMintPublicKey, 'copyPem');
+      });
+
+      $('btn-toggle-pem').addEventListener('click', function () {
+        state.pemExpanded = !state.pemExpanded;
+        renderStatusSection();
+      });
+
+      $('btn-copy-cmd1').addEventListener('click', function () {
+        copyWithFeedback($('btn-copy-cmd1'), $('val-cmd1').textContent, 'copy');
+      });
+
+      $('btn-copy-cmd2').addEventListener('click', function () {
+        copyWithFeedback($('btn-copy-cmd2'), $('val-cmd2').textContent, 'copy');
+      });
+
+      $('tab-login').addEventListener('click', function () {
+        state.authMode = 'login';
+        $('auth-error').hidden = true;
+        renderConsoleSection();
+      });
+
+      $('tab-register').addEventListener('click', function () {
+        state.authMode = 'register';
+        $('auth-error').hidden = true;
+        renderConsoleSection();
+      });
+
+      $('form-auth').addEventListener('submit', async function (ev) {
+        ev.preventDefault();
+        if (state.authBusy) return;
+        var email = $('inp-email').value.trim();
+        var password = $('inp-password').value;
+        var displayName = $('inp-display-name').value.trim();
+        if (!email || !password) return;
+
+        state.authBusy = true;
+        $('auth-error').hidden = true;
+        renderConsoleSection();
+        try {
+          var route = state.authMode === 'register' ? '/api/v1/auth/register' : '/api/v1/auth/login';
+          var payload = state.authMode === 'register'
+            ? { email: email, password: password, displayName: displayName || undefined }
+            : { email: email, password: password };
+          var res = await apiRequest(route, { method: 'POST', body: payload });
+          saveSession({
+            accessToken: res.accessToken,
+            tokenType: res.tokenType,
+            expiresAt: res.expiresAt,
+            user: res.user
+          });
+          $('inp-password').value = '';
+          renderAll();
+          await refreshConsoleData();
+          if (isDeviceRoute && $('inp-device-code')) {
+            $('inp-device-code').focus();
+          }
+        } catch (err) {
+          $('auth-error').textContent = err.message;
+          $('auth-error').hidden = false;
+        } finally {
+          state.authBusy = false;
+          renderConsoleSection();
+        }
+      });
+
+      $('btn-refresh-console').addEventListener('click', function () {
+        refreshRelayStatus();
+        refreshConsoleData();
+      });
+
+      $('btn-sign-out').addEventListener('click', function () {
+        saveSession(null);
+        state.environments = [];
+        state.activities = [];
+        state.hostRequests = [];
+        showNotice('', '');
+        renderAll();
+      });
+
+      $('inp-device-code').addEventListener('input', function () {
+        var formatted = normalizeDeviceCode($('inp-device-code').value);
+        if ($('inp-device-code').value !== formatted) {
+          $('inp-device-code').value = formatted;
+        }
+      });
+
+      $('form-device-approve').addEventListener('submit', async function (ev) {
+        ev.preventDefault();
+        var code = normalizeDeviceCode($('inp-device-code').value);
+        var fb = $('device-approve-feedback');
+        if (!code) return;
+        $('btn-approve-device').disabled = true;
+        fb.hidden = true;
+        try {
+          var approved = await apiRequest('/oauth/device/approve', {
+            method: 'POST',
+            auth: true,
+            body: { user_code: code }
+          });
+          var finalCode = (approved && approved.user_code) || code;
+          fb.className = 'notice is-ok';
+          fb.textContent = t('deviceApprovedMsg', { code: finalCode });
+          fb.hidden = false;
+          state.prefillDeviceCode = '';
+          $('inp-device-code').value = '';
+          if (window.history && window.history.replaceState && window.location.search) {
+            var cleanParams = new URLSearchParams(window.location.search);
+            cleanParams.delete('user_code');
+            cleanParams.delete('code');
+            var qs = cleanParams.toString();
+            window.history.replaceState(window.history.state, '', window.location.pathname + (qs ? '?' + qs : ''));
+          }
+        } catch (err) {
+          fb.className = 'notice is-err';
+          fb.textContent = err.message;
+          fb.hidden = false;
+        } finally {
+          $('btn-approve-device').disabled = false;
+        }
+      });
+
+      // Initialize UI synchronously, warm browser DPoP key & live status immediately
+      if (state.prefillDeviceCode && $('inp-device-code')) {
+        $('inp-device-code').value = state.prefillDeviceCode;
+      }
+      renderAll();
+      refreshRelayStatus();
+      if (state.session) {
+        refreshConsoleData();
+      }
+      if (typeof crypto !== 'undefined' && crypto.subtle) {
+        loadOrCreateDpopProofKey().then(function (key) {
+          state.browserDpopKey = key;
+          renderStatusSection();
+        }).catch(function () {});
+      }
+
+      // Live 1s uptime ticker + 10s relay status poll
+      setInterval(function () {
+        renderLiveUptimeOnly();
+      }, 1000);
+
+      setInterval(function () {
+        if (document.visibilityState === 'hidden') return;
+        refreshRelayStatus();
+        if (state.session) {
+          refreshConsoleData();
+        }
+      }, 10000);
+    })();
+  </script>
+</body>
+</html>

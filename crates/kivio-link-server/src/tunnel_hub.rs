@@ -481,6 +481,15 @@ impl TunnelHub {
             .cloned()
     }
 
+    /// Returns the total count of active non-closed reverse tunnel sessions without exposing any environment IDs.
+    pub fn active_count(&self) -> usize {
+        self.sessions
+            .read()
+            .values()
+            .filter(|s| !s.is_closed())
+            .count()
+    }
+
     pub fn disconnect_environment(&self, environment_id: &str) {
         if let Some(old) = self.sessions.write().remove(environment_id) {
             old.close_all_streams();

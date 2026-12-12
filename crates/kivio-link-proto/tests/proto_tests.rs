@@ -451,3 +451,33 @@ fn all_relay_proof_types_and_dpop_security_invariants() {
     .unwrap_err();
     assert_eq!(err.code, DpopFailureCode::MalformedProof);
 }
+
+#[test]
+fn relay_status_response_serializes_expected_camel_case_fields() {
+    let relay_key = Ed25519KeyPair::generate().expect("relay key");
+    let dto = RelayStatusResponse {
+        ok: true,
+        service: "kivio-link".to_string(),
+        version: "0.1.0".to_string(),
+        started_at: "2026-12-12T06:00:00Z".to_string(),
+        uptime_seconds: 128,
+        server_time_ms: 1_765_519_328_000,
+        relay_issuer: "https://link.kivio.example/kivio-link".to_string(),
+        cloud_mint_public_key: relay_key.public_key_pem().to_string(),
+        cloud_mint_key_thumbprint: relay_key.thumbprint().to_string(),
+        active_tunnels: 3,
+    };
+    let val = serde_json::to_value(&dto).expect("serialize RelayStatusResponse");
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["service"], "kivio-link");
+    assert_eq!(val["version"], "0.1.0");
+    assert_eq!(val["startedAt"], "2026-12-12T06:00:00Z");
+    assert_eq!(val["uptimeSeconds"], 128);
+    assert_eq!(val["serverTimeMs"], 1_765_519_328_000_i64);
+    assert_eq!(val["relayIssuer"], "https://link.kivio.example/kivio-link");
+    assert_eq!(val["cloudMintPublicKey"], relay_key.public_key_pem());
+    assert_eq!(val["cloudMintKeyThumbprint"], relay_key.thumbprint());
+    assert_eq!(val["activeTunnels"], 3);
+    let roundtrip: RelayStatusResponse = serde_json::from_value(val).expect("deserialize");
+    assert_eq!(roundtrip, dto);
+}

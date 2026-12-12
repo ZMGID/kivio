@@ -15,6 +15,21 @@ pub struct HealthResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RelayStatusResponse {
+    pub ok: bool,
+    pub service: String,
+    pub version: String,
+    pub started_at: String,
+    pub uptime_seconds: u64,
+    pub server_time_ms: i64,
+    pub relay_issuer: String,
+    pub cloud_mint_public_key: String,
+    pub cloud_mint_key_thumbprint: String,
+    pub active_tunnels: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OkResponse {
     pub ok: bool,
 }

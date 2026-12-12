@@ -11,12 +11,12 @@ use kivio_link_proto::*;
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
 use crate::config::ServerConfig;
-use crate::crypto::{future_iso_secs, now_epoch_secs, now_iso};
+use crate::crypto::{future_iso_secs, now_epoch_ms, now_epoch_secs, now_iso};
 use crate::db::{
     AuthenticatedUserSession, DevicePollOutcome, HostRequestCreateOutcome, LinkDatabase,
     VerifiedEnvironmentCredential,
@@ -33,6 +33,8 @@ pub struct AppState {
     pub signer: CloudMintSigner,
     pub db: LinkDatabase,
     pub tunnel_hub: TunnelHub,
+    started_at: String,
+    started_instant: Instant,
     draining_hook_envs: Mutex<HashSet<String>>,
 }
 
@@ -43,8 +45,26 @@ impl AppState {
             signer,
             db,
             tunnel_hub: TunnelHub::new(),
+            started_at: now_iso(),
+            started_instant: Instant::now(),
             draining_hook_envs: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Builds a strictly redacted public status snapshot (zero emails, zero environment IDs, zero PII).
+    pub fn status_snapshot(&self) -> RelayStatusResponse {
+        RelayStatusResponse {
+            ok: true,
+            service: "kivio-link".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            started_at: self.started_at.clone(),
+            uptime_seconds: self.started_instant.elapsed().as_secs(),
+            server_time_ms: now_epoch_ms(),
+            relay_issuer: self.config.public_url.relay_issuer.clone(),
+            cloud_mint_public_key: self.signer.public_key_pem().to_string(),
+            cloud_mint_key_thumbprint: self.signer.keypair().thumbprint().to_string(),
+            active_tunnels: self.tunnel_hub.active_count(),
+        }
     }
 }
 
@@ -54,7 +74,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let router = if prefix.is_empty() {
         base
     } else {
-        base.nest(&prefix, core_routes(Arc::clone(&state)))
+        let trailing_root = format!("{prefix}/");
+        base.route(
+            &trailing_root,
+            get(crate::console::handle_console_page).with_state(Arc::clone(&state)),
+        )
+        .nest(&prefix, core_routes(Arc::clone(&state)))
     };
 
     let cors = CorsLayer::new()
@@ -74,7 +99,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 fn core_routes(state: Arc<AppState>) -> Router {
     Router::new()
+        // Built-in self-contained Kivio Link Status & Web Console UI
+        .route("/", get(crate::console::handle_console_page))
+        .route("/device", get(crate::console::handle_console_page))
+        .route("/device/", get(crate::console::handle_console_page))
+        .route(
+            "/oauth/device/verify",
+            get(crate::console::handle_console_page),
+        )
+        .route(
+            "/oauth/device/verify/",
+            get(crate::console::handle_console_page),
+        )
         .route("/api/v1/health", get(handle_health))
+        .route("/api/v1/status", get(handle_status))
         // Account & OAuth CLI / Device / PKCE auth
         .route("/api/v1/auth/register", post(handle_register))
         .route("/api/v1/auth/login", post(handle_login))
@@ -330,7 +368,7 @@ fn decode_json_or_form<T: serde::de::DeserializeOwned>(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Health
+// 1. Health & Redacted Public Status
 // ---------------------------------------------------------------------------
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
@@ -340,6 +378,23 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         relay_issuer: state.config.public_url.relay_issuer.clone(),
         cloud_mint_public_key: state.signer.public_key_pem().to_string(),
     })
+}
+
+async fn handle_status(State(state): State<Arc<AppState>>) -> Response {
+    let snapshot = state.status_snapshot();
+    let server_time = snapshot.server_time_ms.to_string();
+    let mut resp = Json(snapshot).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    if let Ok(hv) = header::HeaderValue::from_str(&server_time) {
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-kivio-server-time-ms"),
+            hv,
+        );
+    }
+    resp
 }
 
 // ---------------------------------------------------------------------------
