@@ -14,8 +14,17 @@ for (const [page, title, source] of [
   ['workflow-hooks', '工作流 Hooks', 'plugin-hooks.md'],
 ]) {
   const fragment = JSDOM.fragment(marked.parse(readFileSync(path.join(root, 'docs/agents', source), 'utf8')))
-  fragment.querySelector('h1').textContent = title
+  const h1 = fragment.querySelector('h1')
+  h1.textContent = title
+  const firstP = h1.nextElementSibling
+  if (firstP && firstP.tagName === 'P') firstP.classList.add('lead')
   fragment.querySelectorAll('h2').forEach((heading, index) => { heading.id = `${page}-${index + 1}` })
+  fragment.querySelectorAll('table').forEach(table => {
+    const wrap = fragment.ownerDocument.createElement('div')
+    wrap.className = 'table-wrap'
+    table.replaceWith(wrap)
+    wrap.append(table)
+  })
   const links = {
     'plugin-hooks.md': '#/workflow-hooks',
     'kivio-plugin-format.md': '#/plugins',
