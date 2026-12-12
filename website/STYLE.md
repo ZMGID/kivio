@@ -1,72 +1,33 @@
-# Kivio 官网视觉设计系统（v4.0 Flagship Design System）
+# Kivio 官网设计规范（Architectural Paper & Warm Ink）
 
-> 适用范围：Kivio 官方网站（`website/index.html`、`website/styles.css`、`website/app.js`）及官方在线文档（`website/docs/index.html`）。
-> 说明：旧版 v1 像素抖动模板（Silkscreen + Bayer dithering）已彻底退役，新页面与迭代统一遵循本 v4.0 规范。
+本目录（`website/`）承载 Kivio 官网（`https://kivio-desktop.xyz`）与官方文档站（`https://kivio-desktop.xyz/docs/index.html`）。整站采用为 Kivio 独立原创设计的**纸本建筑风（Architectural Paper & Warm Ink）**视觉语言——以开发者的真实目标流为主线，不堆砌功能清单、不使用产品界面截图、不使用廉价彩虹渐变字。
 
----
+## 1. 叙事结构：按目标展开，而非功能罗列
 
-## 1. 设计北极星
+官网围绕开发者从坐到电脑前、离开工位到切换设备的完整闭环组织为五幕：
 
-**安静而精密的工程工作台（Tactile Precision Workbench）。**
+1. **首屏 · 回到同一张安静的桌面（Hero & Live Desk）**：左侧阐明核心主张与一键下载 / `kivio up` 启动命令；右侧以纯 HTML/CSS 构建三幕可交互「实时工作台沙盘」（Ⅰ 协同改码 / Ⅱ 离座值守 / Ⅲ 跨机接力）。
+2. **01 / ORCHESTRATION · 分工与制衡**：回答「我已经有顺手的 CLI，为什么还需要 Kivio？」——自带订阅零环境污染、跨代理只读复核、独立 Git Worktree 就地审阅。
+3. **02 / RESIDENT BOTS · 常驻数字员工**：回答「关掉聊天窗口后，长期任务谁来盯？」——独立家目录（`SOUL.md` / `MEMORY.md` / `ITEMS` / `skills`）与 13 大免公网 IP 纯出站消息渠道。
+4. **03 / KIVIO LINK & CONTINUITY · 零信任跨机续接**：回答「出门在外或换台电脑怎么无缝接着干？」——可切换查看 `Kivio Link` 零信任 DPoP 隧道、`~2 ms` 局域网无感热切与 `HandoffGit` 带脏代码跨机迁移拓扑。
+5. **04 / NATIVE CRAFT & 05 / GET STARTED · 原生底色与落座下载**：收敛至纯 Rust 内核实测指标（`~33 MB` 包体、`8.8 MiB` 16 路并发内存、`0600` 本机私有金库零钥匙串弹窗）与分平台下载台账。
 
-官网与 Kivio Desktop 客户端「安静的工作台」（见根目录 `DESIGN.md`）一脉相承，面向多代理工程编排与桌面知识工作：
+## 2. 色彩与纸墨体系（双主题）
 
-- **双主题等价**：暖纸白浅色模式（Warm Paper Light）与深黑曜暗色模式（Deep Obsidian Dark），首帧内联脚本读取 `localStorage('kivio-theme')` 与系统 `prefers-color-scheme`，零闪烁切换并跨首页与文档页共享状态。
-- **双语等价**：完整 `简体中文` / `English` 实时切换，首帧读取 `localStorage('kivio-lang')` 与浏览器语言。
-- **零外部字体阻塞**：严禁加载跨境外部网页字体 CDN，全部采用原生系统无衬线、中日韩回退与等宽数字字体栈，确保中国大陆与全球网络零阻塞首屏渲染。
-- **真实产品证据**：所有窗口舞台、CLI 图标与性能基准均来自仓库真实截图、真实 SVG 资产与 Apple M4 实测数据。
+默认呈现温润护眼的**纸白（Paper Light）**主题，同时内置一键切换的**夜读（Warm Graphite Dark）**主题（通过 `localStorage['kivio-site-theme']` 在首页与文档站之间共享）：
 
----
+| 语义 Token | 纸白（Light） | 夜读（Dark） | 用途 |
+| --- | --- | --- | --- |
+| `--paper` | `#f4f1ea` | `#131311` | 页面底纸 |
+| `--sheet` / `--sheet-elev` | `#faf8f4` / `#ffffff` | `#1a1917` / `#21201d` | 建筑画幅、交互沙盘台面 |
+| `--well` | `#eae5db` | `#252420` | 代码槽、命令条与内嵌标签底色 |
+| `--ink` / `--ink-2` / `--ink-3` | `#171614` / `#4e4b45` / `#807c73` | `#ece9e1` / `#aba69c` / `#78746b` | 主墨、正文与辅助刻度 |
+| `--rule` / `--rule-strong` | `rgba(23,22,20,0.11/0.22)` | `rgba(236,233,225,0.09/0.20)` | `1px` 建筑网线与十字准星交点 |
+| `--vermilion` | `#c84628` | `#e05d3d` | 朱砂信号色（章节编号、焦点框、删除 Diff） |
+| `--moss` | `#1f6e4a` | `#3ca675` | 苔绿状态色（在线指示灯、验证通过、新增 Diff） |
 
-## 2. 语义色板
+## 3. 版式与工程约束
 
-### 2.1 Light Mode（`[data-theme="light"]`）
-
-| Token | 值 | 用途 |
-| --- | --- | --- |
-| `--bg` | `#fbfaf8` | 页面暖纸白主背景 |
-| `--bg-elevated` | `#ffffff` | 抬升卡片、macOS 窗口主体、控件底色 |
-| `--bg-subtle` | `#f4f3ef` | 次级面板、代码底、分段轨道 |
-| `--ink` | `#141416` | 主标题与核心正文 |
-| `--ink-secondary` | `#4f5159` | 说明段落与导航次级文字 |
-| `--ink-tertiary` | `#828590` | 元信息、快捷键标注、辅助说明 |
-| `--border` / `--border-strong` | `rgba(20,20,22,0.09)` / `0.16` | 1px 建筑感细边框与卡片描边 |
-| `--accent` | `#2f6ff0` | 钴蓝主强调色（主按钮、激活 Tab、架构标识） |
-| `--emerald` | `#0e9463` | 实测领先倍率、在线连接状态点与成功校验标记 |
-
-### 2.2 Dark Mode（`[data-theme="dark"]`）
-
-| Token | 值 | 用途 |
-| --- | --- | --- |
-| `--bg` | `#0a0b0e` | 黑曜石深色主画布 |
-| `--bg-elevated` | `#12141a` | 抬升卡片与窗口容器 |
-| `--bg-subtle` | `#161922` | 次级面板与代码块表面 |
-| `--ink` | `#f2f3f7` | 主标题与核心正文 |
-| `--ink-secondary` | `#a1a6b5` | 次级说明文字 |
-| `--ink-tertiary` | `#6c7182` | 弱化元信息 |
-| `--border` / `--border-strong` | `rgba(255,255,255,0.085)` / `0.16` | 暗色 1px 细描边 |
-| `--accent` | `#5c8df7` | 暗色高可读钴蓝强调色 |
-| `--emerald` | `#34d399` | 暗色在线状态与基准领先徽章 |
-
-单色深色图标（`logo-mark.png`、`opencode.svg`、`grok.svg`、`hermes.svg`）通过 `.icon-invert` 在暗色模式下自动反色，保留多色品牌图标原色。
-
----
-
-## 3. 字体与数字排版
-
-```css
---font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
---font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Cascadia Mono", monospace;
-```
-
-- 所有基准数值、版本号、延迟/内存指标与编号统一开启 `font-variant-numeric: tabular-nums`。
-- 英文大标题紧字距（`-0.035em`），中文大标题适度收紧（`-0.02em`）并放宽行高至 `1.18`。
-
----
-
-## 4. 文件组织与核心交互模块
-
-- `website/index.html`：语义化页面骨架、零闪烁主题/语言引导脚本、SEO/OG 元信息。
-- `website/styles.css`：双主题 Token、64px 建筑网格背景、macOS 窗口框架、响应式断点（`1080px` / `720px`）与 `prefers-reduced-motion` 无障碍降级。
-- `website/app.js`：中英双语字典、访客操作系统自动识别下载按钮、5-Tab 产品实机舞台、11-Agent CLI 探测与 `Kivio-server` 跨代理委派模拟器、`kivio-agent-sdk` 四维实测基准切换器、Bot 家目录检视器、Kivio Link 三态零信任拓扑切换器、一键复制命令胶囊与 QQ 群二维码弹窗。
-- `website/docs/index.html`：共享同一套双主题 Token 与顶部导航规范，插件相关章节由 `node scripts/sync-plugin-docs.mjs` 从 `docs/agents/*.md` 自动同步。
+- **零产品截图**：所有工作流演示均采用高精度排版的原生 DOM 交互示意图与架构拓扑，缩放至任意 DPI 均保持锐利，且中英双语（`localStorage['kivio-lang']`）实时联动。
+- **零外部字体与零构建运行时依赖**：纯系统原生无衬线 + 等宽字体栈，首屏零第三方请求阻塞。
+- **生成文档同步契约**：修改插件或工作流 Hook 规范后，运行 `node scripts/sync-plugin-docs.mjs` 同步更新 `website/docs/index.html` 中的对应 `<article data-page="...">` 节点与 `schemas/kivio-plugin.v1.schema.json`。

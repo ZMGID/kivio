@@ -54,4 +54,4 @@ KIVIO_DEPLOY_KEY=/path/to/ssh_private_key \
 | `KIVIO_DEPLOY_KEY` | 空（走默认 SSH Agent / 配置） | 指定私钥文件路径（自动附加 `-o IdentitiesOnly=yes`） |
 | `KIVIO_DEPLOY_DEST` | `/var/www/kivio-desktop` | 服务器上的 Caddy 静态站点根目录 |
 
-> 注意：`deploy.sh` 采用 `tar` 增量覆盖上传并确保 `a+rX` 读取权限，**不会删除**服务器上已移除的历史文件；如需严格镜像清理，可使用 `rsync --delete` 并在服务器端确认 `caddy` 读取权限。
+> 注意：`deploy.sh` 在解压前会先清理目标目录（`find "$DEST" -mindepth 1 -delete`），确保已退役的旧静态资源不会残留在服务器上，并自动设置 `a+rX` 读取权限供 Caddy 直接提供服务。
