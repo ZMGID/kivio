@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  buildKivioLinkOAuthStartUrl,
+  kivioLinkCloudApi,
+  KivioLinkHttpError,
+} from '../api/environmentContracts'
+import {
   createMemoryCredentialVault,
   EnvironmentAuthorizationService,
   OAUTH_DPOP_RENEWAL_GRANT,
   OAUTH_TOKEN_EXCHANGE_GRANT,
 } from './authorization'
+import { EnvironmentRegistry } from './registry'
 import { getServerClockOffset, resetServerClocksForTest } from './clock'
 import {
   computeDpopJwkThumbprint,
@@ -239,5 +245,142 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
     } satisfies Partial<ConnectionBlockedError>)
 
     expect(getServerClockOffset('env-linux')).toBe(420_000)
+  })
+
+  it('handles OAuth Device Flow status, startDeviceAuth, pollDeviceToken, and registry.setCloudSession', async () => {
+    expect(
+      buildKivioLinkOAuthStartUrl({
+        relayUrl: 'https://api.eastforceglobal.com/kivio-link/',
+        provider: 'google',
+        userCode: 'ABCD-1234',
+      }),
+    ).toBe(
+      'https://api.eastforceglobal.com/kivio-link/api/v1/auth/google/start?user_code=ABCD-1234',
+    )
+
+    let pollStep = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.endsWith('/api/v1/status')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            passwordAuthEnabled: false,
+            oauthProviders: [
+              { id: 'google', enabled: true },
+              { id: 'github', enabled: false },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/oauth/device')) {
+        return new Response(
+          JSON.stringify({
+            device_code: 'dc-unit-1',
+            user_code: 'ZXCV-9876',
+            verification_uri: 'https://api.eastforceglobal.com/kivio-link/device',
+            verification_uri_complete:
+              'https://api.eastforceglobal.com/kivio-link/device?user_code=ZXCV-9876',
+            expires_in: 600,
+            interval: 4,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/oauth/token')) {
+        pollStep += 1
+        if (pollStep === 1) {
+          return new Response(
+            JSON.stringify({
+              code: 'authorization_pending',
+              error: 'authorization_pending',
+              message: 'Waiting for user approval.',
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (pollStep === 2) {
+          return new Response(
+            JSON.stringify({
+              access_token: 'oauth-session-tok-1',
+              token_type: 'Bearer',
+              expires_in: 3600,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            code: 'expired_token',
+            error: 'expired_token',
+            message: 'Device code expired.',
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/v1/environments')) {
+        return new Response(
+          JSON.stringify([
+            {
+              environmentId: 'env-oauth-adopted',
+              label: 'OAuth Adopted Host',
+              status: 'online',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`)
+    })
+
+    const status = await kivioLinkCloudApi.status('https://api.eastforceglobal.com/kivio-link')
+    expect(status.passwordAuthEnabled).toBe(false)
+    expect(status.oauthProviders).toEqual([
+      { id: 'google', enabled: true },
+      { id: 'github', enabled: false },
+    ])
+
+    const deviceGrant = await kivioLinkCloudApi.startDeviceAuth({
+      relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+    })
+    expect(deviceGrant.deviceCode).toBe('dc-unit-1')
+    expect(deviceGrant.userCode).toBe('ZXCV-9876')
+
+    const firstPoll = await kivioLinkCloudApi.pollDeviceToken({
+      relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+      deviceCode: deviceGrant.deviceCode,
+    })
+    expect(firstPoll).toEqual({ status: 'pending' })
+
+    const secondPoll = await kivioLinkCloudApi.pollDeviceToken({
+      relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+      deviceCode: deviceGrant.deviceCode,
+    })
+    expect(secondPoll).toMatchObject({
+      status: 'approved',
+      accessToken: 'oauth-session-tok-1',
+      expiresIn: 3600,
+    })
+
+    await expect(
+      kivioLinkCloudApi.pollDeviceToken({
+        relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+        deviceCode: deviceGrant.deviceCode,
+      }),
+    ).rejects.toBeInstanceOf(KivioLinkHttpError)
+
+    const registry = new EnvironmentRegistry({ vault: createMemoryCredentialVault() })
+    await registry.setCloudSession({
+      user: { id: 'u-oauth-1', email: 'oauth@eastforce.io', displayName: 'OAuth User' },
+      accessToken: 'oauth-session-tok-1',
+      relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+      expiresAt: Date.now() + 3_600_000,
+    })
+    expect(registry.getCloudAccessToken()).toBe('oauth-session-tok-1')
+    expect(
+      registry.getSnapshot().entries.some((e) => e.target.environmentId === 'env-oauth-adopted'),
+    ).toBe(true)
+    registry.dispose()
   })
 })

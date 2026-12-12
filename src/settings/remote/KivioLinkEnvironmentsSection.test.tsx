@@ -6,6 +6,7 @@ import {
   kivioLinkCloudApi,
   normalizeKivioLinkHostSnapshot,
 } from '../../api/environmentContracts'
+import { api } from '../../api/tauri'
 import {
   getSharedEnvironmentRegistry,
   resetSharedEnvironmentRegistryForTest,
@@ -16,6 +17,7 @@ import { KivioLinkEnvironmentsSection } from './KivioLinkEnvironmentsSection'
 
 describe('KivioLinkEnvironmentsSection UI', () => {
   beforeEach(() => {
+    localStorage.clear()
     resetSharedEnvironmentRegistryForTest()
   })
 
@@ -23,13 +25,47 @@ describe('KivioLinkEnvironmentsSection UI', () => {
     cleanup()
     vi.restoreAllMocks()
     resetSharedEnvironmentRegistryForTest()
+    localStorage.clear()
   })
 
-  it('signs into Kivio Link, auto-adopts account environments, and supports 1-click Pair directly & route controls', async () => {
-    vi.spyOn(kivioLinkCloudApi, 'login').mockResolvedValue({
-      user: { id: 'u-1', email: 'dev@eastforce.io', displayName: 'Dev' },
-      accessToken: 'cloud-tok-123',
-      expiresAt: Date.now() + 86_400_000,
+  it('signs into Kivio Link via Google OAuth Device Flow, auto-adopts account environments, and supports 1-click Pair directly & route controls', async () => {
+    vi.spyOn(kivioLinkCloudApi, 'status').mockResolvedValue({
+      ok: true,
+      passwordAuthEnabled: false,
+      oauthProviders: [
+        { id: 'google', enabled: true },
+        { id: 'github', enabled: true },
+      ],
+    })
+    const startDeviceSpy = vi.spyOn(kivioLinkCloudApi, 'startDeviceAuth').mockResolvedValue({
+      deviceCode: 'dc-live-1',
+      userCode: 'K7M9-P4Q2',
+      verificationUri: 'https://api.eastforceglobal.com/kivio-link/device',
+      verificationUriComplete:
+        'https://api.eastforceglobal.com/kivio-link/device?user_code=K7M9-P4Q2',
+      expiresIn: 600,
+      interval: 0,
+    })
+
+    let pollCount = 0
+    let allowApproval = false
+    const pollSpy = vi.spyOn(kivioLinkCloudApi, 'pollDeviceToken').mockImplementation(async () => {
+      pollCount += 1
+      if (!allowApproval || pollCount < 2) {
+        return { status: 'pending' }
+      }
+      return {
+        status: 'approved',
+        accessToken: 'cloud-tok-123',
+        tokenType: 'Bearer',
+        expiresIn: 86_400,
+      }
+    })
+    const meSpy = vi.spyOn(kivioLinkCloudApi, 'me').mockResolvedValue({
+      id: 'u-1',
+      email: 'dev@eastforce.io',
+      displayName: 'Dev',
+      emailVerified: true,
     })
     vi.spyOn(kivioLinkCloudApi, 'listEnvironments').mockResolvedValue([
       {
@@ -49,7 +85,15 @@ describe('KivioLinkEnvironmentsSection UI', () => {
     ])
     vi.spyOn(kivioLinkCloudApi, 'listHostRequests').mockResolvedValue([])
 
+    const openWindowSpy = vi.spyOn(window, 'open').mockImplementation(() => null)
+    const writeTextMock = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    })
+
     const registry = getSharedEnvironmentRegistry()
+    const setSessionSpy = vi.spyOn(registry, 'setCloudSession')
     const pairDirectlySpy = vi
       .spyOn(registry, 'pairLearnedRouteDirectly')
       .mockResolvedValue({
@@ -64,21 +108,58 @@ describe('KivioLinkEnvironmentsSection UI', () => {
 
     render(<KivioLinkEnvironmentsSection lang="en" />)
 
-    const emailInputs = screen.getAllByPlaceholderText(/email/i)
-    const passwordInputs = screen.getAllByPlaceholderText(/password/i)
-    fireEvent.change(emailInputs[0]!, { target: { value: 'dev@eastforce.io' } })
-    fireEvent.change(passwordInputs[0]!, { target: { value: 'correct-horse-battery' } })
+    // Email & password inputs are completely gone
+    expect(screen.queryByPlaceholderText(/email/i)).toBeNull()
+    expect(screen.queryByPlaceholderText(/password/i)).toBeNull()
 
-    const signInBtn = screen.getByRole('button', { name: /sign in to kivio link/i })
-    fireEvent.click(signInBtn)
+    const googleBtn = screen.getByRole('button', { name: /continue with google/i })
+    expect(screen.getByRole('button', { name: /continue with github/i })).toBeTruthy()
+    fireEvent.click(googleBtn)
+
+    const expectedGoogleUrl =
+      'https://api.eastforceglobal.com/kivio-link/api/v1/auth/google/start?user_code=K7M9-P4Q2'
 
     await waitFor(() => {
-      expect(kivioLinkCloudApi.login).toHaveBeenCalledTimes(1)
+      expect(startDeviceSpy).toHaveBeenCalledWith({
+        relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+        clientId: 'kivio-desktop',
+        scope: 'environments:all',
+      })
+      expect(openWindowSpy).toHaveBeenCalledWith(
+        expectedGoogleUrl,
+        '_blank',
+        'noopener,noreferrer',
+      )
+      expect(screen.getByText('K7M9-P4Q2')).toBeTruthy()
+    })
+
+    // Test Reopen browser & Copy link buttons while authorization is pending
+    fireEvent.click(screen.getByRole('button', { name: /reopen browser/i }))
+    expect(openWindowSpy).toHaveBeenCalledTimes(2)
+
+    fireEvent.click(screen.getByRole('button', { name: /copy link/i }))
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledWith(expectedGoogleUrl)
+    })
+
+    allowApproval = true
+
+    await waitFor(() => {
+      expect(pollSpy).toHaveBeenCalled()
+      expect(meSpy).toHaveBeenCalledWith(
+        {
+          relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+          accessToken: 'cloud-tok-123',
+        },
+        expect.any(AbortSignal),
+      )
+      expect(setSessionSpy).toHaveBeenCalledTimes(1)
       expect(screen.getByText('Cloud Linux Rig')).toBeTruthy()
     })
 
     // Add a learned relay route to verify the "Pair directly" action renders and fires
-    const entriesMap = (registry as unknown as { entries: Map<string, ConnectionCatalogEntry> }).entries
+    const entriesMap = (registry as unknown as { entries: Map<string, ConnectionCatalogEntry> })
+      .entries
     const existing = entriesMap.get('env-cloud-rig')!
     entriesMap.set('env-cloud-rig', {
       ...existing,
@@ -129,6 +210,59 @@ describe('KivioLinkEnvironmentsSection UI', () => {
     })
   })
 
+  it('reflects provider availability from GET /api/v1/status and uses api.openExternal + Cancel on Desktop', async () => {
+    const winRecord = window as unknown as Record<string, unknown>
+    winRecord.__TAURI_INTERNALS__ = {}
+    try {
+      vi.spyOn(hostKivioLinkApi, 'snapshot').mockRejectedValue(new Error('not started'))
+      vi.spyOn(hostKivioLinkApi, 'subscribeChanged').mockResolvedValue(() => {})
+      vi.spyOn(desktopPreviewTunnelApi, 'list').mockResolvedValue([])
+      vi.spyOn(kivioLinkCloudApi, 'status').mockResolvedValue({
+        ok: true,
+        oauthProviders: [
+          { id: 'google', enabled: false },
+          { id: 'github', enabled: true },
+        ],
+      })
+      vi.spyOn(kivioLinkCloudApi, 'startDeviceAuth').mockResolvedValue({
+        deviceCode: 'dc-gh-9',
+        userCode: 'GH22-XY88',
+        verificationUri: 'https://api.eastforceglobal.com/kivio-link/device',
+        verificationUriComplete:
+          'https://api.eastforceglobal.com/kivio-link/device?user_code=GH22-XY88',
+        expiresIn: 600,
+        interval: 4,
+      })
+      vi.spyOn(kivioLinkCloudApi, 'pollDeviceToken').mockResolvedValue({ status: 'pending' })
+      const openExternalSpy = vi.spyOn(api, 'openExternal').mockResolvedValue(undefined)
+
+      render(<KivioLinkEnvironmentsSection lang="zh" />)
+
+      const googleBtn = screen.getByRole('button', { name: '使用 Google 登录' }) as HTMLButtonElement
+      const githubBtn = screen.getByRole('button', { name: '使用 GitHub 登录' }) as HTMLButtonElement
+
+      await waitFor(() => {
+        expect(googleBtn.disabled).toBe(true)
+        expect(githubBtn.disabled).toBe(false)
+        expect(screen.getByText(/暂未启用 Google 登录/)).toBeTruthy()
+      })
+
+      fireEvent.click(githubBtn)
+
+      await waitFor(() => {
+        expect(openExternalSpy).toHaveBeenCalledWith(
+          'https://api.eastforceglobal.com/kivio-link/api/v1/auth/github/start?user_code=GH22-XY88',
+        )
+        expect(screen.getByText('GH22-XY88')).toBeTruthy()
+      })
+
+      fireEvent.click(screen.getByRole('button', { name: '取消' }))
+      expect(screen.queryByText('GH22-XY88')).toBeNull()
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+    }
+  })
+
   it('renders flat Rust KivioLinkHostSnapshot on Desktop and passes previewWsUrl + dpopToken when opening a preview tunnel', async () => {
     const winRecord = window as unknown as Record<string, unknown>
     winRecord.__TAURI_INTERNALS__ = {}
@@ -147,6 +281,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
         ],
         approvedDevices: [],
       })
+      vi.spyOn(kivioLinkCloudApi, 'status').mockResolvedValue({ ok: true })
       vi.spyOn(hostKivioLinkApi, 'snapshot').mockResolvedValue(flatSnap)
       vi.spyOn(hostKivioLinkApi, 'subscribeChanged').mockResolvedValue(() => {})
       const approveSpy = vi.spyOn(hostKivioLinkApi, 'approveDevice').mockResolvedValue({

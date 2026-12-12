@@ -98,9 +98,49 @@ export interface KivioLinkCloudUser {
   userId?: string
   email: string
   displayName?: string | null
+  avatarUrl?: string | null
+  authProvider?: string | null
   emailVerified?: boolean
   createdAt?: string | number
 }
+
+export type KivioLinkOAuthProviderId = 'google' | 'github'
+
+export interface KivioLinkOAuthProviderStatus {
+  id: KivioLinkOAuthProviderId
+  enabled: boolean
+}
+
+export interface KivioLinkRelayStatus {
+  ok: boolean
+  version?: string
+  relayIssuer?: string
+  passwordAuthEnabled?: boolean
+  oauthProviders?: KivioLinkOAuthProviderStatus[]
+}
+
+export interface KivioLinkDeviceAuthorization {
+  deviceCode: string
+  userCode: string
+  verificationUri: string
+  verificationUriComplete: string
+  expiresIn: number
+  interval: number
+}
+
+export type KivioLinkDeviceTokenPollResult =
+  | {
+      status: 'pending'
+      slowDown?: boolean
+    }
+  | {
+      status: 'approved'
+      accessToken: string
+      tokenType: string
+      expiresIn: number
+      refreshToken?: string
+      scope?: string
+    }
 
 export interface KivioLinkAuthResult {
   user: KivioLinkCloudUser
@@ -381,12 +421,27 @@ function normalizeCloudUser(raw: unknown): KivioLinkCloudUser {
     userId: typeof record.userId === 'string' ? record.userId : id,
     email: typeof record.email === 'string' ? record.email : '',
     displayName: typeof record.displayName === 'string' ? record.displayName : null,
+    ...(typeof record.avatarUrl === 'string' || record.avatarUrl === null
+      ? { avatarUrl: record.avatarUrl }
+      : {}),
+    ...(typeof record.authProvider === 'string' || record.authProvider === null
+      ? { authProvider: record.authProvider }
+      : {}),
     emailVerified: typeof record.emailVerified === 'boolean' ? record.emailVerified : undefined,
     createdAt:
       typeof record.createdAt === 'string' || typeof record.createdAt === 'number'
         ? record.createdAt
         : undefined,
   }
+}
+
+export function buildKivioLinkOAuthStartUrl(input: {
+  relayUrl?: string
+  provider: KivioLinkOAuthProviderId
+  userCode: string
+}): string {
+  const base = (input.relayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL).trim().replace(/\/+$/, '')
+  return `${base}/api/v1/auth/${input.provider}/start?user_code=${encodeURIComponent(input.userCode.trim())}`
 }
 
 function normalizeHostRequest(raw: unknown): KivioLinkHostRequest {
@@ -458,6 +513,168 @@ export const kivioLinkCloudApi = {
       version: string
       relayIssuer: string
       cloudMintPublicKey: string
+    }
+  },
+
+  async status(
+    relayUrl = DEFAULT_KIVIO_LINK_PUBLIC_URL,
+    signal?: AbortSignal,
+  ): Promise<KivioLinkRelayStatus> {
+    const res = await fetch(joinUrlPath(relayUrl, '/api/v1/status'), {
+      cache: 'no-store',
+      signal,
+    })
+    const raw = await parseKivioLinkResponse(res)
+    const record = isRecord(raw) ? raw : {}
+    const oauthProviders: KivioLinkOAuthProviderStatus[] | undefined = Array.isArray(
+      record.oauthProviders,
+    )
+      ? record.oauthProviders
+          .filter(isRecord)
+          .filter(
+            (item): item is Record<string, unknown> & { id: KivioLinkOAuthProviderId } =>
+              (item.id === 'google' || item.id === 'github') && typeof item.enabled === 'boolean',
+          )
+          .map((item) => ({
+            id: item.id,
+            enabled: Boolean(item.enabled),
+          }))
+      : undefined
+    return {
+      ok: typeof record.ok === 'boolean' ? record.ok : true,
+      ...(typeof record.version === 'string' ? { version: record.version } : {}),
+      ...(typeof record.relayIssuer === 'string' ? { relayIssuer: record.relayIssuer } : {}),
+      ...(typeof record.passwordAuthEnabled === 'boolean'
+        ? { passwordAuthEnabled: record.passwordAuthEnabled }
+        : {}),
+      ...(oauthProviders !== undefined ? { oauthProviders } : {}),
+    }
+  },
+
+  buildOAuthStartUrl: buildKivioLinkOAuthStartUrl,
+
+  async startDeviceAuth(
+    input?: { relayUrl?: string; clientId?: string; scope?: string },
+    signal?: AbortSignal,
+  ): Promise<KivioLinkDeviceAuthorization> {
+    const base = input?.relayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL
+    const res = await fetch(joinUrlPath(base, '/oauth/device'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_id: input?.clientId ?? 'kivio-desktop',
+        scope: input?.scope ?? 'environments:all',
+      }),
+      signal,
+    })
+    const raw = await parseKivioLinkResponse(res)
+    const record = isRecord(raw) ? raw : {}
+    const deviceCode =
+      typeof record.device_code === 'string'
+        ? record.device_code
+        : typeof record.deviceCode === 'string'
+          ? record.deviceCode
+          : ''
+    const userCode =
+      typeof record.user_code === 'string'
+        ? record.user_code
+        : typeof record.userCode === 'string'
+          ? record.userCode
+          : ''
+    const baseTrimmed = base.trim().replace(/\/+$/, '')
+    const verificationUri =
+      typeof record.verification_uri === 'string'
+        ? record.verification_uri
+        : typeof record.verificationUri === 'string'
+          ? record.verificationUri
+          : `${baseTrimmed}/device`
+    const verificationUriComplete =
+      typeof record.verification_uri_complete === 'string'
+        ? record.verification_uri_complete
+        : typeof record.verificationUriComplete === 'string'
+          ? record.verificationUriComplete
+          : `${verificationUri}?user_code=${encodeURIComponent(userCode)}`
+    const expiresIn =
+      typeof record.expires_in === 'number'
+        ? record.expires_in
+        : typeof record.expiresIn === 'number'
+          ? record.expiresIn
+          : 600
+    const interval =
+      typeof record.interval === 'number' && Number.isFinite(record.interval)
+        ? record.interval
+        : 4
+    return {
+      deviceCode,
+      userCode,
+      verificationUri,
+      verificationUriComplete,
+      expiresIn,
+      interval,
+    }
+  },
+
+  async pollDeviceToken(
+    input: { relayUrl?: string; deviceCode: string },
+    signal?: AbortSignal,
+  ): Promise<KivioLinkDeviceTokenPollResult> {
+    const base = input.relayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL
+    const res = await fetch(joinUrlPath(base, '/oauth/token'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        device_code: input.deviceCode,
+      }),
+      signal,
+    })
+    try {
+      const raw = await parseKivioLinkResponse(res)
+      const record = isRecord(raw) ? raw : {}
+      const accessToken =
+        typeof record.access_token === 'string'
+          ? record.access_token
+          : typeof record.accessToken === 'string'
+            ? record.accessToken
+            : ''
+      const tokenType =
+        typeof record.token_type === 'string'
+          ? record.token_type
+          : typeof record.tokenType === 'string'
+            ? record.tokenType
+            : 'Bearer'
+      const expiresIn =
+        typeof record.expires_in === 'number'
+          ? record.expires_in
+          : typeof record.expiresIn === 'number'
+            ? record.expiresIn
+            : 3600
+      const refreshToken =
+        typeof record.refresh_token === 'string'
+          ? record.refresh_token
+          : typeof record.refreshToken === 'string'
+            ? record.refreshToken
+            : undefined
+      const scope = typeof record.scope === 'string' ? record.scope : undefined
+      return {
+        status: 'approved',
+        accessToken,
+        tokenType,
+        expiresIn,
+        ...(refreshToken ? { refreshToken } : {}),
+        ...(scope ? { scope } : {}),
+      }
+    } catch (err) {
+      if (err instanceof KivioLinkHttpError && err.status === 400) {
+        const oauthCode = err.code ?? err.reason
+        if (oauthCode === 'authorization_pending') {
+          return { status: 'pending' }
+        }
+        if (oauthCode === 'slow_down') {
+          return { status: 'pending', slowDown: true }
+        }
+      }
+      throw err
     }
   },
 

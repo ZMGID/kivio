@@ -867,6 +867,26 @@ export class EnvironmentRegistry {
 
   // ---- Kivio Link Cloud Account & Auto-Adoption ----
 
+  async setCloudSession(input: {
+    readonly user: KivioLinkCloudUser
+    readonly accessToken: string
+    readonly relayUrl?: string
+    readonly expiresAt?: string | number | null
+  }): Promise<KivioLinkCloudUser> {
+    const relayUrl = (input.relayUrl || DEFAULT_KIVIO_LINK_PUBLIC_URL).trim()
+    this.cloudSession = {
+      user: input.user,
+      accessToken: input.accessToken,
+      relayUrl,
+      expiresAt: input.expiresAt ?? null,
+    }
+    await clientPrivateStoreWrite('cloud_session', JSON.stringify(this.cloudSession))
+    this.broadcastWakeup('credentials-changed')
+    await this.refreshCloudEnvironments()
+    this.notify()
+    return input.user
+  }
+
   async signInKivioLink(input: {
     readonly email: string
     readonly password: string
@@ -888,17 +908,12 @@ export class EnvironmentRegistry {
           password: input.password,
         })
 
-    this.cloudSession = {
+    return this.setCloudSession({
       user: authRes.user,
       accessToken: authRes.accessToken,
       relayUrl,
       expiresAt: authRes.expiresAt,
-    }
-    await clientPrivateStoreWrite('cloud_session', JSON.stringify(this.cloudSession))
-    this.broadcastWakeup('credentials-changed')
-    await this.refreshCloudEnvironments()
-    this.notify()
-    return authRes.user
+    })
   }
 
   async signOutKivioLink(): Promise<void> {
