@@ -64,6 +64,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .expose_headers([
             header::HeaderName::from_static("x-kivio-server-time-ms"),
             header::HeaderName::from_static("x-kivio-link-expires-at"),
+            header::HeaderName::from_static("x-kivio-command-sequence"),
+            header::HeaderName::from_static("x-kivio-command-deduplicated"),
+            header::HeaderName::from_static("x-kivio-tunnel-port-refused"),
         ]);
 
     router.layer(cors)

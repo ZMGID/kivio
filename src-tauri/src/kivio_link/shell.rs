@@ -295,7 +295,11 @@ pub struct ShellSnapshot {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(tag = "mode", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "mode",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub enum PlannedShellResume {
     Events {
         sequence: u64,
@@ -493,7 +497,11 @@ pub fn build_trimmed_shell_snapshot(
     let mut global_oldest_kept_ts = i64::MAX;
 
     for (gkey, mut group_rows) in settled_by_group {
-        group_rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        group_rows.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let keep_slice = group_rows.len().min(NEWEST_SETTLED_PER_GROUP);
         for item in &group_rows[..keep_slice] {
             kept_settled_ids.insert(item.id.clone());
@@ -564,8 +572,8 @@ impl ShellStateStore {
         let dir = kivio_link_dir(app_data_dir);
         ensure_private_dir(&dir)?;
         let db_path = dir.join(SHELL_DB_FILE);
-        let conn = Connection::open(&db_path)
-            .map_err(|e| format!("open shell_state.sqlite: {e}"))?;
+        let conn =
+            Connection::open(&db_path).map_err(|e| format!("open shell_state.sqlite: {e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -789,7 +797,10 @@ impl ShellStateStore {
                     )
                     .map_err(|e| format!("prepare shell replay events: {e}"))?;
                 let rows = stmt
-                    .query_map(params![after_sequence as i64, head as i64], decode_event_row)
+                    .query_map(
+                        params![after_sequence as i64, head as i64],
+                        decode_event_row,
+                    )
                     .map_err(|e| format!("read shell replay events: {e}"))?;
                 let mut items = Vec::new();
                 for r in rows {
@@ -869,10 +880,21 @@ impl ShellStateStore {
 
         let mut emitted_event = None;
         let result_sequence = if emit_shell_event && status == CommandReceiptStatus::Accepted {
-            let payload = json!({
-                "commandType": command_type,
-                "aggregateId": aggregate_id,
-            });
+            let is_delete = command_type.contains("delete") || command_type.contains("remove");
+            let payload = if is_delete {
+                json!({
+                    "id": aggregate_id,
+                    "commandType": command_type,
+                    "aggregateId": aggregate_id,
+                    "deleted": true,
+                })
+            } else {
+                json!({
+                    "id": aggregate_id,
+                    "commandType": command_type,
+                    "aggregateId": aggregate_id,
+                })
+            };
             let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
             let payload_bytes = payload_json.len();
             tx.execute(
@@ -1049,7 +1071,9 @@ mod tests {
             } => {
                 assert_eq!(through_sequence, store.latest_sequence());
                 assert_eq!(changes.len(), 20);
-                assert!(changes.iter().any(|c| c.acknowledged_sequence > cursor_before_burst));
+                assert!(changes
+                    .iter()
+                    .any(|c| c.acknowledged_sequence > cursor_before_burst));
             }
             other => panic!("expected Tier 2 Changes, got {other:?}"),
         }
@@ -1193,7 +1217,8 @@ mod tests {
             extra: None,
         });
 
-        let snap = build_trimmed_shell_snapshot(42, vec![], vec![], vec![], rows.clone(), true, true);
+        let snap =
+            build_trimmed_shell_snapshot(42, vec![], vec![], vec![], rows.clone(), true, true);
         let kept_ids: HashSet<String> = snap.threads.iter().map(|t| t.id.clone()).collect();
         assert!(kept_ids.contains("old_pinned"));
         assert!(kept_ids.contains("settled_30"));

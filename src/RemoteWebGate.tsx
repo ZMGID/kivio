@@ -1,21 +1,22 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Cloud, KeyRound, LogOut } from 'lucide-react'
 import {
   checkRemoteSession,
   installRemoteTauriBridge,
-  loginRemote,
   logoutRemote,
   RemoteHttpError,
   type RemoteConnectionStatus,
 } from './api/remoteBridge'
 import { Button, IconButton } from './components/Button'
 import {
+  ConnectionBlockedError,
   ConnectionDiagnosisPanel,
   consumeWindowPairingFragment,
+  createRegistrySessionSource,
   getSharedEnvironmentRegistry,
+  isConnectionAttemptError,
   presentConnectionDiagnosis,
   useEnvironmentRuntimeSnapshot,
-  type PreparedConnection,
 } from './environment-runtime/public/index'
 import { Input } from './settings/public/controls'
 
@@ -82,6 +83,16 @@ const labels = {
 
 type Stage = 'verify' | 'sign-in' | 'pick-env' | 'loading' | 'ready' | 'failed' | 'ended'
 
+function describePairingError(cause: unknown, t: (typeof labels)['en']): string {
+  if (cause instanceof RemoteHttpError) {
+    return cause.status === 401 ? t.denied : cause.status === 429 ? t.limited : t.unavailable
+  }
+  if (isConnectionAttemptError(cause) && cause instanceof ConnectionBlockedError) {
+    return cause.reason === 'authentication' || cause.httpStatus === 401 ? t.denied : cause.detail
+  }
+  return t.unavailable
+}
+
 export function RemoteWebGate({
   onAuthenticated,
   children,
@@ -108,10 +119,14 @@ export function RemoteWebGate({
   const [device, setDevice] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [preparedTarget, setPreparedTarget] = useState<PreparedConnection | null>(null)
+  const [useRegistryTransport, setUseRegistryTransport] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const lifecycle = useRef<AbortController>()
+  const sessionSource = useMemo(
+    () => (useRegistryTransport ? createRegistrySessionSource(registry) : undefined),
+    [registry, useRegistryTransport],
+  )
 
   useEffect(() => {
     const lifetime = new AbortController()
@@ -119,38 +134,35 @@ export function RemoteWebGate({
     const signal = lifetime.signal
     void (async () => {
       try {
-        const crossOriginHost =
-          pairedFragment?.hostUrl && pairedFragment.hostUrl !== window.location.origin
-            ? pairedFragment.hostUrl
-            : null
-        if (crossOriginHost && pairedFragment?.secret) {
+        await registry.start()
+        if (signal.aborted) return
+
+        if (pairedFragment?.secret) {
+          const targetHost = pairedFragment.hostUrl || window.location.origin
           const entry = await registry.pairDirectEnvironment({
-            httpBaseUrl: crossOriginHost,
+            httpBaseUrl: targetHost,
             pairingCode: pairedFragment.secret,
           })
           if (signal.aborted) return
-          const sup = registry.getSupervisor(entry.target.environmentId)
-          const prep = sup?.getPrepared() ?? null
-          setPreparedTarget(prep)
+          registry.setActiveEnvironment(entry.target.environmentId)
+          setUseRegistryTransport(true)
+          setStage('loading')
+          return
+        }
+
+        if (registry.getSnapshot().entries.length > 0) {
+          setUseRegistryTransport(true)
           setStage('loading')
           return
         }
 
         const valid = await checkRemoteSession(signal)
         if (signal.aborted) return
-        if (!valid && pairedFragment?.secret) {
-          await loginRemote(pairedFragment.secret, t.defaultDevice, signal)
-        }
-        if (!signal.aborted) setStage(valid || pairedFragment?.secret ? 'loading' : 'sign-in')
+        setUseRegistryTransport(false)
+        setStage(valid ? 'loading' : 'sign-in')
       } catch (cause) {
         if (!signal.aborted) {
-          setError(
-            cause instanceof RemoteHttpError && cause.status === 401
-              ? t.denied
-              : cause instanceof RemoteHttpError && cause.status === 429
-                ? t.limited
-                : t.unavailable,
-          )
+          setError(describePairingError(cause, t))
           setStage('sign-in')
         }
       }
@@ -168,28 +180,27 @@ export function RemoteWebGate({
         setStage('ended')
         window.location.reload()
       },
-      ...(preparedTarget
-        ? {
-            httpBaseUrl: preparedTarget.httpBaseUrl,
-            authorizeHeaders: (url, method) =>
-              registry.auth.buildAuthorizedHttpHeaders(url, method, preparedTarget.httpAuthorization),
-            buildSocketUrl: async () => preparedTarget.socketUrl,
-          }
-        : {}),
+      ...(sessionSource ? { sessionSource } : {}),
     })
     void onAuthenticated().then(
       () => {
         if (active) setStage('ready')
       },
-      () => {
-        if (active) setStage('failed')
+      (cause) => {
+        if (!active) return
+        if (isConnectionAttemptError(cause) && cause instanceof ConnectionBlockedError) {
+          setError(describePairingError(cause, t))
+          setStage(registry.getSnapshot().entries.length > 1 ? 'pick-env' : 'sign-in')
+          return
+        }
+        setStage('failed')
       },
     )
     return () => {
       active = false
       queueMicrotask(stopBridge)
     }
-  }, [authenticated, onAuthenticated, preparedTarget, registry])
+  }, [authenticated, onAuthenticated, registry, sessionSource, t])
 
   async function signInDirect(event: FormEvent) {
     event.preventDefault()
@@ -197,34 +208,17 @@ export function RemoteWebGate({
     setBusy(true)
     setError('')
     try {
-      const targetOrigin = hostUrl.trim()
-      if (targetOrigin && targetOrigin !== window.location.origin) {
-        const entry = await registry.pairDirectEnvironment({
-          httpBaseUrl: targetOrigin,
-          pairingCode: credential.trim(),
-        })
-        const sup = registry.getSupervisor(entry.target.environmentId)
-        setPreparedTarget(sup?.getPrepared() ?? null)
-        setCredential('')
-        setStage('loading')
-      } else {
-        await loginRemote(
-          credential.trim(),
-          device.trim() || t.defaultDevice,
-          lifecycle.current?.signal,
-        )
-        setCredential('')
-        setPreparedTarget(null)
-        setStage('loading')
-      }
+      const targetOrigin = hostUrl.trim() || window.location.origin
+      const entry = await registry.pairDirectEnvironment({
+        httpBaseUrl: targetOrigin,
+        pairingCode: credential.trim(),
+      })
+      registry.setActiveEnvironment(entry.target.environmentId)
+      setUseRegistryTransport(true)
+      setCredential('')
+      setStage('loading')
     } catch (cause) {
-      setError(
-        cause instanceof RemoteHttpError && cause.status === 401
-          ? t.denied
-          : cause instanceof RemoteHttpError && cause.status === 429
-            ? t.limited
-            : t.unavailable,
-      )
+      setError(describePairingError(cause, t))
     } finally {
       setBusy(false)
     }
@@ -248,21 +242,22 @@ export function RemoteWebGate({
 
   function openEnvironmentFromPicker(environmentId: string) {
     registry.setActiveEnvironment(environmentId)
-    const sup = registry.getSupervisor(environmentId)
-    const prep = sup?.getPrepared() ?? null
-    if (prep) {
-      setPreparedTarget(prep)
-      setStage('loading')
-    } else {
-      sup?.retryNow()
+    const supState = registry.getSupervisor(environmentId)?.getState()
+    if (supState?.phase !== 'connected' && supState?.phase !== 'connecting') {
+      registry.retryEnvironment(environmentId)
     }
+    setUseRegistryTransport(true)
+    setStage('loading')
   }
 
   async function signOut() {
     setBusy(true)
     setError('')
     try {
-      if (preparedTarget) {
+      if (useRegistryTransport) {
+        for (const entry of [...registry.getSnapshot().entries]) {
+          await registry.removeEnvironment(entry.target.environmentId).catch(() => {})
+        }
         await registry.signOutKivioLink().catch(() => {})
       } else {
         await logoutRemote()
@@ -453,10 +448,53 @@ export function RemoteWebGate({
             ) : stage === 'failed' ? (
               <div className="remote-web-login-retry">
                 <p role="alert">{t.failed}</p>
-                <Button onClick={() => window.location.reload()}>{t.retry}</Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button onClick={() => window.location.reload()}>{t.retry}</Button>
+                  {useRegistryTransport && (
+                    <Button variant="ghost" onClick={() => void signOut()}>
+                      {t.signOut}
+                    </Button>
+                  )}
+                </div>
               </div>
             ) : (
-              <p role="status">{stage === 'loading' ? t.loading : t.verify}</p>
+              <div className="space-y-3">
+                <p role="status">{stage === 'loading' ? t.loading : t.verify}</p>
+                {stage === 'loading' && useRegistryTransport && (() => {
+                  const activeEntry = runtimeSnap.entries.find(
+                    (e) => e.target.environmentId === runtimeSnap.activeEnvironmentId,
+                  )
+                  const activeState = runtimeSnap.states[runtimeSnap.activeEnvironmentId]
+                  if (!activeEntry || !activeState || activeState.phase === 'connected') return null
+                  const cloudStatus = runtimeSnap.cloudEnvironments.find(
+                    (c) => c.environmentId === activeEntry.target.environmentId,
+                  )
+                  const diagnosis = presentConnectionDiagnosis({
+                    hostLabel: activeEntry.target.label,
+                    state: activeState,
+                    via: activeEntry.target.kind === 'KivioLink' ? 'relay' : 'direct',
+                    relayStatus: cloudStatus,
+                    zh,
+                  })
+                  return (
+                    <div className="space-y-2">
+                      {diagnosis && (
+                        <ConnectionDiagnosisPanel
+                          hostLabel={activeEntry.target.label}
+                          diagnosis={diagnosis}
+                          zh={zh}
+                          onRetry={() => registry.retryEnvironment(activeEntry.target.environmentId)}
+                        />
+                      )}
+                      {runtimeSnap.entries.length > 1 && (
+                        <Button size="sm" variant="ghost" onClick={() => setStage('pick-env')}>
+                          {t.pickHost}
+                        </Button>
+                      )}
+                    </div>
+                  )
+                })()}
+              </div>
             )}
           </main>
         </div>

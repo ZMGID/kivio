@@ -122,8 +122,8 @@ impl RemoteWebGateway {
                 trimmed.to_owned()
             }
         };
-        let kivio_link =
-            KivioLinkEngine::load(app_data_dir.clone(), default_label).map_err(AuthError::Storage)?;
+        let kivio_link = KivioLinkEngine::load(app_data_dir.clone(), default_label)
+            .map_err(AuthError::Storage)?;
         Ok(Self {
             root,
             app_data_dir,
@@ -313,6 +313,12 @@ impl RemoteWebGateway {
         app: &AppHandle,
         config: RemoteWebConfig,
     ) -> Result<SocketAddr, String> {
+        let app_for_kivio_link = app.clone();
+        self.kivio_link
+            .connector()
+            .set_snapshot_listener(Arc::new(move |snap| {
+                crate::kivio_link::commands::emit_kivio_link_snapshot(&app_for_kivio_link, &snap);
+            }));
         let _guard = self.lifecycle.lock().await;
         *self.config.lock() = config.clone();
         self.reconcile_listener(app, &config).await;
@@ -366,10 +372,7 @@ impl RemoteWebGateway {
 
     async fn reconcile_listener(self: &Arc<Self>, app: &AppHandle, config: &RemoteWebConfig) {
         let addr = SocketAddr::from((config.bind_mode.address(), config.port));
-        if config.enabled
-            && config.port != 0
-            && self.runtime.lock().bound_addr == Some(addr)
-        {
+        if config.enabled && config.port != 0 && self.runtime.lock().bound_addr == Some(addr) {
             return;
         }
         self.stop_listener().await;
@@ -387,8 +390,7 @@ impl RemoteWebGateway {
             let uptime_dir = self.app_data_dir.clone();
             let uptime_cancel = shutdown.clone();
             tokio::spawn(async move {
-                let mut ticker =
-                    tokio::time::interval(Duration::from_millis(SLOT_MILLIS as u64));
+                let mut ticker = tokio::time::interval(Duration::from_millis(SLOT_MILLIS as u64));
                 loop {
                     tokio::select! {
                         _ = uptime_cancel.cancelled() => break,
@@ -471,69 +473,172 @@ impl RemoteWebGateway {
             .observe_protocol_for_awareness(event);
 
         // Record sidebar/shell state transitions (skipping per-token stream deltas).
+        let now_secs = Utc::now().timestamp();
         match event {
             ChatProtocolEvent::Run(env) => {
-                let (event_type, is_subagent_created) = match &env.event {
-                    ChatRunEvent::RunStarted { .. } => ("conversation.run_started", false),
-                    ChatRunEvent::RunCompleted { .. } => ("conversation.run_completed", false),
-                    ChatRunEvent::RunFailed { .. } => ("conversation.run_failed", false),
-                    ChatRunEvent::RunCancelled { .. } => ("conversation.run_cancelled", false),
-                    ChatRunEvent::ToolApprovalRequested { .. } => {
-                        ("conversation.approval_requested", false)
-                    }
-                    ChatRunEvent::SessionConsentRequested => {
-                        ("conversation.consent_requested", false)
-                    }
-                    ChatRunEvent::UserPromptRequested { .. } => {
-                        ("conversation.input_requested", false)
-                    }
-                    ChatRunEvent::SubagentUpdated { status, .. } => {
-                        ("conversation.subagent_updated", status == "started" || status == "running")
-                    }
+                let (event_type, is_subagent_created, patch_payload) = match &env.event {
+                    ChatRunEvent::RunStarted { .. } => (
+                        "conversation.run_started",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "runId": env.run_id,
+                            "isRunning": true,
+                            "status": "running",
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatRunEvent::RunCompleted { .. } => (
+                        "conversation.run_completed",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "runId": env.run_id,
+                            "isRunning": false,
+                            "status": "idle",
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatRunEvent::RunFailed { .. } => (
+                        "conversation.run_failed",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "runId": env.run_id,
+                            "isRunning": false,
+                            "status": "idle",
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatRunEvent::RunCancelled { .. } => (
+                        "conversation.run_cancelled",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "runId": env.run_id,
+                            "isRunning": false,
+                            "status": "idle",
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatRunEvent::ToolApprovalRequested { .. } => (
+                        "conversation.approval_requested",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "isRunning": true,
+                            "status": "waiting_for_approval",
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatRunEvent::SessionConsentRequested => (
+                        "conversation.consent_requested",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "isRunning": true,
+                            "status": "waiting_for_approval",
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatRunEvent::UserPromptRequested { .. } => (
+                        "conversation.input_requested",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "isRunning": true,
+                            "status": "waiting_for_input",
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatRunEvent::SubagentUpdated { status, .. } => (
+                        "conversation.subagent_updated",
+                        status == "started" || status == "running",
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "updatedAt": now_secs,
+                        }),
+                    ),
                     _ => return,
                 };
                 let _ = self.kivio_link.shell().record_event(
                     ShellAggregateKind::Conversation,
                     &env.conversation_id,
                     event_type,
-                    json!({
-                        "conversationId": env.conversation_id,
-                        "runId": env.run_id,
-                        "messageId": env.message_id,
-                        "baseRevision": env.base_revision,
-                    }),
+                    patch_payload,
                     false,
                     is_subagent_created,
                     false,
                 );
             }
             ChatProtocolEvent::Conversation(env) => {
-                let (event_type, is_subagent_transcript) = match &env.event {
-                    ChatConversationEvent::TitleUpdated { .. } => {
-                        ("conversation.title_updated", false)
-                    }
-                    ChatConversationEvent::SubagentActivityAdded => {
-                        ("conversation.subagent_activity", true)
-                    }
-                    ChatConversationEvent::GoalUpdated { .. } => {
-                        ("conversation.goal_updated", false)
-                    }
-                    ChatConversationEvent::PlanUpdated { .. } => {
-                        ("conversation.plan_updated", false)
-                    }
-                    ChatConversationEvent::TodoUpdated { .. } => {
-                        ("conversation.todo_updated", false)
-                    }
+                let (event_type, is_subagent_transcript, patch_payload) = match &env.event {
+                    ChatConversationEvent::TitleUpdated { title } => (
+                        "conversation.title_updated",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "title": title,
+                            "revision": env.revision,
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatConversationEvent::SubagentActivityAdded => (
+                        "conversation.subagent_activity",
+                        true,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "revision": env.revision,
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatConversationEvent::GoalUpdated { .. } => (
+                        "conversation.goal_updated",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "revision": env.revision,
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatConversationEvent::PlanUpdated { .. } => (
+                        "conversation.plan_updated",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "revision": env.revision,
+                            "updatedAt": now_secs,
+                        }),
+                    ),
+                    ChatConversationEvent::TodoUpdated { .. } => (
+                        "conversation.todo_updated",
+                        false,
+                        json!({
+                            "id": env.conversation_id,
+                            "conversationId": env.conversation_id,
+                            "revision": env.revision,
+                            "updatedAt": now_secs,
+                        }),
+                    ),
                     _ => return,
                 };
                 let _ = self.kivio_link.shell().record_event(
                     ShellAggregateKind::Conversation,
                     &env.conversation_id,
                     event_type,
-                    json!({
-                        "conversationId": env.conversation_id,
-                        "revision": env.revision,
-                    }),
+                    patch_payload,
                     is_subagent_transcript,
                     false,
                     false,
@@ -601,12 +706,10 @@ impl RemoteWebGateway {
         };
 
         if let Some(bound) = bound_thumbprint {
-            let issued = self.kivio_link.auth().issue_pairing_credential(
-                &base,
-                Some(bound),
-                None,
-                now,
-            )?;
+            let issued =
+                self.kivio_link
+                    .auth()
+                    .issue_pairing_credential(&base, Some(bound), None, now)?;
             return Ok(RemoteWebPairingInfo {
                 code: issued.code,
                 expires_at: issued.expires_at,
@@ -740,6 +843,13 @@ impl RemoteWebGateway {
 
 pub(crate) fn install(app: &AppHandle) {
     let gateway = Arc::clone(app.state::<Arc<RemoteWebGateway>>().inner());
+    let app_for_kivio_link = app.clone();
+    gateway
+        .kivio_link()
+        .connector()
+        .set_snapshot_listener(Arc::new(move |snap| {
+            crate::kivio_link::commands::emit_kivio_link_snapshot(&app_for_kivio_link, &snap);
+        }));
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         gateway.start(&app).await;
@@ -755,6 +865,276 @@ pub(crate) fn shutdown(app: &AppHandle) {
 pub(crate) fn observe_protocol<R: tauri::Runtime>(app: &AppHandle<R>, event: &ChatProtocolEvent) {
     if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
         gateway.observe_protocol(event);
+    }
+}
+
+fn build_shell_row_for_item(
+    app: &AppHandle,
+    item: &crate::chat::types::ConversationListItem,
+    pinned_group_ids: &std::collections::HashSet<String>,
+) -> crate::kivio_link::shell::ShellConversationRow {
+    let parent_conversation_id = app
+        .try_state::<crate::chat::orchestration_queue::OrchestrationQueue>()
+        .and_then(|q| q.delegation_owners().get(&item.id).cloned());
+    let is_subagent = parent_conversation_id.is_some();
+    let is_running = app
+        .try_state::<crate::state::AppState>()
+        .is_some_and(|st| st.chat_runtime().has_active_reply(&item.id));
+    let is_pinned = item.pinned || pinned_group_ids.contains(&item.id);
+    let extra = serde_json::to_value(item).ok();
+    crate::kivio_link::shell::ShellConversationRow {
+        id: item.id.clone(),
+        title: item.title.clone(),
+        project_id: item.project_id.clone(),
+        set_id: item.set_id.clone(),
+        bot_id: item.bot_id.clone(),
+        parent_conversation_id,
+        is_subagent,
+        is_running,
+        is_pinned,
+        unread: false,
+        updated_at: item.updated_at,
+        created_at: item.created_at,
+        model: (!item.model.is_empty()).then(|| item.model.clone()),
+        provider_id: (!item.provider_id.is_empty()).then(|| item.provider_id.clone()),
+        extra,
+    }
+}
+
+pub(crate) fn record_shell_conversation_upserted(
+    app: &AppHandle,
+    item: &crate::chat::types::ConversationListItem,
+    is_created: bool,
+) {
+    let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() else {
+        return;
+    };
+    if item.archived {
+        let _ = gateway.kivio_link().shell().record_event(
+            ShellAggregateKind::Conversation,
+            &item.id,
+            "conversation.deleted",
+            json!({ "id": item.id, "deleted": true }),
+            false,
+            false,
+            true,
+        );
+        return;
+    }
+    let pinned_group_ids: std::collections::HashSet<String> =
+        crate::chat::storage::load_conversation_pins(app)
+            .unwrap_or_default()
+            .into_values()
+            .flatten()
+            .map(|pin| pin.id)
+            .collect();
+    let row = build_shell_row_for_item(app, item, &pinned_group_ids);
+    let is_subagent_created = is_created && row.is_subagent;
+    if let Ok(payload) = serde_json::to_value(&row) {
+        let _ = gateway.kivio_link().shell().record_event(
+            ShellAggregateKind::Conversation,
+            &row.id,
+            if is_created {
+                "conversation.created"
+            } else {
+                "conversation.updated"
+            },
+            payload,
+            false,
+            is_subagent_created,
+            true,
+        );
+    }
+}
+
+pub(crate) fn record_shell_conversations_upserted(
+    app: &AppHandle,
+    items: &[crate::chat::types::ConversationListItem],
+) {
+    if items.is_empty() {
+        return;
+    }
+    let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() else {
+        return;
+    };
+    let pinned_group_ids: std::collections::HashSet<String> =
+        crate::chat::storage::load_conversation_pins(app)
+            .unwrap_or_default()
+            .into_values()
+            .flatten()
+            .map(|pin| pin.id)
+            .collect();
+    for item in items {
+        if item.archived {
+            let _ = gateway.kivio_link().shell().record_event(
+                ShellAggregateKind::Conversation,
+                &item.id,
+                "conversation.deleted",
+                json!({ "id": item.id, "deleted": true }),
+                false,
+                false,
+                true,
+            );
+        } else {
+            let row = build_shell_row_for_item(app, item, &pinned_group_ids);
+            if let Ok(payload) = serde_json::to_value(&row) {
+                let _ = gateway.kivio_link().shell().record_event(
+                    ShellAggregateKind::Conversation,
+                    &row.id,
+                    "conversation.updated",
+                    payload,
+                    false,
+                    false,
+                    true,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn record_shell_conversation_deleted(app: &AppHandle, conversation_id: &str) {
+    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
+        let _ = gateway.kivio_link().shell().record_event(
+            ShellAggregateKind::Conversation,
+            conversation_id,
+            "conversation.deleted",
+            json!({ "id": conversation_id, "deleted": true }),
+            false,
+            false,
+            true,
+        );
+    }
+}
+
+pub(crate) fn record_shell_conversation_pins_changed(app: &AppHandle, changed: &[(String, bool)]) {
+    if changed.is_empty() {
+        return;
+    }
+    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
+        for (cid, is_pinned) in changed {
+            let _ = gateway.kivio_link().shell().record_event(
+                ShellAggregateKind::Conversation,
+                cid,
+                "conversation.patched",
+                json!({ "id": cid, "isPinned": is_pinned }),
+                false,
+                false,
+                true,
+            );
+        }
+    }
+}
+
+pub(crate) fn record_shell_project_upserted(
+    app: &AppHandle,
+    project: &crate::chat::types::ChatProject,
+) {
+    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
+        if let Ok(payload) = serde_json::to_value(project) {
+            let _ = gateway.kivio_link().shell().record_event(
+                ShellAggregateKind::Project,
+                &project.id,
+                "project.updated",
+                payload,
+                false,
+                false,
+                true,
+            );
+        }
+    }
+}
+
+pub(crate) fn record_shell_projects_upserted(
+    app: &AppHandle,
+    projects: &[crate::chat::types::ChatProject],
+) {
+    for project in projects {
+        record_shell_project_upserted(app, project);
+    }
+}
+
+pub(crate) fn record_shell_project_deleted(app: &AppHandle, project_id: &str) {
+    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
+        let _ = gateway.kivio_link().shell().record_event(
+            ShellAggregateKind::Project,
+            project_id,
+            "project.deleted",
+            json!({ "id": project_id, "deleted": true }),
+            false,
+            false,
+            true,
+        );
+    }
+}
+
+pub(crate) fn record_shell_set_upserted(app: &AppHandle, set: &crate::chat::types::ChatSet) {
+    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
+        if let Ok(payload) = serde_json::to_value(set) {
+            let _ = gateway.kivio_link().shell().record_event(
+                ShellAggregateKind::Set,
+                &set.id,
+                "set.updated",
+                payload,
+                false,
+                false,
+                true,
+            );
+        }
+    }
+}
+
+pub(crate) fn record_shell_sets_upserted(app: &AppHandle, sets: &[crate::chat::types::ChatSet]) {
+    for set in sets {
+        record_shell_set_upserted(app, set);
+    }
+}
+
+pub(crate) fn record_shell_set_deleted(app: &AppHandle, set_id: &str) {
+    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
+        let _ = gateway.kivio_link().shell().record_event(
+            ShellAggregateKind::Set,
+            set_id,
+            "set.deleted",
+            json!({ "id": set_id, "deleted": true }),
+            false,
+            false,
+            true,
+        );
+    }
+}
+
+pub(crate) fn record_shell_bots_snapshot<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    snapshot: &crate::bots::types::BotsSnapshot,
+) {
+    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
+        for summary in &snapshot.bots {
+            if let Ok(payload) = serde_json::to_value(summary) {
+                let _ = gateway.kivio_link().shell().record_event(
+                    ShellAggregateKind::Bot,
+                    &summary.bot.id,
+                    "bot.updated",
+                    payload,
+                    false,
+                    false,
+                    true,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn record_shell_bot_deleted(app: &AppHandle, bot_id: &str) {
+    if let Some(gateway) = app.try_state::<Arc<RemoteWebGateway>>() {
+        let _ = gateway.kivio_link().shell().record_event(
+            ShellAggregateKind::Bot,
+            bot_id,
+            "bot.deleted",
+            json!({ "id": bot_id, "deleted": true }),
+            false,
+            false,
+            true,
+        );
     }
 }
 

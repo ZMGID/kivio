@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { peerLinksApi, type PeerLinkSummary } from '../api/peerHandoffContracts'
+import { peerLinksApi, type PeerInvitationInfo, type PeerLinkSummary } from '../api/peerHandoffContracts'
 import { peerSettingsApi as peers } from '../api/tauri'
 import { Button } from '../components/Button'
 import { notifyError } from '../components/appNoticeStore'
@@ -25,6 +25,8 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
   const [peerUrl, setPeerUrl] = useState('')
   const [peerCode, setPeerCode] = useState('')
   const [peerAccess, setPeerAccess] = useState('full_access')
+  const [peerInviteAccess, setPeerInviteAccess] = useState('full_access')
+  const [peerInviteIssued, setPeerInviteIssued] = useState<PeerInvitationInfo | null>(null)
   const managementSession = useRef(0)
 
   useEffect(() => {
@@ -180,6 +182,77 @@ export function LinkedEnvironments({ zh }: { zh: boolean }) {
           </Button>
         </SettingRow>
       ))}
+      <SettingRow
+        stack
+        label={zh ? '生成本机持久 Peer 配对码（5 分钟有效）' : 'Generate persistent Peer pairing code (5m TTL)'}
+        description={
+          zh
+            ? '生成供另一台 Kivio 主机建立 30 天跨机链接的一次性配对码与本机可达地址。'
+            : 'Mint a 5-minute pairing code and reachable URLs so another Kivio host can establish a 30-day peer link.'
+        }
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            ariaLabel={zh ? '授予权限上限' : 'Granted access ceiling'}
+            value={peerInviteAccess}
+            onChange={setPeerInviteAccess}
+            options={[
+              { value: 'full_access', label: zh ? '完全访问 (Full Access)' : 'Full access' },
+              { value: 'workspace_write', label: zh ? '工作区读写' : 'Workspace write' },
+              { value: 'approval_required', label: zh ? '需审阅' : 'Approval required' },
+              { value: 'read_only', label: zh ? '只读' : 'Read-only' },
+            ]}
+            disabled={busy}
+          />
+          <Button
+            disabled={busy}
+            onClick={() =>
+              void run(
+                () => peerLinksApi.invite({ access: peerInviteAccess }),
+                result => {
+                  setPeerInviteIssued(result)
+                  setStatus(zh ? '已生成 Peer 配对码' : 'Peer pairing code generated')
+                },
+              )
+            }
+          >
+            {zh ? '生成 Peer 配对码' : 'Generate peer code'}
+          </Button>
+        </div>
+        {peerInviteIssued?.invitation && (
+          <div className="space-y-2 pt-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                className="w-56 max-w-full"
+                mono
+                readOnly
+                aria-label={zh ? '生成的 Peer 配对码' : 'Generated peer pairing code'}
+                value={peerInviteIssued.invitation}
+                onChange={() => {}}
+                onFocus={event => event.target.select()}
+              />
+              <Button
+                size="sm"
+                disabled={busy}
+                onClick={() =>
+                  void run(
+                    () => navigator.clipboard.writeText(peerInviteIssued.invitation),
+                    () => setStatus(zh ? 'Peer 配对码已复制' : 'Peer pairing code copied'),
+                  )
+                }
+              >
+                {zh ? '复制配对码' : 'Copy code'}
+              </Button>
+            </div>
+            {peerInviteIssued.urls && peerInviteIssued.urls.length > 0 && (
+              <p className="text-xs text-[var(--text-muted)]">
+                {zh ? '本机可达 URL：' : 'Reachable URLs: '}
+                {peerInviteIssued.urls.join(' · ')}
+              </p>
+            )}
+          </div>
+        )}
+      </SettingRow>
       <SettingRow
         stack
         label={zh ? '添加持久跨机 Peer 链接（30 天滑动有效期）' : 'Add persistent Peer Link (30-day sliding TTL)'}

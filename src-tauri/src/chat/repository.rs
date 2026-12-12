@@ -788,6 +788,7 @@ impl ConversationRepository {
         let _index = self.index_lock.lock().await;
         let warnings = super::storage::delete_conversation(app, id)?;
         super::artifacts::forget_conversation(app, id);
+        crate::remote_web::record_shell_conversation_deleted(app, id);
         let _ = app.emit(CONVERSATIONS_CHANGED_EVENT, ());
         Ok(warnings)
     }
@@ -838,6 +839,7 @@ impl ConversationRepository {
         let changed_ids = operation(&mut conversations)?;
         let changed_ids: std::collections::HashSet<_> = changed_ids.into_iter().collect();
         let mut changed = 0usize;
+        let mut changed_items = Vec::new();
         for mut conversation in conversations {
             if !changed_ids.contains(&conversation.id) {
                 continue;
@@ -846,6 +848,7 @@ impl ConversationRepository {
             conversation.updated_at = chrono::Local::now().timestamp();
             let persisted = super::storage::write_conversation_file(app, conversation)?;
             let item = ConversationListItem::from(&persisted);
+            changed_items.push(item.clone());
             if let Some(position) = index
                 .conversations
                 .iter()
@@ -859,6 +862,7 @@ impl ConversationRepository {
         }
         if changed > 0 {
             super::storage::save_index(app, &index)?;
+            crate::remote_web::record_shell_conversations_upserted(app, &changed_items);
             let _ = app.emit(CONVERSATIONS_CHANGED_EVENT, ());
         }
         Ok(changed)
@@ -1222,11 +1226,14 @@ impl ConversationRepository {
                     let mut index = super::storage::load_index_or_scan(&app_for_index)?;
                     let mut delegation_metadata_changed = None;
                     let catalog_changed;
+                    let is_created;
+                    let shell_item = item.clone();
                     if let Some(position) = index
                         .conversations
                         .iter()
                         .position(|candidate| candidate.id == item.id)
                     {
+                        is_created = false;
                         let current = &index.conversations[position];
                         if current.title != item.title
                             || current.model != item.model
@@ -1247,11 +1254,17 @@ impl ConversationRepository {
                             || current.bot_id != item.bot_id;
                         index.conversations[position] = item;
                     } else {
+                        is_created = true;
                         catalog_changed = true;
                         index.conversations.insert(0, item);
                     }
                     super::storage::save_index(&app_for_index, &index)?;
                     if catalog_changed {
+                        crate::remote_web::record_shell_conversation_upserted(
+                            &app_for_index,
+                            &shell_item,
+                            is_created,
+                        );
                         let _ = app_for_index.emit(CONVERSATIONS_CHANGED_EVENT, ());
                     }
                     if let Some(id) = delegation_metadata_changed {

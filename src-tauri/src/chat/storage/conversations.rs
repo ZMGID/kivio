@@ -591,18 +591,28 @@ pub fn set_conversation_pins(
 ) -> Result<(), String> {
     let _catalog = catalog_mutation_lock();
     let mut all = load_conversation_pins(app)?;
+    let before_ids: std::collections::HashSet<String> =
+        all.values().flatten().map(|p| p.id.clone()).collect();
     if pins.is_empty() {
         all.remove(group_id);
     } else {
         all.insert(group_id.to_string(), pins);
     }
+    let after_ids: std::collections::HashSet<String> =
+        all.values().flatten().map(|p| p.id.clone()).collect();
     let content = serde_json::to_string_pretty(&all)
         .map_err(|e| format!("serialize conversation pins: {e}"))?;
     atomic_write(
         &conversation_pins_file_path(app)?,
         &content,
         "conversation pins",
-    )
+    )?;
+    let changed: Vec<(String, bool)> = before_ids
+        .symmetric_difference(&after_ids)
+        .map(|id| (id.clone(), after_ids.contains(id)))
+        .collect();
+    crate::remote_web::record_shell_conversation_pins_changed(app, &changed);
+    Ok(())
 }
 
 #[cfg(test)]

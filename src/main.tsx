@@ -8,6 +8,10 @@ import { isTauriRuntime } from './api/tauri'
 import { isRemoteWebDocument } from './api/remoteBridge'
 import { startBackendSettingsSync } from './api/settingsCache'
 import { startModelDatabaseSync } from './data/modelDatabaseSync'
+import {
+  getSharedEnvironmentRegistry,
+  installDesktopMultiEnvironmentBridge,
+} from './environment-runtime/public/index'
 
 /** 划词/输入翻译与 Lens 浮窗不读取 3.1 MB 模型数据库，免去首屏阻塞同步。 */
 function isLightweightWindowHash(): boolean {
@@ -35,6 +39,14 @@ const mountApp = () => ReactDOM.createRoot(root).render(app)
 if (isRemoteWebDocument()) {
   ReactDOM.createRoot(root).render(<RemoteWebGate onAuthenticated={bootMainApp}>{app}</RemoteWebGate>)
 } else if (isTauriRuntime()) {
+  if (!isLightweightWindowHash()) {
+    const registry = getSharedEnvironmentRegistry()
+    const stopMultiEnv = installDesktopMultiEnvironmentBridge(registry)
+    if (import.meta.hot) import.meta.hot.dispose(stopMultiEnv)
+    void registry.start().catch((err) => {
+      console.warn('[environment-runtime] desktop registry bootstrap warning', err)
+    })
+  }
   void bootMainApp().then(mountApp).catch((error) => {
     console.error('[startup] could not load local data', error)
     // Do not silently show bundled metadata while the backend uses a newer catalog.

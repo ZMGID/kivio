@@ -108,20 +108,28 @@ pub(super) fn reorder_by_ids<T>(
 
 pub fn reorder_projects(app: &AppHandle, ids: &[String]) -> Result<Vec<ChatProject>, String> {
     // 只重排、不接收对象：整份写回会把别处（改名/改色）的改动冲掉。
-    let _catalog = catalog_mutation_lock();
-    let path = projects_file_path(app)?;
-    let mut index = read_project_index(&path)?;
-    index.projects = reorder_by_ids(index.projects, ids, |p| p.id.as_str());
-    write_project_index(&path, &index)?;
-    Ok(index.projects)
+    let projects = {
+        let _catalog = catalog_mutation_lock();
+        let path = projects_file_path(app)?;
+        let mut index = read_project_index(&path)?;
+        index.projects = reorder_by_ids(index.projects, ids, |p| p.id.as_str());
+        write_project_index(&path, &index)?;
+        index.projects
+    };
+    crate::remote_web::record_shell_projects_upserted(app, &projects);
+    Ok(projects)
 }
 
 pub fn reorder_sets(app: &AppHandle, ids: &[String]) -> Result<Vec<ChatSet>, String> {
-    let _catalog = catalog_mutation_lock();
-    let mut index = load_set_index(app)?;
-    index.sets = reorder_by_ids(index.sets, ids, |s| s.id.as_str());
-    save_set_index(app, &index)?;
-    Ok(index.sets)
+    let sets = {
+        let _catalog = catalog_mutation_lock();
+        let mut index = load_set_index(app)?;
+        index.sets = reorder_by_ids(index.sets, ids, |s| s.id.as_str());
+        save_set_index(app, &index)?;
+        index.sets
+    };
+    crate::remote_web::record_shell_sets_upserted(app, &sets);
+    Ok(sets)
 }
 
 pub fn create_project(app: &AppHandle, project: ChatProject) -> Result<ChatProject, String> {
@@ -145,7 +153,9 @@ pub fn create_project_with_options(
     } else {
         ProjectRoot::Existing
     };
-    register_project(&projects_file_path(app)?, project, root)
+    let created = register_project(&projects_file_path(app)?, project, root)?;
+    crate::remote_web::record_shell_project_upserted(app, &created);
+    Ok(created)
 }
 
 pub(crate) fn register_project(
@@ -284,6 +294,7 @@ pub async fn update_project(
     if project.name != old_name {
         move_project_conversations(app, &old_name, Some(&project.id), Some(&project.name)).await?;
     }
+    crate::remote_web::record_shell_project_upserted(app, &project);
 
     Ok(project)
 }
@@ -305,6 +316,7 @@ pub async fn delete_project(app: &AppHandle, project_id: &str) -> Result<(), Str
         write_project_index(&path, &project_index)?;
         project
     };
+    crate::remote_web::record_shell_project_deleted(app, &project.id);
     move_project_conversations(app, &project.name, Some(&project.id), None).await
 }
 

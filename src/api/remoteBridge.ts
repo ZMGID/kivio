@@ -82,9 +82,116 @@ export async function logoutRemote(): Promise<void> {
   if (response.status !== 401) await responseValue(response)
 }
 
+export interface ActiveEnvironmentBoundSession {
+  readonly environmentId: string
+  readonly httpBaseUrl: string
+  readonly serverVersion?: string
+  invokeRpc(
+    cmd: string,
+    args: Record<string, unknown>,
+    options?: { readonly commandId?: string; readonly signal?: AbortSignal },
+  ): Promise<unknown>
+  sendFrame(frame: Record<string, unknown>): void
+  subscribeFrames(listener: (frame: Record<string, unknown>) => void): () => void
+}
+
+export interface ActiveEnvironmentSessionSource {
+  getActiveSession(): ActiveEnvironmentBoundSession | null
+  waitForActiveSession(signal: AbortSignal): Promise<ActiveEnvironmentBoundSession>
+  subscribeActiveSession(listener: () => void): () => void
+  resolveAssetUrl(path: string, protocol?: string): string | null
+  prewarmRpcAssets?(
+    cmd: string,
+    args: Record<string, unknown>,
+    result: unknown,
+    session: ActiveEnvironmentBoundSession,
+  ): Promise<void>
+}
+
+const READ_ONLY_COMMAND_PREFIXES = [
+  'get_',
+  'list_',
+  'load_',
+  'read_',
+  'check_',
+  'search_',
+  'query_',
+  'detect_',
+  'find_',
+  'resolve_',
+  'inspect_',
+  'peek_',
+  'chat_get_',
+  'chat_list_',
+  'chat_read_',
+  'chat_search_',
+  'chat_query_',
+  'chat_detect_',
+  'chat_inspect_',
+  'bots_get_',
+  'bots_list_',
+  'bots_read_',
+]
+
+const READ_ONLY_COMMAND_EXACT = new Set([
+  'chat_sync_state',
+  'chat_thinking_capabilities_for_model',
+  'chat_subagent_snapshot',
+  'chat_subagent_waiting',
+  'chat_subagent_roles',
+  'chat_subagent_transcript',
+  'chat_subagent_activity',
+  'chat_artifacts_list',
+  'chat_external_cli_account',
+  'chat_session_skills',
+  'chat_skills_list',
+  'chat_skills_read',
+  'chat_mcp_list_tools',
+  'chat_mcp_server_status',
+  'chat_mcp_list_tool_defs',
+  'chat_imported_history_stale',
+  'chat_external_native_session_id',
+  'chat_memory_get',
+  'mcp_app_load_resource',
+  'bot_dm_contacts',
+  'bot_dm_receiving_topics',
+  'bot_dm_page',
+  'im_snapshot',
+  'usage_get_stats',
+  'provider_oauth_account',
+  'provider_oauth_usage',
+  'host_resources_snapshot',
+  'remote_sign_asset_url',
+  'remote_web_snapshot',
+  'kivio_link_host_snapshot',
+  'kivio_primary_local_info',
+  'kivio_client_store_read',
+  'kivio_ssh_environments_list',
+  'kivio_preview_tunnels_list',
+  'webdav_load',
+  'webdav_list',
+  'network_proxy_test',
+])
+
+export function isMutatingRpcCommand(cmd: string): boolean {
+  if (READ_ONLY_COMMAND_EXACT.has(cmd)) return false
+  if (READ_ONLY_COMMAND_PREFIXES.some((prefix) => cmd.startsWith(prefix))) return false
+  if (cmd === 'kivio_peer_settings') return false
+  return true
+}
+
+export function generateRpcCommandId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `cmd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
 type BridgeOptions = {
   onStatusChange: (status: RemoteConnectionStatus) => void
   onRevoked: () => void
+  /** Live active-environment session source backed by `EnvironmentRegistry` / `EnvironmentSupervisor`. */
+  sessionSource?: ActiveEnvironmentSessionSource
   /** Optional custom HTTP base URL (e.g. cross-origin Kivio Link tunnel or LAN DPoP host). */
   httpBaseUrl?: string
   /** Optional custom WS base URL (defaults to `httpBaseUrl` converted to `ws:`/`wss:`). */
@@ -94,7 +201,7 @@ type BridgeOptions = {
   /** Optional WS URL builder (e.g. `?ticket=...&dpop=...` for ES256 DPoP sessions). */
   buildSocketUrl?: (signal: AbortSignal) => Promise<string>
   /** Optional signed asset URL resolver (`/api/v1/assets/:token/:filename`). */
-  resolveAssetUrl?: (path: string) => string | null
+  resolveAssetUrl?: (path: string, protocol?: string) => string | null
 }
 
 type Callback = (value: unknown) => void
@@ -282,6 +389,7 @@ function pickBrowserFiles(multiple: boolean, accept?: string): Promise<File[]> {
 export function installRemoteTauriBridge({
   onStatusChange,
   onRevoked,
+  sessionSource,
   httpBaseUrl,
   wsBaseUrl,
   authorizeHeaders,
@@ -292,8 +400,9 @@ export function installRemoteTauriBridge({
   const signedAssets = new Map<string, { url: string; expiresAt: number }>()
 
   function endpointUrl(subPath: string): string {
-    if (!httpBaseUrl) return `${API}${subPath}`
-    const parsed = new URL(httpBaseUrl, window.location.href)
+    const dynamicBase = sessionSource?.getActiveSession()?.httpBaseUrl ?? httpBaseUrl
+    if (!dynamicBase) return `${API}${subPath}`
+    const parsed = new URL(dynamicBase, window.location.href)
     const base = parsed.pathname.replace(/\/+$/, '')
     parsed.pathname = `${base}${API}${subPath}`
     parsed.search = ''
@@ -301,13 +410,19 @@ export function installRemoteTauriBridge({
     return parsed.toString()
   }
 
-  async function bridgePost(subPath: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+  async function bridgePost(
+    subPath: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    commandId?: string,
+  ): Promise<Response> {
     if (!httpBaseUrl && !authorizeHeaders) {
       return remotePost(subPath, body, signal)
     }
     const url = endpointUrl(subPath)
     const headers = new Headers({ 'X-Remote-Client': '1' })
     if (body !== undefined) headers.set('Content-Type', 'application/json')
+    if (commandId) headers.set('X-Kivio-Command-Id', commandId)
     if (authorizeHeaders) {
       const extra = await authorizeHeaders(url, 'POST')
       for (const [k, v] of Object.entries(extra)) headers.set(k, v)
@@ -355,13 +470,91 @@ export function installRemoteTauriBridge({
   }
 
   function send(frame: Record<string, unknown>) {
+    if (sessionSource) {
+      sessionSource.getActiveSession()?.sendFrame(frame)
+      return
+    }
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame))
+  }
+
+  let unsubSessionSource: (() => void) | undefined
+  let unsubSessionFrames: (() => void) | undefined
+  let attachedSession: ActiveEnvironmentBoundSession | null = null
+  let attachedEnvironmentId: string | null = null
+
+  function handleInboundFrame(frame: Record<string, unknown>) {
+    switch (frame.type) {
+      case 'tauri_event':
+        if (typeof frame.event === 'string') dispatch(frame.event, frame.payload)
+        break
+      case 'chat_protocol': {
+        const eventConversationId = asRecord(frame.event).conversationId
+        for (const channel of Array.from(channels.values())) {
+          if (!callbacks.has(channel.id)) {
+            channels.delete(channel.id)
+            continue
+          }
+          if (!channel.conversationId || eventConversationId === channel.conversationId) {
+            runCallback(channel.id, { index: channel.index++, message: frame.event })
+          }
+        }
+        break
+      }
+      case 'shell_event': {
+        const ev = asRecord(frame.event)
+        const aggKind = typeof ev.aggregateKind === 'string' ? ev.aggregateKind : ''
+        if (aggKind === 'bot') {
+          dispatch('bots-changed', null)
+        } else {
+          dispatch('chat-conversations-changed', null)
+        }
+        break
+      }
+      case 'session_revoked':
+        revoke()
+        break
+    }
+  }
+
+  function syncBoundSession() {
+    if (!sessionSource || disposed || lifetime.signal.aborted) return
+    const next = sessionSource.getActiveSession()
+    if (next === attachedSession) return
+    unsubSessionFrames?.()
+    unsubSessionFrames = undefined
+    const prevEnvId = attachedEnvironmentId
+    attachedSession = next
+    if (!next) {
+      onStatusChange(hasConnected ? 'reconnecting' : 'connecting')
+      return
+    }
+    if (next.serverVersion) appVersion = next.serverVersion
+    attachedEnvironmentId = next.environmentId
+    onStatusChange('connected')
+    for (const event of listeners.keys()) {
+      if (!event.startsWith('tauri://')) next.sendFrame({ type: 'listen', event })
+    }
+    unsubSessionFrames = next.subscribeFrames(handleInboundFrame)
+    if (hasConnected) {
+      for (const id of Array.from(channels.keys())) unregisterCallback(id)
+      dispatch(RESET_EVENT, null)
+      dispatch('chat-conversations-changed', null)
+      if (prevEnvId && prevEnvId !== next.environmentId) {
+        dispatch('bots-changed', null)
+      }
+    }
+    hasConnected = true
   }
 
   function stop() {
     if (disposed) return
     disposed = true
     lifetime.abort()
+    unsubSessionFrames?.()
+    unsubSessionFrames = undefined
+    unsubSessionSource?.()
+    unsubSessionSource = undefined
+    attachedSession = null
     window.clearTimeout(reconnect)
     window.clearInterval(heartbeat)
     window.clearTimeout(probeTimer)
@@ -468,23 +661,10 @@ export function installRemoteTauriBridge({
             window.clearTimeout(probeTimer)
             break
           case 'tauri_event':
-            if (typeof frame.event === 'string') dispatch(frame.event, frame.payload)
-            break
-          case 'chat_protocol': {
-            const eventConversationId = asRecord(frame.event).conversationId
-            for (const channel of Array.from(channels.values())) {
-              if (!callbacks.has(channel.id)) {
-                channels.delete(channel.id)
-                continue
-              }
-              if (!channel.conversationId || eventConversationId === channel.conversationId) {
-                runCallback(channel.id, { index: channel.index++, message: frame.event })
-              }
-            }
-            break
-          }
+          case 'chat_protocol':
+          case 'shell_event':
           case 'session_revoked':
-            revoke()
+            handleInboundFrame(frame)
             break
         }
       }
@@ -523,7 +703,7 @@ export function installRemoteTauriBridge({
   }
 
   function onForegroundOrOnline() {
-    if (lifetime.signal.aborted) return
+    if (lifetime.signal.aborted || sessionSource) return
     if (socket?.readyState === WebSocket.OPEN) {
       window.clearTimeout(probeTimer)
       const current = socket
@@ -670,7 +850,12 @@ export function installRemoteTauriBridge({
         if (typeof args.conversationId !== 'string' || typeof args.attachmentId !== 'string') {
           throw new Error('Invalid HTML render reference')
         }
-        window.open(previewUrl(`render/${args.conversationId}/${args.attachmentId}`), '_blank', 'noopener,noreferrer')
+        const renderPath = `render/${args.conversationId}/${args.attachmentId}`
+        const resolved =
+          sessionSource?.resolveAssetUrl(renderPath, 'kivio-preview') ??
+          resolveAssetUrl?.(renderPath, 'kivio-preview') ??
+          previewUrl(renderPath)
+        window.open(resolved, '_blank', 'noopener,noreferrer')
         return null
       }
       case 'chat_protocol_subscribe': {
@@ -688,8 +873,28 @@ export function installRemoteTauriBridge({
         return null
       }
     }
+    const commandId = isMutatingRpcCommand(cmd) ? generateRpcCommandId() : undefined
+    if (sessionSource) {
+      const activeSess =
+        sessionSource.getActiveSession() ??
+        (await sessionSource.waitForActiveSession(lifetime.signal))
+      const result = await activeSess.invokeRpc(cmd, args, {
+        ...(commandId ? { commandId } : {}),
+        signal: lifetime.signal,
+      })
+      if (sessionSource.prewarmRpcAssets) {
+        await sessionSource.prewarmRpcAssets(cmd, args, result, activeSess)
+      }
+      return result
+    }
     try {
-      return await responseValue(await bridgePost('/rpc', { cmd, args }, lifetime.signal))
+      const payload =
+        (httpBaseUrl || authorizeHeaders) && commandId
+          ? { cmd, args, commandId }
+          : { cmd, args }
+      return await responseValue(
+        await bridgePost('/rpc', payload, lifetime.signal, (httpBaseUrl || authorizeHeaders) ? commandId : undefined),
+      )
     } catch (error) {
       if (error instanceof RemoteHttpError) {
         if (error.status === 401) revoke()
@@ -746,11 +951,17 @@ export function installRemoteTauriBridge({
         return id
       },
       convertFileSrc: (path: string, protocol?: string) => {
-        if (protocol === 'kivio-preview') {
-          return httpBaseUrl ? `${endpointUrl('/preview')}?path=${encodeURIComponent(path)}` : previewUrl(path)
+        if (sessionSource) {
+          const signed = sessionSource.resolveAssetUrl(path, protocol)
+          if (signed) return signed
         }
-        const customSigned = resolveAssetUrl?.(path)
+        const customSigned = resolveAssetUrl?.(path, protocol)
         if (customSigned) return customSigned
+        if (protocol === 'kivio-preview') {
+          return (httpBaseUrl || sessionSource)
+            ? `${endpointUrl('/preview')}?path=${encodeURIComponent(path)}`
+            : previewUrl(path)
+        }
         const cachedSigned = signedAssets.get(path)
         if (cachedSigned && cachedSigned.expiresAt > Date.now() + 30_000) {
           return cachedSigned.url
@@ -761,7 +972,11 @@ export function installRemoteTauriBridge({
             .then((raw) => {
               const rec = asRecord(raw)
               if (typeof rec.url === 'string' && typeof rec.expiresAt === 'number') {
-                signedAssets.set(path, { url: rec.url, expiresAt: rec.expiresAt })
+                const resolvedUrl =
+                  rec.url.startsWith('http://') || rec.url.startsWith('https://')
+                    ? rec.url
+                    : new URL(rec.url, httpBaseUrl || window.location.origin).toString()
+                signedAssets.set(path, { url: resolvedUrl, expiresAt: rec.expiresAt })
               }
             })
             .catch(() => {})
@@ -780,6 +995,11 @@ export function installRemoteTauriBridge({
     window.history.replaceState(window.history.state, '', '#chat')
   }
   onStatusChange('connecting')
-  void connect()
+  if (sessionSource) {
+    unsubSessionSource = sessionSource.subscribeActiveSession(syncBoundSession)
+    syncBoundSession()
+  } else {
+    void connect()
+  }
   return stop
 }

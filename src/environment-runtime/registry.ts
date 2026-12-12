@@ -46,6 +46,11 @@ import {
   upsertRoute,
 } from './routes'
 import { EnvironmentSupervisor, type WakeupReason } from './supervisor'
+import {
+  EMPTY_SHELL_STATE,
+  EnvironmentShellController,
+  type EnvironmentShellState,
+} from './shellState'
 
 export type LoadBalancingWeightPreset = 'prefer' | 'normal' | 'less' | 'manual'
 
@@ -67,6 +72,7 @@ export function weightPresetFromNumber(weight: number | undefined): LoadBalancin
 interface PersistedCatalogPayload {
   readonly entries: ConnectionCatalogEntry[]
   readonly removedRelayEnvironmentIds: string[]
+  readonly activeEnvironmentId?: string
 }
 
 interface PersistedCredentialsPayload {
@@ -181,6 +187,7 @@ export class EnvironmentRegistry {
 
   private readonly entries = new Map<EnvironmentId, ConnectionCatalogEntry>()
   private readonly supervisors = new Map<EnvironmentId, EnvironmentSupervisor>()
+  private readonly shellControllers = new Map<EnvironmentId, EnvironmentShellController>()
   private readonly states = new Map<EnvironmentId, SupervisorConnectionState>()
   private readonly platformManagedIds = new Set<EnvironmentId>()
   private readonly removedRelayIds = new Set<EnvironmentId>()
@@ -193,6 +200,7 @@ export class EnvironmentRegistry {
 
   private primaryLocalEnvironmentId: EnvironmentId | null = null
   private primaryBearerToken: string | null = null
+  private reusedPrimaryDaemon = false
   private activeEnvironmentId: EnvironmentId = 'local'
   private autoBalanceDrafts = false
   private relayGeneration = 0
@@ -201,6 +209,7 @@ export class EnvironmentRegistry {
   private networkStatus: NetworkStatus =
     typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'online'
   private started = false
+  private startPromise: Promise<void> | null = null
   private snapshotCache: EnvironmentRuntimeSnapshot | null = null
   private readonly listeners = new Set<() => void>()
 
@@ -250,8 +259,8 @@ export class EnvironmentRegistry {
   getSnapshot = (): EnvironmentRuntimeSnapshot => {
     if (this.snapshotCache) return this.snapshotCache
     const statesObj: Record<EnvironmentId, SupervisorConnectionState> = {}
-    for (const [id, entry] of this.entries) {
-      if (entry.target.kind === 'PrimaryLocal' && safeIsTauriRuntime() && !this.primaryBearerToken) {
+    for (const [id] of this.entries) {
+      if (this.isEmbeddedPrimaryLocal(id)) {
         // Embedded in-process Tauri backend is always connected locally
         statesObj[id] = {
           desired: true,
@@ -292,10 +301,25 @@ export class EnvironmentRegistry {
     return this.snapshotCache
   }
 
-  async start(): Promise<void> {
-    if (this.started) return
-    this.started = true
+  isEmbeddedPrimaryLocal(environmentId: EnvironmentId = this.activeEnvironmentId): boolean {
+    return (
+      environmentId === this.primaryLocalEnvironmentId &&
+      safeIsTauriRuntime() &&
+      !this.reusedPrimaryDaemon
+    )
+  }
 
+  async start(): Promise<void> {
+    if (this.started) {
+      if (this.startPromise) await this.startPromise
+      return
+    }
+    this.started = true
+    this.startPromise = this.runStart()
+    await this.startPromise
+  }
+
+  private async runStart(): Promise<void> {
     // 1. Register PrimaryLocal on Desktop
     if (safeIsTauriRuntime()) {
       const localBootstrap = await getPrimaryLocalBootstrap()
@@ -305,6 +329,7 @@ export class EnvironmentRegistry {
       const wsBaseUrl = localBootstrap?.wsBaseUrl ?? 'ws://127.0.0.1:3773/'
       this.primaryLocalEnvironmentId = envId
       this.primaryBearerToken = localBootstrap?.bearerToken ?? null
+      this.reusedPrimaryDaemon = localBootstrap?.reusedDaemon === true
       this.activeEnvironmentId = envId
       this.platformManagedIds.add(envId)
 
@@ -322,7 +347,7 @@ export class EnvironmentRegistry {
         alwaysOn: localBootstrap?.descriptor?.alwaysOn ?? undefined,
       }
       this.entries.set(envId, primaryEntry)
-      if (this.primaryBearerToken) {
+      if (this.reusedPrimaryDaemon && this.primaryBearerToken) {
         this.ensureSupervisor(primaryEntry)
       }
     }
@@ -353,9 +378,13 @@ export class EnvironmentRegistry {
       }
     }
 
+    let persistedActiveId: string | null = null
     if (rawCatalog) {
       try {
         const parsed = JSON.parse(rawCatalog) as Partial<PersistedCatalogPayload>
+        if (typeof parsed.activeEnvironmentId === 'string') {
+          persistedActiveId = parsed.activeEnvironmentId
+        }
         for (const removedId of parsed.removedRelayEnvironmentIds ?? []) {
           this.removedRelayIds.add(removedId)
         }
@@ -370,7 +399,9 @@ export class EnvironmentRegistry {
       }
     }
 
-    if (!this.entries.has(this.activeEnvironmentId)) {
+    if (!safeIsTauriRuntime() && persistedActiveId && this.entries.has(persistedActiveId)) {
+      this.activeEnvironmentId = persistedActiveId
+    } else if (!this.entries.has(this.activeEnvironmentId)) {
       const firstId = this.entries.keys().next().value
       if (typeof firstId === 'string') this.activeEnvironmentId = firstId
     }
@@ -467,6 +498,12 @@ export class EnvironmentRegistry {
       this.notify()
     })
     this.supervisors.set(envId, supervisor)
+    const shellController = new EnvironmentShellController({
+      environmentId: envId,
+      supervisor,
+    })
+    this.shellControllers.set(envId, shellController)
+    void shellController.init()
     return supervisor
   }
 
@@ -477,6 +514,7 @@ export class EnvironmentRegistry {
     const payload: PersistedCatalogPayload = {
       entries: persistedEntries,
       removedRelayEnvironmentIds: Array.from(this.removedRelayIds),
+      activeEnvironmentId: this.activeEnvironmentId,
     }
     await clientPrivateStoreWrite('catalog', JSON.stringify(payload))
   }
@@ -493,7 +531,18 @@ export class EnvironmentRegistry {
   setActiveEnvironment(environmentId: EnvironmentId): void {
     if (this.activeEnvironmentId === environmentId) return
     this.activeEnvironmentId = environmentId
+    if (!safeIsTauriRuntime()) {
+      void this.persistCatalog()
+    }
     this.notify()
+  }
+
+  getShellController(environmentId: EnvironmentId): EnvironmentShellController | undefined {
+    return this.shellControllers.get(environmentId)
+  }
+
+  getShellState(environmentId: EnvironmentId): EnvironmentShellState {
+    return this.shellControllers.get(environmentId)?.getState() ?? EMPTY_SHELL_STATE
   }
 
   isActiveHostPhysicalCapable(): boolean {
@@ -530,7 +579,7 @@ export class EnvironmentRegistry {
     const tasks: Array<Promise<void>> = []
     for (const [envId, entry] of this.entries) {
       if (!entry.enabled) continue
-      if (entry.target.kind === 'PrimaryLocal' && safeIsTauriRuntime() && !this.primaryBearerToken) {
+      if (this.isEmbeddedPrimaryLocal(envId)) {
         tasks.push(
           fetchHostResourcesViaRpc().then((snap) => {
             if (snap) {
@@ -773,8 +822,11 @@ export class EnvironmentRegistry {
       this.removedRelayIds.add(environmentId)
     }
     const sup = this.supervisors.get(environmentId)
+    const shellCtrl = this.shellControllers.get(environmentId)
     this.supervisors.delete(environmentId)
+    this.shellControllers.delete(environmentId)
     this.states.delete(environmentId)
+    shellCtrl?.dispose()
     sup?.dispose()
 
     for (const route of connectionRoutes(entry)) {
@@ -862,8 +914,11 @@ export class EnvironmentRegistry {
       await this.vault.removeRelayToken(envId)
       if (remaining.length === 0) {
         const sup = this.supervisors.get(envId)
+        const shellCtrl = this.shellControllers.get(envId)
         this.supervisors.delete(envId)
+        this.shellControllers.delete(envId)
         this.states.delete(envId)
+        shellCtrl?.dispose()
         sup?.dispose()
         this.entries.delete(envId)
       } else if (remaining.length !== connectionRoutes(entry).length) {
@@ -955,7 +1010,7 @@ export class EnvironmentRegistry {
     if (!entry) {
       throw new Error(`Environment ${environmentId} is not registered.`)
     }
-    if (entry.target.kind === 'PrimaryLocal' && safeIsTauriRuntime() && !this.primaryBearerToken) {
+    if (this.isEmbeddedPrimaryLocal(environmentId)) {
       return api.getSettings()
     }
     const session = this.supervisors.get(environmentId)?.getSession()
@@ -982,7 +1037,7 @@ export class EnvironmentRegistry {
     if (!entry) {
       throw new Error(`Environment ${environmentId} is not registered.`)
     }
-    if (entry.target.kind === 'PrimaryLocal' && safeIsTauriRuntime() && !this.primaryBearerToken) {
+    if (this.isEmbeddedPrimaryLocal(environmentId)) {
       return api.saveSettings(settings, expectedVersion)
     }
     const session = this.supervisors.get(environmentId)?.getSession()
@@ -1000,6 +1055,10 @@ export class EnvironmentRegistry {
   }
 
   dispose(): void {
+    for (const shellCtrl of this.shellControllers.values()) {
+      shellCtrl.dispose()
+    }
+    this.shellControllers.clear()
     for (const sup of this.supervisors.values()) {
       sup.dispose()
     }

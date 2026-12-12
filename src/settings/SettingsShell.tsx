@@ -80,6 +80,7 @@ import {
 import { WebSearchPanel } from './WebSearchPanel'
 import { ImChannelsTab } from './im/ImChannelsTab'
 import { RemoteAccessTab } from './remote/RemoteAccessTab'
+import { KivioLinkEnvironmentsSection } from './remote/KivioLinkEnvironmentsSection'
 
 import type { SettingsTab } from './public/tabs'
 
@@ -866,7 +867,7 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
 
   const zh = lang === 'zh'
   const isRemoteWeb = typeof document !== 'undefined' && document.documentElement.dataset.remoteWeb === '1'
-  const remoteHiddenTabs = new Set(['hotkeys', 'computerControl', 'translate', 'lens', 'remote', 'backup'])
+  const remoteHiddenTabs = new Set(['hotkeys', 'computerControl', 'translate', 'lens', 'backup'])
   // 分组只决定导航里的排列；标签页 id 与各页内容不变。
   const allNavGroups = [
     {
@@ -1333,7 +1334,9 @@ export const SettingsShell = forwardRef<SettingsShellHandle, SettingsShellProps>
               <ImChannelsTab lang={lang} />
             )}
 
-            {!isRemoteWeb && activeTab === 'remote' && <RemoteAccessTab lang={lang} />}
+            {activeTab === 'remote' && (
+              isRemoteWeb ? <KivioLinkEnvironmentsSection lang={lang} /> : <RemoteAccessTab lang={lang} />
+            )}
 
             {!isRemoteWeb && activeTab === 'computerControl' && (
               <ComputerControlTab lang={lang} tools={settings.chatTools} onChange={updateChatTools} />

@@ -69,15 +69,18 @@ pub fn live_set_system_prompt(app: &AppHandle, conversation: &Conversation) -> O
 }
 
 pub fn create_set(app: &AppHandle, mut set: ChatSet) -> Result<ChatSet, String> {
-    let _catalog = catalog_mutation_lock();
-    validate_set_id(&set.id)?;
-    set.name = normalize_set_name(&set.name)?;
-    let mut index = load_set_index(app)?;
-    if index.sets.iter().any(|item| item.name == set.name) {
-        return Err("集名称已存在".to_string());
+    {
+        let _catalog = catalog_mutation_lock();
+        validate_set_id(&set.id)?;
+        set.name = normalize_set_name(&set.name)?;
+        let mut index = load_set_index(app)?;
+        if index.sets.iter().any(|item| item.name == set.name) {
+            return Err("集名称已存在".to_string());
+        }
+        index.sets.insert(0, set.clone());
+        save_set_index(app, &index)?;
     }
-    index.sets.insert(0, set.clone());
-    save_set_index(app, &index)?;
+    crate::remote_web::record_shell_set_upserted(app, &set);
     Ok(set)
 }
 
@@ -129,6 +132,8 @@ pub fn update_set(
     index.sets[pos].updated_at = chrono::Local::now().timestamp();
     let set = index.sets[pos].clone();
     save_set_index(app, &index)?;
+    drop(_catalog);
+    crate::remote_web::record_shell_set_upserted(app, &set);
     Ok(set)
 }
 
@@ -143,6 +148,7 @@ pub async fn delete_set(app: &AppHandle, set_id: &str) -> Result<(), String> {
         index.sets.remove(pos);
         save_set_index(app, &index)?;
     }
+    crate::remote_web::record_shell_set_deleted(app, set_id);
     clear_set_from_conversations(app, set_id).await
 }
 

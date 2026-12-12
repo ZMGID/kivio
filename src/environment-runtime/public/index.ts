@@ -268,3 +268,10 @@ export {
 
 export { useEnvironmentRuntimeSnapshot } from '../useEnvironmentRuntime'
 
+export {
+  createRegistrySessionSource,
+  installDesktopMultiEnvironmentBridge,
+  resetSignedEnvironmentAssetCacheForTest,
+  resolveSignedEnvironmentAssetUrl,
+  SIGNED_ASSET_REFRESH_SKEW_MS,
+} from '../activeEnvironmentBridge'

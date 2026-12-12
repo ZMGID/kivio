@@ -501,6 +501,66 @@ export function KivioLinkEnvironmentsSection({ lang }: { lang: Lang }) {
               />
             </SettingRow>
 
+            <SettingRow
+              label={
+                zh
+                  ? '跨设备活动提醒（脱敏状态同步）'
+                  : 'Agent awareness notifications (redacted)'
+              }
+              description={
+                zh
+                  ? '当回合开始、等待审批/输入、完成或异常时同步脱敏摘要；绝不上传提示词、代码或文件内容。'
+                  : 'Publishes redacted run status (running, waiting, completed, failed); never sends prompts, code, or files.'
+              }
+            >
+              <Toggle
+                checked={hostSnap.config.notificationsEnabled ?? true}
+                ariaLabel={
+                  zh
+                    ? '跨设备活动提醒（脱敏状态同步）'
+                    : 'Agent awareness notifications (redacted)'
+                }
+                disabled={busy}
+                onChange={(notificationsEnabled) =>
+                  void runAction(async () => {
+                    setHostSnap(
+                      await hostKivioLinkApi.update({ notificationsEnabled }),
+                    )
+                  })
+                }
+              />
+            </SettingRow>
+
+            <SettingRow
+              label={
+                zh
+                  ? '本机离线时暂存外部 Webhook'
+                  : 'Hold inbound webhooks while offline'
+              }
+              description={
+                zh
+                  ? '当本机休眠或断网时由 Kivio Link 暂存 Webhook 请求（上限 64 条 / 24 小时），重连后自动唤醒投递。'
+                  : 'Queues up to 64 inbound webhooks for 24h while this host is offline and drains automatically upon reconnect.'
+              }
+            >
+              <Toggle
+                checked={hostSnap.config.holdWebhooksWhileOffline ?? false}
+                ariaLabel={
+                  zh
+                    ? '本机离线时暂存外部 Webhook'
+                    : 'Hold inbound webhooks while offline'
+                }
+                disabled={busy}
+                onChange={(holdWebhooksWhileOffline) =>
+                  void runAction(async () => {
+                    setHostSnap(
+                      await hostKivioLinkApi.update({ holdWebhooksWhileOffline }),
+                    )
+                  })
+                }
+              />
+            </SettingRow>
+
             {hostSnap.config.requireConnectDeviceApproval && (
               <SettingRow
                 stack

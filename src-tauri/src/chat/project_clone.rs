@@ -146,11 +146,13 @@ pub(crate) async fn clone_project_checked(
         created_at: now,
         updated_at: now,
     };
-    register_project(
+    let created = register_project(
         &projects_file_path(app)?,
         project,
         ProjectRoot::Cloned(&staged),
-    )
+    )?;
+    crate::remote_web::record_shell_project_upserted(app, &created);
+    Ok(created)
 }
 
 #[cfg(test)]

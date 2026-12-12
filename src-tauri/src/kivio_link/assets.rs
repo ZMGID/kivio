@@ -18,6 +18,7 @@ use super::crypto::constant_time_eq;
 use super::storage::{ensure_private_dir, kivio_link_dir, read_private_json, write_private_json};
 
 pub const ASSET_ROUTE_PREFIX: &str = "/api/v1/assets";
+pub const PREVIEW_ROUTE_PREFIX: &str = "/api/v1/preview/signed";
 pub const ASSET_TTL_MS: i64 = 60 * 60 * 1000;
 pub const ASSET_BUCKET_MS: i64 = 30 * 60 * 1000;
 const ASSET_SIGNING_KEY_FILE: &str = "asset_signing_key.json";
@@ -108,6 +109,11 @@ enum SignedAssetClaims {
         entry_name: String,
         dev: u64,
         ino: u64,
+        exp_ms: i64,
+    },
+    HtmlPreview {
+        v: u8,
+        preview_path: String,
         exp_ms: i64,
     },
 }
@@ -269,6 +275,38 @@ pub fn issue_signed_asset_url(
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("Invalid asset path".into());
     }
+    if let Some(preview_raw) = trimmed
+        .strip_prefix("kivio-preview:")
+        .or_else(|| trimmed.strip_prefix("preview:"))
+    {
+        let preview_path = preview_raw.trim().trim_start_matches('/');
+        if preview_path.is_empty()
+            || preview_path.contains(['\r', '\n', '\\', '\0'])
+            || Path::new(preview_path)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err("Invalid HTML preview path".into());
+        }
+        let exp_ms = bucket_asset_expiry_ms(now_ms);
+        let claims = SignedAssetClaims::HtmlPreview {
+            v: 1,
+            preview_path: preview_path.to_owned(),
+            exp_ms,
+        };
+        let payload_json =
+            serde_json::to_vec(&claims).map_err(|e| format!("encode preview claims: {e}"))?;
+        let encoded_payload = URL_SAFE_NO_PAD.encode(&payload_json);
+        let sig = signer.sign_payload(&encoded_payload);
+        let token = format!("{encoded_payload}.{sig}");
+        let relative_url = format!("{PREVIEW_ROUTE_PREFIX}/{token}");
+        return Ok(SignedAssetUrlResult {
+            url: relative_url.clone(),
+            relative_url,
+            expires_at: exp_ms,
+            file_name: "preview.html".into(),
+        });
+    }
     let raw_path = Path::new(trimmed);
     if raw_path
         .components()
@@ -292,8 +330,8 @@ pub fn issue_signed_asset_url(
     let canonical_file = candidate
         .canonicalize()
         .map_err(|_| "Asset file not found or inaccessible".to_owned())?;
-    let meta = fs::metadata(&canonical_file)
-        .map_err(|_| "Asset metadata unavailable".to_owned())?;
+    let meta =
+        fs::metadata(&canonical_file).map_err(|_| "Asset metadata unavailable".to_owned())?;
     if !meta.is_file() {
         return Err("Asset must be a regular file".into());
     }
@@ -348,8 +386,7 @@ pub fn issue_signed_asset_url(
             .remove(b'.')
             .remove(b'_')
             .remove(b'~');
-    let encoded_name =
-        percent_encoding::utf8_percent_encode(&file_name, ASSET_FILENAME_ENCODE_SET);
+    let encoded_name = percent_encoding::utf8_percent_encode(&file_name, ASSET_FILENAME_ENCODE_SET);
     let relative_url = format!("{ASSET_ROUTE_PREFIX}/{token}/{encoded_name}");
 
     Ok(SignedAssetUrlResult {
@@ -490,7 +527,8 @@ pub fn resolve_signed_asset(
             }
 
             // Relative static dependency inside the HTML attachment's directory!
-            if is_denied_sensitive_path(rel_tail) || !is_allowed_html_subresource_extension(rel_tail)
+            if is_denied_sensitive_path(rel_tail)
+                || !is_allowed_html_subresource_extension(rel_tail)
             {
                 return None;
             }
@@ -520,6 +558,33 @@ pub fn resolve_signed_asset(
                 expires_at: exp_ms,
             })
         }
+        SignedAssetClaims::HtmlPreview { .. } => None,
+    }
+}
+
+pub fn resolve_signed_preview(signer: &AssetSigner, token: &str, now_ms: i64) -> Option<String> {
+    let (encoded_payload, sig) = token.split_once('.')?;
+    if encoded_payload.is_empty() || sig.is_empty() || !signer.verify_payload(encoded_payload, sig)
+    {
+        return None;
+    }
+    let payload_bytes = URL_SAFE_NO_PAD.decode(encoded_payload).ok()?;
+    match serde_json::from_slice::<SignedAssetClaims>(&payload_bytes).ok()? {
+        SignedAssetClaims::HtmlPreview {
+            v,
+            preview_path,
+            exp_ms,
+        } if v == 1
+            && exp_ms > now_ms
+            && !preview_path.is_empty()
+            && !preview_path.contains(['\r', '\n', '\\', '\0'])
+            && !Path::new(&preview_path)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir)) =>
+        {
+            Some(preview_path)
+        }
+        _ => None,
     }
 }
 
@@ -545,7 +610,11 @@ mod tests {
         let sqlite = root.join("conversations/conv_1/chat.sqlite");
 
         fs::write(&img, b"png-bytes").unwrap();
-        fs::write(&html, b"<!doctype html><html><link rel='stylesheet' href='sub/chart.css'></html>").unwrap();
+        fs::write(
+            &html,
+            b"<!doctype html><html><link rel='stylesheet' href='sub/chart.css'></html>",
+        )
+        .unwrap();
         fs::write(&css, b"body { color: green; }").unwrap();
         fs::write(&secret1, b"{}").unwrap();
         fs::write(&secret2, b"{}").unwrap();
@@ -597,7 +666,8 @@ mod tests {
             .split('/')
             .next()
             .unwrap();
-        let resolved = resolve_signed_asset(&signer, root, &[], token, Some("plot.png"), t2).unwrap();
+        let resolved =
+            resolve_signed_asset(&signer, root, &[], token, Some("plot.png"), t2).unwrap();
         assert_eq!(resolved.mime_type, "image/png");
 
         // 3. Replacing `plot.png` with a new inode (atomic rename / swapped file) invalidates `(dev, ino)`!
@@ -643,14 +713,43 @@ mod tests {
         assert!(!dep_res.is_html_document);
         assert!(dep_res.mime_type.contains("css"));
 
-        assert!(resolve_signed_asset(
+        assert!(
+            resolve_signed_asset(&signer, root, &[], html_token, Some("../chat.sqlite"), t1)
+                .is_none()
+        );
+
+        // 5. 30m-bucketed signed HTML preview tokens resolve cleanly and reject traversal / expiry!
+        let preview_a = issue_signed_asset_url(
             &signer,
             root,
+            "preview:render/conv_1/htmlrender-12345678-1234-1234-1234-123456789abc",
             &[],
-            html_token,
-            Some("../chat.sqlite"),
-            t1
+            false,
+            t1,
         )
-        .is_none());
+        .unwrap();
+        let preview_b = issue_signed_asset_url(
+            &signer,
+            root,
+            "kivio-preview:render/conv_1/htmlrender-12345678-1234-1234-1234-123456789abc",
+            &[],
+            false,
+            t2,
+        )
+        .unwrap();
+        assert_eq!(preview_a.url, preview_b.url);
+        assert_eq!(preview_a.expires_at % ASSET_BUCKET_MS, 0);
+        let preview_token = preview_a
+            .relative_url
+            .strip_prefix("/api/v1/preview/signed/")
+            .unwrap();
+        assert_eq!(
+            resolve_signed_preview(&signer, preview_token, t2).as_deref(),
+            Some("render/conv_1/htmlrender-12345678-1234-1234-1234-123456789abc")
+        );
+        assert!(resolve_signed_preview(&signer, preview_token, preview_a.expires_at + 1).is_none());
+        assert!(
+            issue_signed_asset_url(&signer, root, "preview:../secret", &[], false, t1).is_err()
+        );
     }
 }

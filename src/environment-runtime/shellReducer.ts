@@ -689,6 +689,8 @@ export function normalizeShellStoredEvent(raw: unknown): ShellStreamDeltaEvent |
   const isDeleted =
     eventType.endsWith('deleted') ||
     eventType.endsWith('removed') ||
+    eventType.includes('delete') ||
+    eventType.includes('remove') ||
     payload === null ||
     payloadRec?.deleted === true
 
@@ -699,21 +701,32 @@ export function normalizeShellStoredEvent(raw: unknown): ShellStreamDeltaEvent |
       if (isDeleted) {
         return { kind: 'thread.removed', sequence, threadId: aggregateId }
       }
-      if (eventType.includes('patch') && rowRec) {
+      const isUpsert = eventType === 'upserted' || eventType.endsWith('.upserted')
+      const isFullThreadRow =
+        rowRec !== null &&
+        !eventType.includes('patch') &&
+        typeof rowRec.title === 'string' &&
+        (isUpsert || rowRec.createdAt !== undefined || rowRec.created_at !== undefined)
+      if (!isFullThreadRow && rowRec) {
         const patchSource = normalizeShellThreadRow({ id: aggregateId, ...rowRec })
         const patch: ShellThreadPatch = {
-          ...(rowRec.title !== undefined ? { title: patchSource.title } : {}),
-          ...(rowRec.status !== undefined || rowRec.isRunning !== undefined
+          ...(typeof rowRec.title === 'string' ? { title: patchSource.title } : {}),
+          ...(rowRec.status !== undefined || rowRec.isRunning !== undefined || rowRec.is_running !== undefined
             ? { status: patchSource.status }
             : {}),
-          ...(rowRec.pinned !== undefined || rowRec.isPinned !== undefined
+          ...(rowRec.pinned !== undefined || rowRec.isPinned !== undefined || rowRec.is_pinned !== undefined
             ? { pinned: patchSource.pinned }
             : {}),
           ...(rowRec.unread !== undefined ? { unread: Boolean(rowRec.unread) } : {}),
-          ...(rowRec.updatedAt !== undefined ? { updatedAt: patchSource.updatedAt } : {}),
+          ...(rowRec.updatedAt !== undefined || rowRec.updated_at !== undefined
+            ? { updatedAt: patchSource.updatedAt }
+            : {}),
           ...(rowRec.preview !== undefined && typeof rowRec.preview === 'string'
             ? { preview: rowRec.preview }
             : {}),
+        }
+        if (Object.keys(patch).length === 0) {
+          return { kind: 'cursor', sequence }
         }
         return {
           kind: 'thread.patched',
@@ -737,7 +750,7 @@ export function normalizeShellStoredEvent(raw: unknown): ShellStreamDeltaEvent |
     case 'project': {
       if (!aggregateId) return { kind: 'cursor', sequence }
       if (isDeleted) return { kind: 'project.removed', sequence, projectId: aggregateId }
-      if (rowRec) {
+      if (rowRec && (typeof rowRec.name === 'string' || typeof rowRec.title === 'string')) {
         return {
           kind: 'project.updated',
           sequence,
@@ -749,7 +762,7 @@ export function normalizeShellStoredEvent(raw: unknown): ShellStreamDeltaEvent |
     case 'set': {
       if (!aggregateId) return { kind: 'cursor', sequence }
       if (isDeleted) return { kind: 'set.removed', sequence, setId: aggregateId }
-      if (rowRec) {
+      if (rowRec && typeof rowRec.name === 'string') {
         return {
           kind: 'set.updated',
           sequence,
@@ -761,7 +774,7 @@ export function normalizeShellStoredEvent(raw: unknown): ShellStreamDeltaEvent |
     case 'bot': {
       if (!aggregateId) return { kind: 'cursor', sequence }
       if (isDeleted) return { kind: 'bot.removed', sequence, botId: aggregateId }
-      if (rowRec) {
+      if (rowRec && (isPlainRecord(rowRec.bot) || typeof rowRec.name === 'string')) {
         return {
           kind: 'bot.updated',
           sequence,

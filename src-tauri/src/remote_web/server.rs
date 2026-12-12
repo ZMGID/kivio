@@ -9,7 +9,9 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{
     ConnectInfo, DefaultBodyLimit, FromRequestParts, Path as AxumPath, Query, Request, State,
 };
-use axum::http::{header, request::Parts, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{
+    header, request::Parts, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
+};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -118,8 +120,12 @@ fn router<B: RemoteBackend>(state: Arc<ServerState<B>>) -> Router {
         .route("/shell", get(http_shell_stream::<B>))
         .route("/asset", get(private_file::<B>))
         .route("/assets/{token}", get(signed_asset_exact::<B>))
-        .route("/assets/{token}/{*filename}", get(signed_asset_with_tail::<B>))
+        .route(
+            "/assets/{token}/{*filename}",
+            get(signed_asset_with_tail::<B>),
+        )
         .route("/preview", get(html_preview::<B>))
+        .route("/preview/signed/{token}", get(signed_html_preview::<B>))
         .route("/preview/tunnel", get(preview_loopback_tunnel::<B>))
         .route("/cloud/link-proof", post(cloud_link_proof::<B>))
         .route("/cloud/health", post(cloud_health::<B>))
@@ -400,6 +406,7 @@ fn is_cross_origin_capable_route(path: &str, headers: &HeaderMap, uri: &Uri) -> 
         || path == "/api/v1/oauth/token"
         || path == "/api/v1/descriptor"
         || path.starts_with("/api/v1/assets/")
+        || path.starts_with("/api/v1/preview/signed/")
         || path.starts_with("/api/v1/cloud/")
         || path == "/peer/v1"
         || path.starts_with("/peer/v1/")
@@ -593,8 +600,9 @@ async fn validate_host_and_cors<B: RemoteBackend>(
             || path.starts_with("/peer/v1/")
             || path.starts_with("/hooks/"));
     let trusted_tunnel = is_trusted_tunnel_req(&request, &state);
-    let cross_origin_ok =
-        trusted_tunnel || is_options || is_cross_origin_capable_route(path, request.headers(), request.uri());
+    let cross_origin_ok = trusted_tunnel
+        || is_options
+        || is_cross_origin_capable_route(path, request.headers(), request.uri());
 
     if cross_origin_ok {
         if !trusted_tunnel && !valid_syntactic_host(request.headers()) {
@@ -620,7 +628,10 @@ async fn validate_host_and_cors<B: RemoteBackend>(
 
 async fn protect_mutations(request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    let exempt_from_cookie_csrf = request.extensions().get::<TrustedTunnelExtension>().is_some()
+    let exempt_from_cookie_csrf = request
+        .extensions()
+        .get::<TrustedTunnelExtension>()
+        .is_some()
         || has_explicit_token_auth(request.headers())
         || path == "/api/v1/oauth/token"
         || path == "/oauth/token"
@@ -766,16 +777,17 @@ async fn descriptor<B: RemoteBackend>(
     ([(header::CACHE_CONTROL, "no-store")], Json(desc))
 }
 
-async fn host_resources<B: RemoteBackend>(
-    _: UnifiedAuth,
-) -> Result<impl IntoResponse, ApiError> {
+async fn host_resources<B: RemoteBackend>(_: UnifiedAuth) -> Result<impl IntoResponse, ApiError> {
     let snap = tokio::task::spawn_blocking(sample_host_resources)
         .await
         .map_err(|_| ApiError::internal())?;
     Ok(Json(snap))
 }
 
-fn parse_oauth_token_body(headers: &HeaderMap, body: &Bytes) -> Result<OAuthTokenRequest, Response> {
+fn parse_oauth_token_body(
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<OAuthTokenRequest, Response> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -790,7 +802,9 @@ fn parse_oauth_token_body(headers: &HeaderMap, body: &Bytes) -> Result<OAuthToke
         serde_json::from_value::<OAuthTokenRequest>(Value::Object(map)).map_err(|err| {
             (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": "invalid_request", "message": err.to_string() })),
+                Json(
+                    json!({ "ok": false, "error": "invalid_request", "message": err.to_string() }),
+                ),
             )
                 .into_response()
         })
@@ -798,7 +812,9 @@ fn parse_oauth_token_body(headers: &HeaderMap, body: &Bytes) -> Result<OAuthToke
         serde_json::from_slice::<OAuthTokenRequest>(body).map_err(|err| {
             (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": "invalid_request", "message": err.to_string() })),
+                Json(
+                    json!({ "ok": false, "error": "invalid_request", "message": err.to_string() }),
+                ),
             )
                 .into_response()
         })
@@ -953,10 +969,11 @@ async fn issue_ticket<B: RemoteBackend>(
     if session.method == AuthSessionMethod::Cookie {
         let gateway = Arc::clone(&state.gateway);
         let sid = session.session_id;
-        let ticket = tokio::task::spawn_blocking(move || gateway.auth.lock().issue_ws_ticket(sid, now))
-            .await
-            .map_err(|_| ApiError::internal())?
-            .ok_or_else(unauthorized)?;
+        let ticket =
+            tokio::task::spawn_blocking(move || gateway.auth.lock().issue_ws_ticket(sid, now))
+                .await
+                .map_err(|_| ApiError::internal())?
+                .ok_or_else(unauthorized)?;
         return Ok(Json(json!({
             "ticket": ticket,
             "expiresAt": (now + WS_TICKET_TTL).timestamp_millis(),
@@ -1054,7 +1071,9 @@ fn classify_rpc_command_for_shell(
                 .to_owned();
             (ShellAggregateKind::Conversation, first, true)
         }
-        "chat_create_project" | "chat_update_project" | "chat_delete_project"
+        "chat_create_project"
+        | "chat_update_project"
+        | "chat_delete_project"
         | "chat_reorder_projects" => (
             ShellAggregateKind::Project,
             str_arg("projectId", "project_id")
@@ -1149,7 +1168,11 @@ async fn execute_rpc_with_receipts<B: RemoteBackend>(
                 CommandReceiptStatus::Rejected => {
                     let err_val = existing
                         .error
-                        .and_then(|s| serde_json::from_str::<Value>(&s).ok().or(Some(Value::String(s))))
+                        .and_then(|s| {
+                            serde_json::from_str::<Value>(&s)
+                                .ok()
+                                .or(Some(Value::String(s)))
+                        })
                         .unwrap_or_else(|| Value::String("Command previously rejected".into()));
                     return Err(ApiError(StatusCode::BAD_REQUEST, err_val));
                 }
@@ -1158,6 +1181,7 @@ async fn execute_rpc_with_receipts<B: RemoteBackend>(
     }
 
     let is_local_admin = session.is_local_admin();
+    let seq_before = state.gateway.kivio_link().shell().latest_sequence();
     let rpc_res = tokio::select! {
         result = state.backend.rpc(cmd.clone(), Value::Object(args.clone()), is_local_admin) => result,
         _ = state.shutdown.cancelled() => return Err(ApiError::internal()),
@@ -1171,8 +1195,10 @@ async fn execute_rpc_with_receipts<B: RemoteBackend>(
             };
             let (agg_kind, agg_id, is_shell_mutation) =
                 classify_rpc_command_for_shell(&cmd, &args, json_text);
+            let seq_after = state.gateway.kivio_link().shell().latest_sequence();
+            let domain_emitted = seq_after > seq_before;
 
-            let mut recorded_seq = None;
+            let mut recorded_seq = domain_emitted.then_some(seq_after);
             if let Some(cid) = &normalized_cid {
                 if let Ok(receipt) = state.gateway.kivio_link().shell().record_command_outcome(
                     cid,
@@ -1182,16 +1208,27 @@ async fn execute_rpc_with_receipts<B: RemoteBackend>(
                     CommandReceiptStatus::Accepted,
                     json_text,
                     None,
-                    true,
+                    !domain_emitted,
                 ) {
                     recorded_seq = Some(receipt.result_sequence);
                 }
-            } else if is_shell_mutation {
+            } else if is_shell_mutation && !domain_emitted {
+                let is_delete = cmd.contains("delete") || cmd.contains("remove");
+                let fallback_type = if is_delete {
+                    format!("{}.deleted", agg_kind.as_str())
+                } else {
+                    format!("{}.patched", agg_kind.as_str())
+                };
+                let fallback_payload = if is_delete {
+                    json!({ "id": agg_id, "aggregateId": agg_id, "deleted": true, "commandType": cmd })
+                } else {
+                    json!({ "id": agg_id, "aggregateId": agg_id, "commandType": cmd })
+                };
                 if let Ok(ev) = state.gateway.kivio_link().shell().record_event(
                     agg_kind,
                     &agg_id,
-                    &cmd,
-                    json!({ "commandType": cmd, "aggregateId": agg_id }),
+                    &fallback_type,
+                    fallback_payload,
                     false,
                     false,
                     true,
@@ -1206,8 +1243,8 @@ async fn execute_rpc_with_receipts<B: RemoteBackend>(
             if let Some(cid) = &normalized_cid {
                 if api_err.0 == StatusCode::BAD_REQUEST {
                     let (agg_kind, agg_id, _) = classify_rpc_command_for_shell(&cmd, &args, None);
-                    let err_str = serde_json::to_string(&api_err.1)
-                        .unwrap_or_else(|_| api_err.1.to_string());
+                    let err_str =
+                        serde_json::to_string(&api_err.1).unwrap_or_else(|_| api_err.1.to_string());
                     let _ = state.gateway.kivio_link().shell().record_command_outcome(
                         cid,
                         agg_kind,
@@ -1269,7 +1306,12 @@ async fn rpc<B: RemoteBackend>(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShellQuery {
-    #[serde(default, alias = "resume_from", alias = "afterSequence", alias = "after_sequence")]
+    #[serde(
+        default,
+        alias = "resume_from",
+        alias = "afterSequence",
+        alias = "after_sequence"
+    )]
     resume_from: Option<u64>,
     #[serde(default, alias = "omit_idle_subagents")]
     omit_idle_subagents: Option<bool>,
@@ -1321,7 +1363,10 @@ async fn http_shell_stream<B: RemoteBackend>(
             through_sequence,
             changes,
         } => {
-            let rows = state.backend.resolve_shell_change_rows(changes.clone()).await;
+            let rows = state
+                .backend
+                .resolve_shell_change_rows(changes.clone())
+                .await;
             Ok(Json(json!({
                 "mode": "changes",
                 "sequence": sequence,
@@ -1694,6 +1739,38 @@ async fn html_preview<B: RemoteBackend>(
     parts.headers.append(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("frame-ancestors 'self'"),
+    );
+    Ok(Response::from_parts(parts, Body::from(body)))
+}
+
+async fn signed_html_preview<B: RemoteBackend>(
+    State(state): State<Arc<ServerState<B>>>,
+    AxumPath(token): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let now_ms = Utc::now().timestamp_millis();
+    let preview_path = state
+        .gateway
+        .kivio_link()
+        .resolve_preview(&token, now_ms)
+        .ok_or_else(ApiError::forbidden)?;
+    let app = state.app.clone().ok_or_else(ApiError::internal)?;
+    let encoded_path =
+        percent_encoding::utf8_percent_encode(&preview_path, percent_encoding::NON_ALPHANUMERIC);
+    let request = axum::http::Request::builder()
+        .uri(format!("/{encoded_path}"))
+        .body(Vec::new())
+        .map_err(|_| ApiError::internal())?;
+    let response = tokio::task::spawn_blocking(move || crate::html_preview::serve(&app, request))
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let (mut parts, body) = response.into_parts();
+    parts.headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=1800"),
+    );
+    parts.headers.insert(
+        HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("cross-origin"),
     );
     Ok(Response::from_parts(parts, Body::from(body)))
 }

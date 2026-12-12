@@ -19,7 +19,10 @@ pub mod tunnel;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use self::assets::{issue_signed_asset_url, resolve_signed_asset, AssetSigner, ResolvedSignedAsset, SignedAssetUrlResult};
+use self::assets::{
+    issue_signed_asset_url, resolve_signed_asset, resolve_signed_preview, AssetSigner,
+    ResolvedSignedAsset, SignedAssetUrlResult,
+};
 use self::auth::EnvironmentAuthStore;
 use self::environment::EnvironmentDescriptorService;
 use self::shell::ShellStateStore;
@@ -125,6 +128,10 @@ impl KivioLinkEngine {
             tail_path,
             now_ms,
         )
+    }
+
+    pub fn resolve_preview(&self, token: &str, now_ms: i64) -> Option<String> {
+        resolve_signed_preview(&self.asset_signer, token, now_ms)
     }
 
     pub async fn shutdown(&self) {

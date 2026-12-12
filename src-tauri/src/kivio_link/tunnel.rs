@@ -35,9 +35,7 @@ use super::crypto::{
     TUNNEL_AUTH_TYP,
 };
 use super::environment::{EnvironmentDescriptorService, ExecutionEnvironmentDescriptor};
-use super::storage::{
-    ensure_private_dir, kivio_link_dir, read_private_json, write_private_json,
-};
+use super::storage::{ensure_private_dir, kivio_link_dir, read_private_json, write_private_json};
 
 pub const DEFAULT_KIVIO_LINK_URL: &str = "https://api.eastforceglobal.com/kivio-link";
 pub const CLOUD_LINK_CONFIG_FILE: &str = "cloud_link.json";
@@ -67,10 +65,7 @@ pub enum TunnelFrame {
         initial_stream_window: u32,
     },
     #[serde(rename_all = "camelCase")]
-    Ping {
-        seq: u64,
-        sent_at_ms: i64,
-    },
+    Ping { seq: u64, sent_at_ms: i64 },
     #[serde(rename_all = "camelCase")]
     Pong {
         seq: u64,
@@ -146,15 +141,9 @@ pub enum TunnelFrame {
         reason: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
-    StreamWindowUpdate {
-        stream_id: u32,
-        delta_bytes: u32,
-    },
+    StreamWindowUpdate { stream_id: u32, delta_bytes: u32 },
     #[serde(rename_all = "camelCase")]
-    StreamReset {
-        stream_id: u32,
-        reason: String,
-    },
+    StreamReset { stream_id: u32, reason: String },
 }
 
 impl TunnelFrame {
@@ -364,7 +353,12 @@ impl TunnelFrame {
             Self::StreamWindowUpdate {
                 stream_id,
                 delta_bytes,
-            } => (12, *stream_id, json!({ "deltaBytes": delta_bytes }), Vec::new()),
+            } => (
+                12,
+                *stream_id,
+                json!({ "deltaBytes": delta_bytes }),
+                Vec::new(),
+            ),
             Self::StreamReset { stream_id, reason } => {
                 (13, *stream_id, json!({ "reason": reason }), Vec::new())
             }
@@ -386,7 +380,10 @@ impl TunnelFrame {
             return Err("tunnel binary frame shorter than 10-byte header".into());
         }
         if buf[0] != 1 {
-            return Err(format!("unsupported tunnel binary frame version {}", buf[0]));
+            return Err(format!(
+                "unsupported tunnel binary frame version {}",
+                buf[0]
+            ));
         }
         let tag = buf[1];
         let stream_id = u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]);
@@ -458,7 +455,9 @@ impl TunnelFrame {
                 path_and_query: str_field("pathAndQuery"),
                 headers: headers_field(),
                 subprotocols: serde_json::from_value(
-                    meta.get("subprotocols").cloned().unwrap_or_else(|| json!([])),
+                    meta.get("subprotocols")
+                        .cloned()
+                        .unwrap_or_else(|| json!([])),
                 )
                 .unwrap_or_default(),
             },
@@ -480,7 +479,10 @@ impl TunnelFrame {
             11 => Self::WsClose {
                 stream_id,
                 code: meta.get("code").and_then(Value::as_u64).map(|v| v as u16),
-                reason: meta.get("reason").and_then(Value::as_str).map(str::to_owned),
+                reason: meta
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             },
             12 => Self::StreamWindowUpdate {
                 stream_id,
@@ -566,7 +568,7 @@ impl Default for StoredCloudLinkConfig {
             endpoint: None,
             label: None,
             hold_webhooks_while_offline: false,
-            notifications_enabled: false,
+            notifications_enabled: true,
             pending_host_request: None,
         }
     }
@@ -639,7 +641,11 @@ struct UpdateRestartMarker {
 pub fn write_update_restart_marker(app_data_dir: &Path) -> Result<(), String> {
     let path = kivio_link_dir(app_data_dir).join(UPDATE_RESTART_MARKER_FILE);
     let expires_at_ms = Utc::now().timestamp_millis() + UPDATE_RESTART_TTL_MS;
-    write_private_json(&path, &UpdateRestartMarker { expires_at_ms }, "update_restart")
+    write_private_json(
+        &path,
+        &UpdateRestartMarker { expires_at_ms },
+        "update_restart",
+    )
 }
 
 pub fn consume_update_restart_marker(app_data_dir: &Path) -> bool {
@@ -733,7 +739,8 @@ impl RelayClientLedger {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !name.ends_with(".json") || !name[..name.len() - 5].bytes().all(|b| b.is_ascii_digit())
+            if !name.ends_with(".json")
+                || !name[..name.len() - 5].bytes().all(|b| b.is_ascii_digit())
             {
                 continue;
             }
@@ -826,7 +833,13 @@ fn stop_orphan_process(client: &RecordedProcessIdentity) -> bool {
 #[cfg(target_os = "macos")]
 fn observe_process(pid: u32) -> Option<ObservedProcess> {
     let out = std::process::Command::new("/bin/ps")
-        .args(["-ww", "-o", "pid=,stat=,lstart=,args=", "-p", &pid.to_string()])
+        .args([
+            "-ww",
+            "-o",
+            "pid=,stat=,lstart=,args=",
+            "-p",
+            &pid.to_string(),
+        ])
         .env("LC_ALL", "C")
         .env("TZ", "UTC")
         .stdin(std::process::Stdio::null())
@@ -862,9 +875,7 @@ fn observe_process(pid: u32) -> Option<ObservedProcess> {
     let fields: Vec<&str> = stat[close_paren + 1..].split_whitespace().collect();
     let start_time = fields.get(19)?.to_string();
     let cmdline = fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
-    let command = cmdline
-        .trim_end_matches('\0')
-        .replace('\0', " ");
+    let command = cmdline.trim_end_matches('\0').replace('\0', " ");
     Some(ObservedProcess {
         start_time,
         command,
@@ -936,6 +947,7 @@ pub struct KivioLinkHostConnector {
     config: Mutex<StoredCloudLinkConfig>,
     runtime: Mutex<ConnectorRuntime>,
     reconcile_tx: watch::Sender<u64>,
+    snapshot_listener: Mutex<Option<Arc<dyn Fn(KivioLinkHostSnapshot) + Send + Sync>>>,
 }
 
 impl KivioLinkHostConnector {
@@ -965,8 +977,23 @@ impl KivioLinkHostConnector {
                 ..Default::default()
             }),
             reconcile_tx,
+            snapshot_listener: Mutex::new(None),
         });
         Ok(svc)
+    }
+
+    pub fn set_snapshot_listener(
+        &self,
+        listener: Arc<dyn Fn(KivioLinkHostSnapshot) + Send + Sync>,
+    ) {
+        *self.snapshot_listener.lock() = Some(listener);
+    }
+
+    fn notify_snapshot_changed(&self) {
+        let listener = self.snapshot_listener.lock().clone();
+        if let Some(listener) = listener {
+            listener(self.snapshot());
+        }
     }
 
     pub fn signing_key(&self) -> &EnvironmentSigningKey {
@@ -977,11 +1004,7 @@ impl KivioLinkHostConnector {
         self.runtime.lock().internal_ws_secret.clone()
     }
 
-    pub fn attach_local_server(
-        self: &Arc<Self>,
-        router: Router,
-        local_ws_port: Option<u16>,
-    ) {
+    pub fn attach_local_server(self: &Arc<Self>, router: Router, local_ws_port: Option<u16>) {
         let should_spawn = {
             let mut rt = self.runtime.lock();
             rt.local_router = Some(router);
@@ -1017,7 +1040,11 @@ impl KivioLinkHostConnector {
         let cfg = self.config.lock().clone();
         let (tunnel_connected, tunnel_generation, last_error) = {
             let rt = self.runtime.lock();
-            (rt.tunnel_connected, rt.tunnel_generation, rt.last_error.clone())
+            (
+                rt.tunnel_connected,
+                rt.tunnel_generation,
+                rt.last_error.clone(),
+            )
         };
         let now_ms = Utc::now().timestamp_millis();
         let req_approval = self.auth_store.require_connect_device_approval();
@@ -1121,13 +1148,19 @@ impl KivioLinkHostConnector {
         .map_err(|e| (401, e.message))?;
 
         if claims.environment_id != env_id {
-            return Err((401, "Environment ID mismatch in cloud health request".into()));
+            return Err((
+                401,
+                "Environment ID mismatch in cloud health request".into(),
+            ));
         }
         if !self
             .auth_store
             .consume_cloud_replay_guard("health", &claims.nonce, &jti, now_ms)
         {
-            return Err((409, "Cloud health request nonce/jti already consumed".into()));
+            return Err((
+                409,
+                "Cloud health request nonce/jti already consumed".into(),
+            ));
         }
 
         let bound = self
@@ -1210,7 +1243,12 @@ impl KivioLinkHostConnector {
                     .map(str::to_owned)
             })
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| (400, "Missing clientProofKeyThumbprint in mint request".into()))?;
+            .ok_or_else(|| {
+                (
+                    400,
+                    "Missing clientProofKeyThumbprint in mint request".into(),
+                )
+            })?;
 
         if !self
             .auth_store
@@ -1296,11 +1334,15 @@ impl KivioLinkHostConnector {
         }
 
         let mut cfg = self.config.lock().clone();
-        if let Some(relay_url) = input.relay_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        if let Some(relay_url) = input
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
             cfg.relay_url = normalize_relay_issuer(relay_url);
         }
-        if let Some(label) = input.label {
+        if let Some(ref label) = input.label {
             let trimmed = label.trim();
             cfg.label = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
@@ -1313,6 +1355,10 @@ impl KivioLinkHostConnector {
         if let Some(enabled) = input.enabled {
             cfg.enabled = enabled;
         }
+
+        let prefs_dirty = input.label.is_some()
+            || input.hold_webhooks_while_offline.is_some()
+            || input.notifications_enabled.is_some();
 
         // Direct link with user's Kivio Link account token!
         if let Some(cloud_token) = input
@@ -1332,9 +1378,29 @@ impl KivioLinkHostConnector {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let pending = self.create_unattended_host_request(&cfg.relay_url, email).await?;
+            let pending = self
+                .create_unattended_host_request(&cfg.relay_url, email)
+                .await?;
             cfg.pending_host_request = Some(pending);
             cfg.enabled = input.enabled.unwrap_or(true);
+        } else if prefs_dirty {
+            if let Some(cred) = cfg.environment_credential.as_deref() {
+                let env_id = self.descriptor_service.environment_id();
+                if let Ok(client) = build_relay_http_client(&cfg.relay_url, Duration::from_secs(10))
+                {
+                    let base = normalize_relay_issuer(&cfg.relay_url);
+                    let _ = client
+                        .post(format!("{base}/api/v1/environments/{env_id}/preferences"))
+                        .bearer_auth(cred)
+                        .json(&json!({
+                            "label": cfg.label,
+                            "holdWebhooksWhileOffline": cfg.hold_webhooks_while_offline,
+                            "notificationsEnabled": cfg.notifications_enabled,
+                        }))
+                        .send()
+                        .await;
+                }
+            }
         }
 
         self.save_config(cfg)?;
@@ -1385,11 +1451,13 @@ impl KivioLinkHostConnector {
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<Value>()
-                .await
-                .ok()
-                .and_then(|v| v.get("challenge").and_then(Value::as_str).map(str::to_owned)),
+            Ok(resp) if resp.status().is_success() => {
+                resp.json::<Value>().await.ok().and_then(|v| {
+                    v.get("challenge")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            }
             _ => None,
         };
 
@@ -1413,14 +1481,22 @@ impl KivioLinkHostConnector {
         if !link_resp.status().is_success() {
             let status = link_resp.status();
             let text = link_resp.text().await.unwrap_or_default();
-            return Err(format!("Kivio Link /environments/link failed ({status}): {text}"));
+            return Err(format!(
+                "Kivio Link /environments/link failed ({status}): {text}"
+            ));
         }
         let body: Value = link_resp
             .json()
             .await
             .map_err(|e| format!("parse link response: {e}"))?;
 
-        Ok(apply_link_response(base_cfg, &base, &relay_issuer, health_mint_pk, &body))
+        Ok(apply_link_response(
+            base_cfg,
+            &base,
+            &relay_issuer,
+            health_mint_pk,
+            &body,
+        ))
     }
 
     async fn create_unattended_host_request(
@@ -1466,7 +1542,9 @@ impl KivioLinkHostConnector {
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            return Err(format!("Kivio Link host-requests failed ({status}): {text}"));
+            return Err(format!(
+                "Kivio Link host-requests failed ({status}): {text}"
+            ));
         }
         let body: Value = resp
             .json()
@@ -1505,8 +1583,9 @@ impl KivioLinkHostConnector {
         })
     }
 
-    /// Publishes a strictly redacted `AgentAwareness` status update (`running` / `waiting_approval` /
-    /// `waiting_input` / `null`) signed with `ACTIVITY_PUBLISH_TYP`. Zero prompts or code ever leave the host!
+    /// Publishes a strictly redacted `AgentAwareness` status update (`running` / `waiting_for_approval` /
+    /// `waiting_for_input` / `completed` / `failed` / `null`) signed with `ACTIVITY_PUBLISH_TYP`.
+    /// Zero prompts, code, tool parameters, or raw error messages ever leave the host!
     pub fn observe_protocol_for_awareness(&self, event: &crate::chat::protocol::ChatProtocolEvent) {
         let cfg = self.config.lock().clone();
         if !cfg.enabled || !cfg.notifications_enabled {
@@ -1526,27 +1605,31 @@ impl KivioLinkHostConnector {
         let (thread_id, state_val): (String, Option<Value>) = match event {
             crate::chat::protocol::ChatProtocolEvent::Run(env) => {
                 use crate::chat::protocol::ChatRunEvent;
-                let phase_and_headline = match &env.event {
-                    ChatRunEvent::RunStarted { .. } => Some(("running", "Agent running")),
+                let phase_headline_detail: Option<(&str, &str, Option<&str>)> = match &env.event {
+                    ChatRunEvent::RunStarted { .. } => Some(("running", "Agent running", None)),
                     ChatRunEvent::ToolApprovalRequested { .. }
                     | ChatRunEvent::SessionConsentRequested => {
-                        Some(("waiting_for_approval", "Waiting for approval"))
+                        Some(("waiting_for_approval", "Waiting for approval", None))
                     }
                     ChatRunEvent::UserPromptRequested { .. } => {
-                        Some(("waiting_for_input", "Waiting for input"))
+                        Some(("waiting_for_input", "Waiting for input", None))
                     }
                     ChatRunEvent::ToolApprovalWithdrawn { .. }
                     | ChatRunEvent::UserPromptResolved { .. } => {
-                        Some(("running", "Agent running"))
+                        Some(("running", "Agent running", None))
                     }
-                    ChatRunEvent::RunCompleted { .. }
-                    | ChatRunEvent::RunCancelled { .. }
-                    | ChatRunEvent::RunFailed { .. } => None,
+                    ChatRunEvent::RunCompleted { .. } => {
+                        Some(("completed", "Turn completed", None))
+                    }
+                    ChatRunEvent::RunFailed { .. } => {
+                        Some(("failed", "Turn failed", Some("The agent run failed.")))
+                    }
+                    ChatRunEvent::RunCancelled { .. } => None,
                     _ => return,
                 };
                 let tid = env.conversation_id.clone();
-                let st = phase_and_headline.map(|(phase, headline)| {
-                    json!({
+                let st = phase_headline_detail.map(|(phase, headline, detail)| {
+                    let mut obj = json!({
                         "environmentId": env_id,
                         "threadId": tid,
                         "projectTitle": host_label,
@@ -1555,7 +1638,11 @@ impl KivioLinkHostConnector {
                         "headline": headline,
                         "modelTitle": "Kivio Agent",
                         "updatedAt": Utc::now().to_rfc3339(),
-                    })
+                    });
+                    if let (Some(detail_text), Some(map)) = (detail, obj.as_object_mut()) {
+                        map.insert("detail".into(), Value::String(detail_text.to_owned()));
+                    }
+                    obj
                 });
                 (tid, st)
             }
@@ -1578,10 +1665,14 @@ impl KivioLinkHostConnector {
             return;
         };
         let relay_url_for_task = cfg.relay_url.clone();
-        let url = format!("{}/api/v1/activity/publish", cfg.relay_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/api/v1/activity/publish",
+            cfg.relay_url.trim_end_matches('/')
+        );
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                if let Ok(client) = build_relay_http_client(&relay_url_for_task, Duration::from_secs(8))
+                if let Ok(client) =
+                    build_relay_http_client(&relay_url_for_task, Duration::from_secs(8))
                 {
                     let _ = client
                         .post(url)
@@ -1628,7 +1719,15 @@ impl KivioLinkHostConnector {
             }
             let cfg = self.config.lock().clone();
             if !cfg.enabled {
-                self.runtime.lock().tunnel_connected = false;
+                let was_connected = {
+                    let mut rt = self.runtime.lock();
+                    let prev = rt.tunnel_connected;
+                    rt.tunnel_connected = false;
+                    prev
+                };
+                if was_connected {
+                    self.notify_snapshot_changed();
+                }
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = rx.changed() => {
@@ -1644,12 +1743,14 @@ impl KivioLinkHostConnector {
                     match self.poll_and_claim_host_request(&cfg, pending).await {
                         Ok(Some(linked_cfg)) => {
                             let _ = self.save_config(linked_cfg);
+                            self.notify_snapshot_changed();
                             backoff = Duration::from_secs(1);
                             continue;
                         }
                         Ok(None) => {}
                         Err(err) => {
                             self.runtime.lock().last_error = Some(err);
+                            self.notify_snapshot_changed();
                         }
                     }
                     tokio::select! {
@@ -1676,6 +1777,7 @@ impl KivioLinkHostConnector {
                         rt.tunnel_connected = false;
                         rt.last_error = Some(err);
                     }
+                    self.notify_snapshot_changed();
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = rx.changed() => {
@@ -1689,6 +1791,7 @@ impl KivioLinkHostConnector {
             }
         }
         self.runtime.lock().tunnel_connected = false;
+        self.notify_snapshot_changed();
     }
 
     async fn poll_and_claim_host_request(
@@ -1715,7 +1818,10 @@ impl KivioLinkHostConnector {
             }),
         )?;
         let resp = client
-            .get(format!("{base}/api/v1/host-requests/{}", pending.request_id))
+            .get(format!(
+                "{base}/api/v1/host-requests/{}",
+                pending.request_id
+            ))
             .header("X-Kivio-Host-Proof", &poll_proof)
             .send()
             .await
@@ -1745,7 +1851,10 @@ impl KivioLinkHostConnector {
             .await
             .map_err(|e| format!("claim approved host request: {e}"))?;
         if !claim_resp.status().is_success() {
-            return Err(format!("claim host request returned HTTP {}", claim_resp.status()));
+            return Err(format!(
+                "claim host request returned HTTP {}",
+                claim_resp.status()
+            ));
         }
         let claim_body: Value = claim_resp.json().await.map_err(|e| e.to_string())?;
         let mut next = apply_link_response(cfg, &base, &base, None, &claim_body);
@@ -1823,6 +1932,25 @@ impl KivioLinkHostConnector {
         let Some(router) = router else {
             return Err("local host router not attached yet".into());
         };
+        self.notify_snapshot_changed();
+
+        if cfg.hold_webhooks_while_offline {
+            let wake_relay = cfg.relay_url.clone();
+            let wake_cred = cred.to_owned();
+            let wake_env_id = env_id.clone();
+            tokio::spawn(async move {
+                if let Ok(client) = build_relay_http_client(&wake_relay, Duration::from_secs(8)) {
+                    let base = normalize_relay_issuer(&wake_relay);
+                    let _ = client
+                        .post(format!(
+                            "{base}/api/v1/environments/{wake_env_id}/hooks/wake"
+                        ))
+                        .bearer_auth(wake_cred)
+                        .send()
+                        .await;
+                }
+            });
+        }
 
         let (mut ws_sink, mut ws_source) = ws_stream.split();
         let (out_tx, mut out_rx) = mpsc::channel::<TunnelFrame>(256);
@@ -1988,6 +2116,7 @@ impl KivioLinkHostConnector {
         };
 
         self.runtime.lock().tunnel_connected = false;
+        self.notify_snapshot_changed();
         res
     }
 }
@@ -2483,10 +2612,9 @@ mod tests {
             );
 
             let json_str = serde_json::to_string(&frame).unwrap();
-            let decoded_json =
-                TunnelFrame::decode_ws_message(&WsMessage::Text(json_str.into()))
-                    .unwrap()
-                    .unwrap();
+            let decoded_json = TunnelFrame::decode_ws_message(&WsMessage::Text(json_str.into()))
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 frame.payload_bytes().unwrap(),
                 decoded_json.payload_bytes().unwrap()
@@ -2501,5 +2629,119 @@ mod tests {
         write_update_restart_marker(dir.path()).unwrap();
         assert!(consume_update_restart_marker(dir.path()));
         assert!(!consume_update_restart_marker(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn awareness_defaults_enabled_and_publishes_redacted_completed_failed_and_cancel_clear() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use std::sync::Arc;
+        use tokio::sync::Mutex as AsyncMutex;
+
+        assert!(
+            StoredCloudLinkConfig::default().notifications_enabled,
+            "StoredCloudLinkConfig must default notifications_enabled to true"
+        );
+
+        let received = Arc::new(AsyncMutex::new(Vec::<Value>::new()));
+        let app =
+            Router::new()
+                .route(
+                    "/api/v1/activity/publish",
+                    post(
+                        |State(store): State<Arc<AsyncMutex<Vec<Value>>>>,
+                         Json(body): Json<Value>| async move {
+                            store.lock().await.push(body);
+                            Json(json!({ "ok": true }))
+                        },
+                    ),
+                )
+                .with_state(Arc::clone(&received));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let desc = Arc::new(
+            EnvironmentDescriptorService::new(dir.path().to_path_buf(), "Studio Host".into())
+                .unwrap(),
+        );
+        let auth = Arc::new(EnvironmentAuthStore::load_or_init(dir.path()).unwrap());
+        let connector = KivioLinkHostConnector::load(dir.path().to_path_buf(), desc, auth).unwrap();
+
+        let relay_url = format!("http://{addr}");
+        connector
+            .save_config(StoredCloudLinkConfig {
+                enabled: true,
+                relay_url: relay_url.clone(),
+                relay_issuer: Some(relay_url),
+                environment_credential: Some("env-cred-test".into()),
+                label: Some("Studio Host".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        use crate::chat::protocol::{
+            ChatProtocolEvent, ChatProtocolScope, ChatRunEvent, ChatRunEventEnvelope,
+            CHAT_PROTOCOL_VERSION,
+        };
+        let mk_run_ev = |event: ChatRunEvent| {
+            ChatProtocolEvent::Run(ChatRunEventEnvelope {
+                protocol_version: CHAT_PROTOCOL_VERSION,
+                scope: ChatProtocolScope::Run,
+                conversation_id: "conv_awareness_1".into(),
+                run_id: "run_1".into(),
+                seq: 1,
+                base_revision: 1,
+                message_id: "msg_1".into(),
+                event,
+            })
+        };
+
+        connector.observe_protocol_for_awareness(&mk_run_ev(ChatRunEvent::RunCompleted {
+            full: String::new(),
+            conversation_revision: 2,
+        }));
+        connector.observe_protocol_for_awareness(&mk_run_ev(ChatRunEvent::RunFailed {
+            error: "sensitive /Users/private/secret_key stacktrace".into(),
+            full: String::new(),
+            conversation_revision: 2,
+        }));
+        connector.observe_protocol_for_awareness(&mk_run_ev(ChatRunEvent::RunCancelled {
+            full: String::new(),
+            conversation_revision: 2,
+        }));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if received.lock().await.len() >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("3 awareness updates published");
+
+        let payloads = received.lock().await.clone();
+        let phases: Vec<Option<String>> = payloads
+            .iter()
+            .map(|p| {
+                p.get("state")
+                    .and_then(|s| s.get("phase"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert!(phases.contains(&Some("completed".into())));
+        assert!(phases.contains(&Some("failed".into())));
+        assert!(phases.contains(&None));
+
+        let raw_serialized = serde_json::to_string(&payloads).unwrap();
+        assert!(
+            !raw_serialized.contains("secret_key"),
+            "failed run awareness must redact raw error strings"
+        );
     }
 }

@@ -459,6 +459,7 @@ pub fn try_service<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::State<'_, Bo
 pub fn emit_changed<R: Runtime>(app: &AppHandle<R>) {
     if let Some(bots) = try_service(app) {
         if let Ok(snapshot) = bots.store.snapshot() {
+            crate::remote_web::record_shell_bots_snapshot(app, &snapshot);
             let _ = app.emit(CHANGED_EVENT, snapshot);
         }
     }
@@ -799,6 +800,7 @@ pub async fn create_bot_and_home_chat_with_kickoff(
         .find(|s| s.bot.id == refreshed_bot.id)
         .cloned()
         .ok_or_else(|| "读取新建 Bot 快照失败".to_string())?;
+    crate::remote_web::record_shell_bots_snapshot(app, &snapshot);
     let _ = app.emit(CHANGED_EVENT, snapshot);
     Ok((summary, home_conv))
 }
@@ -977,6 +979,7 @@ pub async fn update_bot_and_sync(
         .find(|s| s.bot.id == bot_id)
         .cloned()
         .ok_or_else(|| "读取更新后的 Bot 快照失败".to_string())?;
+    crate::remote_web::record_shell_bots_snapshot(app, &snapshot);
     let _ = app.emit(CHANGED_EVENT, snapshot);
     Ok(summary)
 }
@@ -1053,6 +1056,7 @@ pub async fn delete_bot_and_cleanup(app: &AppHandle, bot_id: &str) -> Result<(),
     bots.memory_turns.evict_bot(bot_id);
     bots.context_cache.evict_conversations(&roots);
     bots.home_locks.lock().remove(bot_id);
+    crate::remote_web::record_shell_bot_deleted(app, bot_id);
     emit_changed(app);
     drop(retirements);
     Ok(())

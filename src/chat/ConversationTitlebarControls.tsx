@@ -205,7 +205,7 @@ export const ConversationTitlebarControls = memo(function ConversationTitlebarCo
       </div>
       <div className="min-w-5 flex-1" data-tauri-drag-region />
       <div className="flex min-w-0 shrink items-center justify-end gap-1">
-        {conversationId && !isRemoteWebSession() && !(conversation?.moved_to ?? conversation?.movedTo) && onOpenHandoff && (
+        {conversationId && !(conversation?.moved_to ?? conversation?.movedTo) && onOpenHandoff && (
           <div className="shrink-0" data-tauri-drag-region="false">
             <IconButton
               label={zh ? '在另一台设备上继续' : 'Continue on another machine'}

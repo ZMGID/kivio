@@ -3,7 +3,11 @@ import { listen } from '@tauri-apps/api/event'
 
 export function safeIsTauriRuntime(): boolean {
   if (typeof window === 'undefined') return false
-  if (typeof document !== 'undefined' && document.documentElement?.dataset?.remoteWeb === '1') {
+  if (
+    typeof document !== 'undefined' &&
+    (document.documentElement?.dataset?.remoteWeb === '1' ||
+      Boolean(document.querySelector?.('meta[name="kivio-remote-web"]')))
+  ) {
     return false
   }
   return '__TAURI_INTERNALS__' in window
