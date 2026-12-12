@@ -123,7 +123,7 @@ export function classifyDirectAddress(hostname: string, tailscaleHint = false): 
 
 /**
  * Joins `relativePath` onto `baseUrl` while preserving any sub-path prefix
- * (e.g. `https://api.eastforceglobal.com/kivio-link/t/<envId>/` + `/oauth/token`).
+ * (e.g. `https://link.kivio-desktop.xyz/t/<envId>/` + `/oauth/token`).
  */
 export function joinBaseUrlPath(baseUrl: string, relativePath: string): string {
   const parsed = new URL(baseUrl)

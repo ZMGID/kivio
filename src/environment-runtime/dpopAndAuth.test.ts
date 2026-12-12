@@ -49,9 +49,9 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
     expect(key.verificationCode).toMatch(/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/)
     expect(connectDeviceVerificationCode(key.thumbprint)).toBe(key.verificationCode)
 
-    const subPathUrl = 'https://api.eastforceglobal.com/kivio-link/t/env-workstation/oauth/token?foo=1#frag'
+    const subPathUrl = 'https://link.kivio-desktop.xyz/t/env-workstation/oauth/token?foo=1#frag'
     expect(normalizeDpopHtu(subPathUrl)).toBe(
-      'https://api.eastforceglobal.com/kivio-link/t/env-workstation/oauth/token',
+      'https://link.kivio-desktop.xyz/t/env-workstation/oauth/token',
     )
 
     const proof = await createDpopProof({
@@ -71,7 +71,7 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
     expect(header.jwk).toEqual(key.publicJwk)
     expect(payload.htm).toBe('POST')
     expect(payload.htu).toBe(
-      'https://api.eastforceglobal.com/kivio-link/t/env-workstation/oauth/token',
+      'https://link.kivio-desktop.xyz/t/env-workstation/oauth/token',
     )
     expect(payload.iat).toBe(1_700_000_000)
     expect(typeof payload.ath).toBe('string')
@@ -250,12 +250,12 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
   it('handles OAuth Device Flow status, startDeviceAuth, pollDeviceToken, and registry.setCloudSession', async () => {
     expect(
       buildKivioLinkOAuthStartUrl({
-        relayUrl: 'https://api.eastforceglobal.com/kivio-link/',
+        relayUrl: 'https://link.kivio-desktop.xyz/',
         provider: 'google',
         userCode: 'ABCD-1234',
       }),
     ).toBe(
-      'https://api.eastforceglobal.com/kivio-link/api/v1/auth/google/start?user_code=ABCD-1234',
+      'https://link.kivio-desktop.xyz/api/v1/auth/google/start?user_code=ABCD-1234',
     )
 
     let pollStep = 0
@@ -279,9 +279,9 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
           JSON.stringify({
             device_code: 'dc-unit-1',
             user_code: 'ZXCV-9876',
-            verification_uri: 'https://api.eastforceglobal.com/kivio-link/device',
+            verification_uri: 'https://link.kivio-desktop.xyz/device',
             verification_uri_complete:
-              'https://api.eastforceglobal.com/kivio-link/device?user_code=ZXCV-9876',
+              'https://link.kivio-desktop.xyz/device?user_code=ZXCV-9876',
             expires_in: 600,
             interval: 4,
           }),
@@ -334,7 +334,7 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
       throw new Error(`Unexpected fetch URL: ${url}`)
     })
 
-    const status = await kivioLinkCloudApi.status('https://api.eastforceglobal.com/kivio-link')
+    const status = await kivioLinkCloudApi.status('https://link.kivio-desktop.xyz')
     expect(status.passwordAuthEnabled).toBe(false)
     expect(status.oauthProviders).toEqual([
       { id: 'google', enabled: true },
@@ -342,19 +342,19 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
     ])
 
     const deviceGrant = await kivioLinkCloudApi.startDeviceAuth({
-      relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+      relayUrl: 'https://link.kivio-desktop.xyz',
     })
     expect(deviceGrant.deviceCode).toBe('dc-unit-1')
     expect(deviceGrant.userCode).toBe('ZXCV-9876')
 
     const firstPoll = await kivioLinkCloudApi.pollDeviceToken({
-      relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+      relayUrl: 'https://link.kivio-desktop.xyz',
       deviceCode: deviceGrant.deviceCode,
     })
     expect(firstPoll).toEqual({ status: 'pending' })
 
     const secondPoll = await kivioLinkCloudApi.pollDeviceToken({
-      relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+      relayUrl: 'https://link.kivio-desktop.xyz',
       deviceCode: deviceGrant.deviceCode,
     })
     expect(secondPoll).toMatchObject({
@@ -365,7 +365,7 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
 
     await expect(
       kivioLinkCloudApi.pollDeviceToken({
-        relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+        relayUrl: 'https://link.kivio-desktop.xyz',
         deviceCode: deviceGrant.deviceCode,
       }),
     ).rejects.toBeInstanceOf(KivioLinkHttpError)
@@ -374,7 +374,7 @@ describe('ES256 DPoP Crypto, Pairing Fragment Wipe & Authorization Service', () 
     await registry.setCloudSession({
       user: { id: 'u-oauth-1', email: 'oauth@eastforce.io', displayName: 'OAuth User' },
       accessToken: 'oauth-session-tok-1',
-      relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+      relayUrl: 'https://link.kivio-desktop.xyz',
       expiresAt: Date.now() + 3_600_000,
     })
     expect(registry.getCloudAccessToken()).toBe('oauth-session-tok-1')

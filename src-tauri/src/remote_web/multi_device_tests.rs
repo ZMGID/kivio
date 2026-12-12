@@ -1093,8 +1093,8 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
                             "environmentCredential": "env_cred_secret_123",
                             "tunnelConnectUrl": st.ws_url,
                             "endpoint": {
-                                "httpBaseUrl": format!("https://api.eastforceglobal.com/kivio-link/t/{env_id}"),
-                                "wsBaseUrl": format!("wss://api.eastforceglobal.com/kivio-link/t/{env_id}"),
+                                "httpBaseUrl": format!("https://link.kivio-desktop.xyz/t/{env_id}"),
+                                "wsBaseUrl": format!("wss://link.kivio-desktop.xyz/t/{env_id}"),
                                 "providerKind": "kivio_tunnel"
                             }
                         }))
@@ -1293,9 +1293,9 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
     )
     .unwrap();
 
-    // 2. Client exchanges `bootstrap_cred` over the Eastforce sub-path tunnel URL!
+    // 2. Client exchanges `bootstrap_cred` over the Kivio Link tunnel URL!
     let external_oauth_url =
-        format!("https://api.eastforceglobal.com/kivio-link/t/{env_id}/oauth/token");
+        format!("https://link.kivio-desktop.xyz/t/{env_id}/oauth/token");
     let tunnel_dpop_proof = client_dpop
         .sign_proof("POST", &external_oauth_url, now_sec, None, None)
         .unwrap();
@@ -1304,12 +1304,12 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
         "POST",
         "/oauth/token",
         vec![
-            ["host".into(), "api.eastforceglobal.com".into()],
+            ["host".into(), "link.kivio-desktop.xyz".into()],
             ["x-forwarded-proto".into(), "https".into()],
-            ["x-forwarded-host".into(), "api.eastforceglobal.com".into()],
+            ["x-forwarded-host".into(), "link.kivio-desktop.xyz".into()],
             [
                 "x-forwarded-prefix".into(),
-                format!("/kivio-link/t/{env_id}"),
+                format!("/t/{env_id}"),
             ],
             ["x-kivio-original-url".into(), external_oauth_url.clone()],
             ["content-type".into(), "application/json".into()],
@@ -1329,7 +1329,7 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
 
     // 3. Client mints WS ticket and opens `/ws/v1` OVER THE REVERSE TUNNEL (`TunnelFrame::WsOpen`)!
     let external_ticket_url =
-        format!("https://api.eastforceglobal.com/kivio-link/t/{env_id}/api/v1/auth/ws-ticket");
+        format!("https://link.kivio-desktop.xyz/t/{env_id}/api/v1/auth/ws-ticket");
     let _ = compute_dpop_access_token_hash(&tunnel_access_token);
     let (t_status, t_bytes) = send_tunnel_http(
         3,
@@ -1363,7 +1363,7 @@ async fn kivio_link_reverse_tunnel_full_roundtrip_and_socks5_preview_loopback_tu
         .unwrap()
         .to_owned();
 
-    let external_ws_htu = format!("https://api.eastforceglobal.com/kivio-link/t/{env_id}/ws/v1");
+    let external_ws_htu = format!("https://link.kivio-desktop.xyz/t/{env_id}/ws/v1");
     let ws_dpop = client_dpop
         .sign_proof("GET", &external_ws_htu, now_sec, None, None)
         .unwrap();

@@ -13,7 +13,7 @@ export function safeIsTauriRuntime(): boolean {
   return '__TAURI_INTERNALS__' in window
 }
 
-export const DEFAULT_KIVIO_LINK_PUBLIC_URL = 'https://api.eastforceglobal.com/kivio-link'
+export const DEFAULT_KIVIO_LINK_PUBLIC_URL = 'https://link.kivio-desktop.xyz'
 
 export type EnvironmentPlatformOs = 'darwin' | 'linux' | 'windows' | 'unknown'
 export type EnvironmentPlatformArch = 'arm64' | 'x64' | 'other'

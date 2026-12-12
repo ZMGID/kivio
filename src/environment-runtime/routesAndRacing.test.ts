@@ -220,8 +220,8 @@ describe('Multi-Route Priority, Anti-Downgrade, 500ms Head-Start Racing & 60s Ho
           environmentId: 'env-1',
           label: 'Studio',
           target: route.target,
-          httpBaseUrl: 'https://api.eastforceglobal.com/kivio-link/t/env-1',
-          socketUrl: 'wss://api.eastforceglobal.com/kivio-link/t/env-1/ws/v1',
+          httpBaseUrl: 'https://link.kivio-desktop.xyz/t/env-1',
+          socketUrl: 'wss://link.kivio-desktop.xyz/t/env-1/ws/v1',
           httpAuthorization: { kind: 'Bearer', token: 'tok' },
         }
         return {
@@ -267,7 +267,7 @@ describe('Multi-Route Priority, Anti-Downgrade, 500ms Head-Start Racing & 60s Ho
           httpBaseUrl:
             chosen.target.kind === 'Direct'
               ? 'http://192.168.1.40:8787'
-              : 'https://api.eastforceglobal.com/kivio-link/t/env-1',
+              : 'https://link.kivio-desktop.xyz/t/env-1',
           socketUrl: 'ws://192.168.1.40:8787/ws/v1',
           httpAuthorization: { kind: 'Bearer', token: 'tok' },
         }

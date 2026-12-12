@@ -40,9 +40,9 @@ describe('KivioLinkEnvironmentsSection UI', () => {
     const startDeviceSpy = vi.spyOn(kivioLinkCloudApi, 'startDeviceAuth').mockResolvedValue({
       deviceCode: 'dc-live-1',
       userCode: 'K7M9-P4Q2',
-      verificationUri: 'https://api.eastforceglobal.com/kivio-link/device',
+      verificationUri: 'https://link.kivio-desktop.xyz/device',
       verificationUriComplete:
-        'https://api.eastforceglobal.com/kivio-link/device?user_code=K7M9-P4Q2',
+        'https://link.kivio-desktop.xyz/device?user_code=K7M9-P4Q2',
       expiresIn: 600,
       interval: 0,
     })
@@ -117,11 +117,11 @@ describe('KivioLinkEnvironmentsSection UI', () => {
     fireEvent.click(googleBtn)
 
     const expectedGoogleUrl =
-      'https://api.eastforceglobal.com/kivio-link/api/v1/auth/google/start?user_code=K7M9-P4Q2'
+      'https://link.kivio-desktop.xyz/api/v1/auth/google/start?user_code=K7M9-P4Q2'
 
     await waitFor(() => {
       expect(startDeviceSpy).toHaveBeenCalledWith({
-        relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+        relayUrl: 'https://link.kivio-desktop.xyz',
         clientId: 'kivio-desktop',
         scope: 'environments:all',
       })
@@ -148,7 +148,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
       expect(pollSpy).toHaveBeenCalled()
       expect(meSpy).toHaveBeenCalledWith(
         {
-          relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+          relayUrl: 'https://link.kivio-desktop.xyz',
           accessToken: 'cloud-tok-123',
         },
         expect.any(AbortSignal),
@@ -227,9 +227,9 @@ describe('KivioLinkEnvironmentsSection UI', () => {
       vi.spyOn(kivioLinkCloudApi, 'startDeviceAuth').mockResolvedValue({
         deviceCode: 'dc-gh-9',
         userCode: 'GH22-XY88',
-        verificationUri: 'https://api.eastforceglobal.com/kivio-link/device',
+        verificationUri: 'https://link.kivio-desktop.xyz/device',
         verificationUriComplete:
-          'https://api.eastforceglobal.com/kivio-link/device?user_code=GH22-XY88',
+          'https://link.kivio-desktop.xyz/device?user_code=GH22-XY88',
         expiresIn: 600,
         interval: 4,
       })
@@ -251,7 +251,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
 
       await waitFor(() => {
         expect(openExternalSpy).toHaveBeenCalledWith(
-          'https://api.eastforceglobal.com/kivio-link/api/v1/auth/github/start?user_code=GH22-XY88',
+          'https://link.kivio-desktop.xyz/api/v1/auth/github/start?user_code=GH22-XY88',
         )
         expect(screen.getByText('GH22-XY88')).toBeTruthy()
       })
@@ -273,7 +273,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
         enabled: true,
         linked: true,
         tunnelConnected: true,
-        relayUrl: 'https://api.eastforceglobal.com/kivio-link',
+        relayUrl: 'https://link.kivio-desktop.xyz',
         label: 'Local Mac',
         requireConnectDeviceApproval: true,
         pendingDeviceApprovals: [
@@ -328,8 +328,8 @@ describe('KivioLinkEnvironmentsSection UI', () => {
             environmentId: 'env-remote-ws',
             label: 'Remote Workstation',
           },
-          httpBaseUrl: 'https://api.eastforceglobal.com/kivio-link/t/env-remote-ws/',
-          socketUrl: 'wss://api.eastforceglobal.com/kivio-link/t/env-remote-ws/ws/v1',
+          httpBaseUrl: 'https://link.kivio-desktop.xyz/t/env-remote-ws/',
+          socketUrl: 'wss://link.kivio-desktop.xyz/t/env-remote-ws/ws/v1',
           httpAuthorization: {
             kind: 'Dpop',
             accessToken: 'dpop-session-tok-77',
@@ -359,7 +359,7 @@ describe('KivioLinkEnvironmentsSection UI', () => {
           environmentId: 'env-remote-ws',
           remotePort: 3000,
           previewWsUrl:
-            'wss://api.eastforceglobal.com/kivio-link/t/env-remote-ws/api/v1/preview/tunnel',
+            'wss://link.kivio-desktop.xyz/t/env-remote-ws/api/v1/preview/tunnel',
           dpopToken: 'dpop-session-tok-77',
         })
       })

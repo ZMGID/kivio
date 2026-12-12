@@ -835,7 +835,7 @@ mod tests {
     fn dpop_es256_verifies_thumbprint_ath_and_detects_clock_skew_only_when_signature_valid() {
         let client = DpopClientKeyPair::generate().unwrap();
         let now = 1_780_000_000i64;
-        let url = "https://api.eastforceglobal.com/kivio-link/t/env-1/oauth/token?foo=bar";
+        let url = "https://link.kivio-desktop.xyz/t/env-1/oauth/token?foo=bar";
         let proof = client
             .sign_proof("POST", url, now, Some("jti-1"), Some("tok_abc"))
             .unwrap();
@@ -843,7 +843,7 @@ mod tests {
         let verified = verify_dpop_proof(DpopVerifyInput {
             proof: Some(&proof),
             method: "POST",
-            url: "https://api.eastforceglobal.com/kivio-link/t/env-1/oauth/token",
+            url: "https://link.kivio-desktop.xyz/t/env-1/oauth/token",
             now_epoch_seconds: now + 10,
             expected_thumbprint: Some(client.thumbprint()),
             expected_access_token: Some("tok_abc"),
@@ -857,7 +857,7 @@ mod tests {
         let skewed_err = verify_dpop_proof(DpopVerifyInput {
             proof: Some(&proof),
             method: "POST",
-            url: "https://api.eastforceglobal.com/kivio-link/t/env-1/oauth/token",
+            url: "https://link.kivio-desktop.xyz/t/env-1/oauth/token",
             now_epoch_seconds: now + 600,
             expected_thumbprint: Some(client.thumbprint()),
             expected_access_token: Some("tok_abc"),
@@ -874,7 +874,7 @@ mod tests {
         let bad_sig_err = verify_dpop_proof(DpopVerifyInput {
             proof: Some(&tampered),
             method: "POST",
-            url: "https://api.eastforceglobal.com/kivio-link/t/env-1/oauth/token",
+            url: "https://link.kivio-desktop.xyz/t/env-1/oauth/token",
             now_epoch_seconds: now + 600,
             expected_thumbprint: None,
             expected_access_token: Some("tok_abc"),
@@ -899,7 +899,7 @@ mod tests {
         let now = 1_780_000_000i64;
         let claims = json!({
             "iss": env_issuer("env-42"),
-            "aud": "https://api.eastforceglobal.com/kivio-link",
+            "aud": "https://link.kivio-desktop.xyz",
             "sub": "env-42",
             "jti": "jti-ed-1",
             "iat": now,
@@ -913,7 +913,7 @@ mod tests {
             key.public_key_pem(),
             MINT_RESPONSE_TYP,
             Some("kivio-env:env-42"),
-            Some("https://api.eastforceglobal.com/kivio-link/"),
+            Some("https://link.kivio-desktop.xyz/"),
             now + 5,
             60,
         )

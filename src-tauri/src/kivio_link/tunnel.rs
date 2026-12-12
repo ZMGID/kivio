@@ -37,7 +37,7 @@ use super::crypto::{
 use super::environment::{EnvironmentDescriptorService, ExecutionEnvironmentDescriptor};
 use super::storage::{ensure_private_dir, kivio_link_dir, read_private_json, write_private_json};
 
-pub const DEFAULT_KIVIO_LINK_URL: &str = "https://api.eastforceglobal.com/kivio-link";
+pub const DEFAULT_KIVIO_LINK_URL: &str = "https://link.kivio-desktop.xyz";
 pub const CLOUD_LINK_CONFIG_FILE: &str = "cloud_link.json";
 pub const UPDATE_RESTART_MARKER_FILE: &str = "update_restart.json";
 pub const RELAY_CLIENTS_DIR: &str = "relay-clients";

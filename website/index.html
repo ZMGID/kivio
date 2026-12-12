@@ -4,10 +4,11 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>Kivio Desktop — Your screen, intelligent.</title>
-<meta name="description" content="Kivio Desktop is an open-source desktop agentic AI app for macOS and Windows. Agentic chat, translation, and screen capture Q&A — with your choice of model provider and locally stored chats." />
+<meta name="description" content="Kivio Desktop is an open-source desktop agentic AI workbench for macOS and Windows. Orchestrate 10+ local coding CLIs, a pure Rust agent engine, resident Bots across 13 IM channels, Kivio Link zero-trust multi-device relay, and screen-level translation, Lens Q&A, and OCR." />
 <meta property="og:title" content="Kivio Desktop" />
-<meta property="og:description" content="Your screen, intelligent. Open-source desktop AI assistant for macOS and Windows." />
+<meta property="og:description" content="Your screen, intelligent. Open-source local multi-CLI orchestration workbench, pure Rust agent engine, and screen-level AI assistant." />
 <meta property="og:type" content="website" />
+<meta property="og:url" content="https://kivio-desktop.xyz" />
 <link rel="icon" type="image/png" href="assets/favicon.png" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -62,8 +63,9 @@
   }
   .brand img { width: 22px; height: 22px; border-radius: 5px; }
   .nav-links { display: flex; gap: 24px; font-size: 13.5px; color: var(--muted); }
-  .nav-links a { transition: color 0.15s; }
+  .nav-links a { display: inline-flex; align-items: center; gap: 4px; transition: color 0.15s; }
   .nav-links a:hover { color: var(--fg); }
+  .nav-links .arr, .foot nav .arr { font-family: var(--mono); font-size: 12px; }
   .nav .spacer { flex: 1; }
   .icon-link { display: inline-flex; color: var(--muted); transition: color 0.15s; }
   .icon-link:hover { color: var(--fg); }
@@ -119,7 +121,7 @@
   }
   html[lang^="zh"] .tagline { font-weight: 300; letter-spacing: 0.04em; }
   .mission {
-    margin-top: 30px; max-width: 460px;
+    margin-top: 30px; max-width: 520px;
     font-size: 14.5px; line-height: 1.8; color: var(--muted);
   }
   .hero-ctas { margin-top: 38px; display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
@@ -176,9 +178,9 @@
     font-size: clamp(2.4rem, 5.6vw, 4.6rem);
     line-height: 0.98; letter-spacing: 0.01em;
   }
-  .product .desc { margin-top: 26px; max-width: 480px; font-size: 15px; line-height: 1.85; color: var(--muted); }
+  .product .desc { margin-top: 26px; max-width: 490px; font-size: 15px; line-height: 1.85; color: var(--muted); }
   .product .desc b { color: var(--fg); font-weight: 600; }
-  .product-links { margin-top: 34px; display: flex; gap: 24px; flex-wrap: wrap; }
+  .product-links { margin-top: 34px; display: flex; align-items: center; gap: 24px; flex-wrap: wrap; }
   .spec-list { border-top: 1px solid var(--border); }
   .spec-row {
     display: grid; grid-template-columns: 130px 1fr; gap: 18px;
@@ -196,7 +198,7 @@
   }
   .code-strip .left { padding: 42px 44px; border-right: 1px solid var(--border); }
   .code-strip h3 { font-family: var(--pixel); font-size: 1.55rem; font-weight: 700; letter-spacing: 0.02em; }
-  .code-strip .left p { margin-top: 16px; font-size: 14px; line-height: 1.8; color: var(--muted); max-width: 380px; }
+  .code-strip .left p { margin-top: 16px; font-size: 14px; line-height: 1.8; color: var(--muted); max-width: 400px; }
   .code-strip .left .product-links { margin-top: 26px; }
   .code-strip .right {
     padding: 42px 44px; font-family: var(--mono); font-size: 13px; line-height: 2.05;
@@ -214,14 +216,15 @@
   /* ============ features grid ============ */
   .feat-head { display: flex; align-items: baseline; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 44px; }
   .feat-head h2 { font-size: clamp(1.7rem, 3vw, 2.4rem); font-weight: 600; letter-spacing: -0.02em; }
-  .feat-head p { font-size: 14px; color: var(--muted); max-width: 380px; }
+  html[lang^="zh"] .feat-head h2 { letter-spacing: 0.02em; line-height: 1.25; }
+  .feat-head p { font-size: 14px; color: var(--muted); max-width: 420px; }
   .grid12 {
     display: grid; grid-template-columns: repeat(4, 1fr);
     gap: 1px; background: var(--border);
     border: 1px solid var(--border);
   }
   .fcell {
-    background: var(--bg); padding: 26px 24px 30px; min-height: 168px;
+    background: var(--bg); padding: 26px 24px 30px; min-height: 176px;
     position: relative; transition: background 0.2s;
   }
   .fcell:hover { background: #fafafa; }
@@ -249,7 +252,7 @@
   }
   html[lang^="zh"] .dark-close h2 { letter-spacing: 0.02em; line-height: 1.25; }
   .dark-close .sub {
-    margin-top: 28px; max-width: 520px;
+    margin-top: 28px; max-width: 540px;
     font-size: 15px; line-height: 1.85; color: rgba(255,255,255,0.6);
   }
   .dark-ctas { margin-top: 44px; display: flex; gap: 22px; align-items: center; flex-wrap: wrap; }
@@ -262,9 +265,11 @@
   .btn-invert:hover { opacity: 0.85; transform: translateY(-1px); }
   .link-invert {
     font-size: 14px; color: rgba(255,255,255,0.85);
+    display: inline-flex; align-items: center; gap: 5px;
     border-bottom: 1px solid transparent; padding-bottom: 1px; transition: border-color 0.15s;
   }
   .link-invert:hover { border-bottom-color: #fff; }
+  .link-invert .arr, .btn-invert .arr, .btn-solid .arr { font-family: var(--mono); font-size: 13px; }
   .dark-close .foot {
     margin-top: 110px; border-top: 1px solid rgba(255,255,255,0.12);
     padding: 34px 0 40px;
@@ -273,8 +278,8 @@
   }
   .dark-close .foot .fb { display: flex; align-items: center; gap: 9px; font-family: var(--mono); letter-spacing: 0.15em; font-size: 12px; color: rgba(255,255,255,0.8); }
   .dark-close .foot .fb img { width: 18px; height: 18px; border-radius: 4px; }
-  .dark-close .foot nav { margin-left: auto; display: flex; gap: 22px; }
-  .dark-close .foot nav a { color: rgba(255,255,255,0.55); transition: color 0.15s; }
+  .dark-close .foot nav { margin-left: auto; display: flex; gap: 22px; flex-wrap: wrap; }
+  .dark-close .foot nav a { display: inline-flex; align-items: center; gap: 4px; color: rgba(255,255,255,0.55); transition: color 0.15s; }
   .dark-close .foot nav a:hover { color: #fff; }
 
   /* ============ reveal ============ */
@@ -311,6 +316,7 @@
       <a href="#product" data-i18n="nav.product">产品</a>
       <a href="#features" data-i18n="nav.features">能力</a>
       <a href="docs/index.html" data-i18n="nav.docs">文档</a>
+      <a href="https://link.kivio-desktop.xyz" target="_blank" rel="noopener"><span>Kivio Link</span><span class="arr">↗</span></a>
       <a href="https://github.com/ZMGID/kivio/releases" target="_blank" rel="noopener" data-i18n="nav.releases">版本</a>
     </nav>
     <div class="spacer"></div>
@@ -329,14 +335,15 @@
   <canvas id="dither" aria-hidden="true"></canvas>
   <div class="hero-veil" aria-hidden="true"></div>
   <div class="wrap hero-inner">
-    <h1 id="brandLine" aria-label="KIVIO DESKTOP">KIVIO DESKTOP</h1>
+    <h1 id="brandLine" aria-label="KIVIO">KIVIO</h1>
     <div class="tagline" id="tagLine" data-i18n-split="hero.tagline">屏幕所至，智能所及。</div>
-    <p class="mission" data-i18n="hero.mission">Kivio Desktop 是一款开源桌面 Agentic AI 应用。智能体对话、划词翻译、屏幕取景问答 —— 使用你选择的模型服务，对话保存在本机。</p>
+    <p class="mission" data-i18n="hero.mission">开源桌面多代理编排工作台。统一调度 10+ 本地编码 CLI 与纯 Rust 内置智能体引擎，连接 13 大消息渠道、Kivio Link 多设备协同与常驻屏幕工具 —— 自选模型，数据留在本机。</p>
     <div class="hero-ctas">
       <a class="btn-solid" href="https://github.com/ZMGID/kivio/releases/latest" target="_blank" rel="noopener"><span data-i18n="hero.cta">下载 Kivio Desktop</span><span class="arr">↓</span></a>
+      <a class="link-plain" href="https://link.kivio-desktop.xyz" target="_blank" rel="noopener"><span>Kivio Link</span><span class="arr">↗</span></a>
       <a class="link-plain" href="https://github.com/ZMGID/kivio" target="_blank" rel="noopener"><span>GitHub</span><span class="arr">↗</span></a>
     </div>
-    <div class="hero-meta" data-i18n="hero.meta">macOS · Windows — GPL-3.0</div>
+    <div class="hero-meta" data-i18n="hero.meta">v4.0 — macOS · Windows · Linux Daemon — ~33 MiB — GPL-3.0</div>
   </div>
   <div class="scroll-hint">SCROLL</div>
 </section>
@@ -344,21 +351,23 @@
 <!-- ================= PRODUCT ================= -->
 <section class="block" id="product">
   <div class="wrap">
-    <div class="eyebrow rv"><span data-i18n="prod.eyebrow">当前产品</span><span class="live" data-i18n="prod.live">持续构建中</span></div>
+    <div class="eyebrow rv"><span data-i18n="prod.eyebrow">当前产品</span><span class="live" data-i18n="prod.live">v4.0 · 持续构建中</span></div>
     <div class="product-grid">
       <div class="product rv">
         <h2>Kivio<br />Desktop</h2>
-        <p class="desc" data-i18n="prod.desc">一个完整的桌面 Agentic AI 工作台。<b>以智能体内核为中心</b>：工具循环、并行子智能体、MCP、Skills、知识库检索，包在一个安静克制的图形界面里。始于一次对话，终于一支舰队。</p>
+        <p class="desc" data-i18n="prod.desc">一个约 33 MiB 的原生桌面 Agentic 工作台。<b>双轨运行时协同</b>：既可在隔离环境中调度 Claude Code、Codex、Antigravity 等 10+ 本地编码 CLI 并行改码与交叉审查，也可由纯 Rust 内置引擎驱动最高 32 路并发子代理、常驻 Bot 数字员工与跨设备代码接力。</p>
         <div class="product-links">
           <a class="btn-solid" href="https://github.com/ZMGID/kivio/releases/latest" target="_blank" rel="noopener"><span data-i18n="prod.dl">下载</span><span class="arr">↓</span></a>
+          <a class="link-plain" href="https://link.kivio-desktop.xyz" target="_blank" rel="noopener"><span>Kivio Link</span><span class="arr">↗</span></a>
           <a class="link-plain" href="https://github.com/ZMGID/kivio/releases" target="_blank" rel="noopener"><span data-i18n="prod.all">全部版本</span><span class="arr">↗</span></a>
         </div>
       </div>
       <dl class="spec-list rv">
-        <div class="spec-row"><dt data-i18n="spec.platform">平台</dt><dd>macOS (Apple Silicon) · Windows 10/11 <span class="m">— Tauri v2, Rust + React</span></dd></div>
-        <div class="spec-row"><dt data-i18n="spec.protocols">协议</dt><dd>OpenAI · Anthropic · Gemini · Responses <span class="m" data-i18n="spec.protocols.m">— 四种原生协议，任意服务商</span></dd></div>
-        <div class="spec-row"><dt data-i18n="spec.agent">智能体</dt><dd data-i18n="spec.agent.d">工具循环 · 并行子智能体 · MCP · Skills · 上下文自动压缩</dd></div>
-        <div class="spec-row"><dt data-i18n="spec.local">本地化</dt><dd data-i18n="spec.local.d">自选供应商 · 无需 Kivio 账号 · 无遥测 · 对话与索引全部本地存储</dd></div>
+        <div class="spec-row"><dt data-i18n="spec.platform">平台</dt><dd>macOS (Apple Silicon) · Windows 10/11 · kivio up <span class="m" data-i18n="spec.platform.m">— Tauri v2, ~33 MiB 原生安装包</span></dd></div>
+        <div class="spec-row"><dt data-i18n="spec.cli">本地 CLI</dt><dd>Claude Code · Codex · Antigravity · Gemini CLI · Pi · OpenCode <span class="m" data-i18n="spec.cli.m">— 10+ 隔离环境与原生会话续聊</span></dd></div>
+        <div class="spec-row"><dt data-i18n="spec.agent">Rust 引擎</dt><dd>kivio-agent-sdk · MCP · Skills <span class="m" data-i18n="spec.agent.m">— 最高 32 路并发子代理，毫秒级热态调度</span></dd></div>
+        <div class="spec-row"><dt data-i18n="spec.mesh">协同与渠道</dt><dd data-i18n="spec.mesh.d">Kivio Link 零信任多设备（ES256 DPoP · 局域网无感热切） · 13 大免公网 IP 消息渠道</dd></div>
+        <div class="spec-row"><dt data-i18n="spec.local">本地优先</dt><dd data-i18n="spec.local.d">四种原生协议 · 密钥池自动轮换 · 无需桌面账号 · 对话、索引与凭据全部本地存储</dd></div>
         <div class="spec-row"><dt data-i18n="spec.license">许可</dt><dd>GPL-3.0 <span class="m" data-i18n="spec.license.m">— 全量开源，逐行可审</span></dd></div>
       </dl>
     </div>
@@ -366,18 +375,19 @@
     <div class="code-strip rv">
       <div class="left">
         <h3 data-i18n="ag.title">Agent Runtime</h3>
-        <p data-i18n="ag.desc">对话不止于回答。智能体自主规划、调用工具、并行派发子智能体，全过程在界面里逐步展开 —— 每一次读文件、跑命令、检索知识库，都看得见、可中断、可追溯。</p>
+        <p data-i18n="ag.desc">内置 Kivio-server 本机 MCP 总线与 kivio-agent-sdk 原生循环。跨 CLI 委派独立工作树改码审查、并发唤醒多路子代理、经 Kivio Link 携带未提交工作区跨机接力 —— 每一步工具调用与行级 Diff 均可观测、可中断、可追溯。</p>
         <div class="product-links">
-          <a class="link-plain" href="https://github.com/ZMGID/kivio" target="_blank" rel="noopener"><span data-i18n="ag.docs">了解更多</span><span class="arr">↗</span></a>
+          <a class="link-plain" href="docs/index.html"><span data-i18n="ag.docs">阅读文档</span><span class="arr">↗</span></a>
+          <a class="link-plain" href="https://link.kivio-desktop.xyz" target="_blank" rel="noopener"><span>Kivio Link</span><span class="arr">↗</span></a>
         </div>
       </div>
       <div class="right" id="termPane">
-        <div><span class="cm">›</span> <span class="pr" data-i18n="ag.l1">把这份销售数据整理成图表，总结三个结论</span></div>
-        <div class="cm" data-i18n="ag.l2">◆ plan · 3 steps · claude-fable-5</div>
-        <div><span class="cm">⚙</span> read <span class="cm">sales_2026_q2.csv</span></div>
-        <div><span class="cm">⚙</span> eval <span class="cm">Python</span></div>
-        <div><span class="cm">⚙</span> task <span class="cm" data-i18n="ag.l5">× 2 并行子智能体 · 区域分析</span></div>
-        <div><span class="ok" data-i18n="ag.l6">✓ 图表已生成</span> <span class="cm">sales_q2.png · 3 insights</span> <span class="cur"></span></div>
+        <div><span class="cm">›</span> <span class="pr" data-i18n="ag.l1">在独立工作树重构鉴权模块，交由 Antigravity 审查并接力至远端主机</span></div>
+        <div class="cm" data-i18n="ag.l2">◆ worktree · feat/dpop-auth · kivio-agent-sdk</div>
+        <div><span class="cm">⚙</span> task <span class="cm" data-i18n="ag.l3">× 4 并发子代理 · 协议与边界扫描</span></div>
+        <div><span class="cm">⚙</span> delegate_task <span class="cm" data-i18n="ag.l4">codex → antigravity · 行级 Diff 独立审查</span></div>
+        <div><span class="cm">⚙</span> kivio_link <span class="cm" data-i18n="ag.l5">dpop+jwt · 脏工作区跨机接力 → studio-linux</span></div>
+        <div><span class="ok" data-i18n="ag.l6">✓ 审查通过并已接力</span> <span class="cm">12 files · +184 -62 · LAN 1.2ms</span> <span class="cur"></span></div>
       </div>
     </div>
   </div>
@@ -389,21 +399,21 @@
     <div class="eyebrow rv"><span data-i18n="feat.eyebrow">能力</span></div>
     <div class="feat-head rv">
       <h2 data-i18n="feat.title">十二项能力，一个工作台之内</h2>
-      <p data-i18n="feat.sub">以智能体为核心，从对话、工具到检索层层展开；屏幕级的轻功能依旧安静地守在热键之后。</p>
+      <p data-i18n="feat.sub">从本地多 CLI 编排、纯 Rust 智能体内核到跨设备零信任协同；屏幕级轻工具依旧安静地守在热键之后。</p>
     </div>
     <div class="grid12">
-      <div class="fcell rv"><span class="idx">01</span><span class="plus">+</span><h3 data-i18n="c1.t">智能体循环</h3><p data-i18n="c1.p">规划、执行、综合。文件、Shell、网页、后台任务一气呵成。</p></div>
-      <div class="fcell rv"><span class="idx">02</span><span class="plus">+</span><h3 data-i18n="c2.t">并行子智能体</h3><p data-i18n="c2.p">一条消息派发多个专职人格，并发执行，结果内联返回。</p></div>
-      <div class="fcell rv"><span class="idx">03</span><span class="plus">+</span><h3 data-i18n="c3.t">MCP 工具</h3><p data-i18n="c3.p">接入任意 Model Context Protocol 服务器，工具即插即用。</p></div>
-      <div class="fcell rv"><span class="idx">04</span><span class="plus">+</span><h3 data-i18n="c4.t">Skills</h3><p data-i18n="c4.p">Markdown 定义技能，运行中激活，可挂载可执行脚本。</p></div>
-      <div class="fcell rv"><span class="idx">05</span><span class="plus">+</span><h3 data-i18n="c5.t">知识库 RAG</h3><p data-i18n="c5.p">向量 + 全文混合检索，RRF 融合，可选重排。全部本地索引。</p></div>
-      <div class="fcell rv"><span class="idx">06</span><span class="plus">+</span><h3 data-i18n="c6.t">代码执行</h3><p data-i18n="c6.p">通过本机 Node.js 或 Python 处理数据和生成文件。</p></div>
-      <div class="fcell rv"><span class="idx">07</span><span class="plus">+</span><h3 data-i18n="c7.t">记忆与规划</h3><p data-i18n="c7.p">跨会话记忆、任务清单与计划追踪，长任务不再断片。</p></div>
-      <div class="fcell rv"><span class="idx">08</span><span class="plus">+</span><h3 data-i18n="c8.t">任意服务商</h3><p data-i18n="c8.p">四种原生协议直连；每家可配密钥池，限额自动轮换。</p></div>
-      <div class="fcell rv"><span class="idx">09</span><span class="plus">+</span><h3 data-i18n="c9.t">连接器</h3><p data-i18n="c9.p">Notion 等远程数据源一键 OAuth 直连，本地保管令牌。</p></div>
-      <div class="fcell rv"><span class="idx">10</span><span class="plus">+</span><h3 data-i18n="c10.t">划词翻译</h3><p data-i18n="c10.p">全局热键，流式出译文，提交即回填原应用。</p></div>
-      <div class="fcell rv"><span class="idx">11</span><span class="plus">+</span><h3 data-i18n="c11.t">Lens 取景问答</h3><p data-i18n="c11.p">圈选屏幕任意区域或窗口，画面直接进入视觉对话。</p></div>
-      <div class="fcell rv"><span class="idx">12</span><span class="plus">+</span><h3 data-i18n="c12.t">三引擎 OCR</h3><p data-i18n="c12.p">Apple Vision、Windows OCR、离线 RapidOCR，任何环境可用。</p></div>
+      <div class="fcell rv"><span class="idx">01</span><span class="plus">+</span><h3 data-i18n="c1.t">本地多 CLI 编排</h3><p data-i18n="c1.p">调度 Claude Code、Codex、Antigravity、Gemini CLI、Pi、OpenCode 等 10+ 代理，隔离环境且不污染原生配置。</p></div>
+      <div class="fcell rv"><span class="idx">02</span><span class="plus">+</span><h3 data-i18n="c2.t">跨代理审查与 Worktree</h3><p data-i18n="c2.p">经 Kivio-server 本机 MCP 跨代理派工审查，绑定独立 Git Worktree、文件树、行级 Diff 与原生 PTY 终端。</p></div>
+      <div class="fcell rv"><span class="idx">03</span><span class="plus">+</span><h3 data-i18n="c3.t">纯 Rust Agent 引擎</h3><p data-i18n="c3.p">内置 kivio-agent-sdk，进程内支持最高 32 路并发子代理与毫秒级热态调度，完整安装包约 33 MiB。</p></div>
+      <div class="fcell rv"><span class="idx">04</span><span class="plus">+</span><h3 data-i18n="c4.t">Bot 数字员工</h3><p data-i18n="c4.p">独立家目录承载 SOUL.md、受守卫长期记忆 MEMORY.md、专属技能与交付事项看板，底层运行时可自由切换。</p></div>
+      <div class="fcell rv"><span class="idx">05</span><span class="plus">+</span><h3 data-i18n="c5.t">13 大消息渠道</h3><p data-i18n="c5.p">免公网 IP 纯出站直连飞书、企微、微信、QQ、Telegram、Slack、Discord 等 13 平台，支持流式气泡与远程审批。</p></div>
+      <div class="fcell rv"><span class="idx">06</span><span class="plus">+</span><h3 data-i18n="c6.t">Kivio Link 零信任协同</h3><p data-i18n="c6.p">kivio up 无头守护，ES256 DPoP 密钥绑定，局域网自动无感热切，支持携带未提交脏工作区跨机代码接力。</p></div>
+      <div class="fcell rv"><span class="idx">07</span><span class="plus">+</span><h3 data-i18n="c7.t">画布自动化与定时任务</h3><p data-i18n="c7.p">可视化 DAG 流程串联多代理与分支；定时任务支持原生文件监听、Webhook 事件过滤与前置 Shell 预检。</p></div>
+      <div class="fcell rv"><span class="idx">08</span><span class="plus">+</span><h3 data-i18n="c8.t">MCP、Skills 与页面回复</h3><p data-i18n="c8.p">接入任意 MCP 服务器、Markdown 技能包与插件清单，内置沙箱 HTML 页面回复与 MCP Apps 交互视图。</p></div>
+      <div class="fcell rv"><span class="idx">09</span><span class="plus">+</span><h3 data-i18n="c9.t">本地知识库 RAG</h3><p data-i18n="c9.p">向量与全文混合检索，RRF 融合与可选重排，回答内联段落溯源引用，索引全程保存在本机。</p></div>
+      <div class="fcell rv"><span class="idx">10</span><span class="plus">+</span><h3 data-i18n="c10.t">四重划词与替换翻译</h3><p data-i18n="c10.p">全局热键呼出快速翻译、跨应用选中回填、截图 OCR 翻译，以及原位排版绘制的画面替换翻译。</p></div>
+      <div class="fcell rv"><span class="idx">11</span><span class="plus">+</span><h3 data-i18n="c11.t">Lens 屏幕取景问答</h3><p data-i18n="c11.p">冻结屏幕框选任意区域或窗口，内置箭头、矩形与马赛克标注，多轮视觉追问后一键交接回主窗口。</p></div>
+      <div class="fcell rv"><span class="idx">12</span><span class="plus">+</span><h3 data-i18n="c12.t">三引擎 OCR 与多协议</h3><p data-i18n="c12.p">原生调用 Apple Vision、Windows OCR 与离线 RapidOCR；四种模型协议直连，支持密钥池限额自动轮换。</p></div>
     </div>
   </div>
 </section>
@@ -412,11 +422,12 @@
 <div class="dark-close" id="connect">
   <div class="wrap">
     <h2 class="rv" data-i18n="close.title">探索屏幕，<br />创造可能。</h2>
-    <p class="sub rv" data-i18n="close.sub">Kivio Desktop 在公开中生长 —— 一个以智能体为核心的桌面工作台，全部以 GPL-3.0 开源。你的密钥、你的数据、你的机器。</p>
+    <p class="sub rv" data-i18n="close.sub">Kivio Desktop 在公开中生长 —— 一个连接本机 CLI、纯 Rust 智能体与多设备协同的桌面工作台，全部以 GPL-3.0 开源。你的密钥、你的数据、你的机器。</p>
     <div class="dark-ctas rv">
       <a class="btn-invert" href="https://github.com/ZMGID/kivio/releases/latest" target="_blank" rel="noopener"><span data-i18n="close.cta">下载 Kivio Desktop</span><span class="arr">↓</span></a>
-      <a class="link-invert" href="https://github.com/ZMGID/kivio" target="_blank" rel="noopener">GitHub ↗</a>
-      <a class="link-invert" href="https://github.com/ZMGID/kivio/issues" target="_blank" rel="noopener">Issues ↗</a>
+      <a class="link-invert" href="https://link.kivio-desktop.xyz" target="_blank" rel="noopener"><span>Kivio Link</span><span class="arr">↗</span></a>
+      <a class="link-invert" href="https://github.com/ZMGID/kivio" target="_blank" rel="noopener"><span>GitHub</span><span class="arr">↗</span></a>
+      <a class="link-invert" href="https://github.com/ZMGID/kivio/issues" target="_blank" rel="noopener"><span>Issues</span><span class="arr">↗</span></a>
     </div>
     <div class="foot">
       <span class="fb"><img src="assets/logo.png" alt="" />KIVIO DESKTOP</span>
@@ -425,7 +436,8 @@
         <a href="#signal" data-i18n="foot.home">首页</a>
         <a href="#product" data-i18n="foot.product">产品</a>
         <a href="docs/index.html" data-i18n="foot.docs">文档</a>
-        <a href="https://github.com/ZMGID/kivio/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://link.kivio-desktop.xyz" target="_blank" rel="noopener"><span>Kivio Link</span><span class="arr">↗</span></a>
+        <a href="https://github.com/ZMGID/kivio/releases" target="_blank" rel="noopener"><span>Releases</span><span class="arr">↗</span></a>
       </nav>
     </div>
   </div>
@@ -437,41 +449,44 @@ const I18N = {
   zh: {
     'nav.product': '产品', 'nav.features': '能力', 'nav.docs': '文档', 'nav.releases': '版本', 'nav.download': '下载',
     'hero.tagline': '屏幕所至，智能所及。',
-    'hero.mission': 'Kivio Desktop 是一款开源桌面 Agentic AI 应用。智能体对话、划词翻译、屏幕取景问答 —— 使用你选择的模型服务，对话保存在本机。',
+    'hero.mission': '开源桌面多代理编排工作台。统一调度 10+ 本地编码 CLI 与纯 Rust 内置智能体引擎，连接 13 大消息渠道、Kivio Link 多设备协同与常驻屏幕工具 —— 自选模型，数据留在本机。',
     'hero.cta': '下载 Kivio Desktop',
-    'hero.meta': 'macOS · Windows — GPL-3.0',
-    'prod.eyebrow': '当前产品', 'prod.live': '持续构建中',
-    'prod.desc': '一个完整的桌面 Agentic AI 工作台。<b>以智能体内核为中心</b>：工具循环、并行子智能体、MCP、Skills、知识库检索，包在一个安静克制的图形界面里。始于一次对话，终于一支舰队。',
+    'hero.meta': 'v4.0 — macOS · Windows · Linux Daemon — ~33 MiB — GPL-3.0',
+    'prod.eyebrow': '当前产品', 'prod.live': 'v4.0 · 持续构建中',
+    'prod.desc': '一个约 33 MiB 的原生桌面 Agentic 工作台。<b>双轨运行时协同</b>：既可在隔离环境中调度 Claude Code、Codex、Antigravity 等 10+ 本地编码 CLI 并行改码与交叉审查，也可由纯 Rust 内置引擎驱动最高 32 路并发子代理、常驻 Bot 数字员工与跨设备代码接力。',
     'prod.dl': '下载', 'prod.all': '全部版本',
-    'spec.platform': '平台', 'spec.protocols': '协议',
-    'spec.protocols.m': '— 四种原生协议，任意服务商',
-    'spec.agent': '智能体', 'spec.agent.d': '工具循环 · 并行子智能体 · MCP · Skills · 上下文自动压缩',
-    'spec.local': '本地化', 'spec.local.d': '自选供应商 · 无需 Kivio 账号 · 无遥测 · 对话与索引全部本地存储',
+    'spec.platform': '平台', 'spec.platform.m': '— Tauri v2, ~33 MiB 原生安装包',
+    'spec.cli': '本地 CLI', 'spec.cli.m': '— 10+ 隔离环境与原生会话续聊',
+    'spec.agent': 'Rust 引擎', 'spec.agent.m': '— 最高 32 路并发子代理，毫秒级热态调度',
+    'spec.mesh': '协同与渠道', 'spec.mesh.d': 'Kivio Link 零信任多设备（ES256 DPoP · 局域网无感热切） · 13 大免公网 IP 消息渠道',
+    'spec.local': '本地优先', 'spec.local.d': '四种原生协议 · 密钥池自动轮换 · 无需桌面账号 · 对话、索引与凭据全部本地存储',
     'spec.license': '许可', 'spec.license.m': '— 全量开源，逐行可审',
     'ag.title': 'Agent Runtime',
-    'ag.desc': '对话不止于回答。智能体自主规划、调用工具、并行派发子智能体，全过程在界面里逐步展开 —— 每一次读文件、跑命令、检索知识库，都看得见、可中断、可追溯。',
-    'ag.docs': '了解更多',
-    'ag.l1': '把这份销售数据整理成图表，总结三个结论',
-    'ag.l2': '◆ plan · 3 steps · claude-fable-5',
-    'ag.l5': '× 2 并行子智能体 · 区域分析',
-    'ag.l6': '✓ 图表已生成',
+    'ag.desc': '内置 Kivio-server 本机 MCP 总线与 kivio-agent-sdk 原生循环。跨 CLI 委派独立工作树改码审查、并发唤醒多路子代理、经 Kivio Link 携带未提交工作区跨机接力 —— 每一步工具调用与行级 Diff 均可观测、可中断、可追溯。',
+    'ag.docs': '阅读文档',
+    'ag.l1': '在独立工作树重构鉴权模块，交由 Antigravity 审查并接力至远端主机',
+    'ag.l2': '◆ worktree · feat/dpop-auth · kivio-agent-sdk',
+    'ag.l3': '× 4 并发子代理 · 协议与边界扫描',
+    'ag.l4': 'codex → antigravity · 行级 Diff 独立审查',
+    'ag.l5': 'dpop+jwt · 脏工作区跨机接力 → studio-linux',
+    'ag.l6': '✓ 审查通过并已接力',
     'feat.eyebrow': '能力',
     'feat.title': '十二项能力，一个工作台之内',
-    'feat.sub': '以智能体为核心，从对话、工具到检索层层展开；屏幕级的轻功能依旧安静地守在热键之后。',
-    'c1.t': '智能体循环', 'c1.p': '规划、执行、综合。文件、Shell、网页、后台任务一气呵成。',
-    'c2.t': '并行子智能体', 'c2.p': '一条消息派发多个专职人格，并发执行，结果内联返回。',
-    'c3.t': 'MCP 工具', 'c3.p': '接入任意 Model Context Protocol 服务器，工具即插即用。',
-    'c4.t': 'Skills', 'c4.p': 'Markdown 定义技能，运行中激活，可挂载可执行脚本。',
-    'c5.t': '知识库 RAG', 'c5.p': '向量 + 全文混合检索，RRF 融合，可选重排。全部本地索引。',
-    'c6.t': '代码执行', 'c6.p': '通过本机 Node.js 或 Python 处理数据和生成文件。',
-    'c7.t': '记忆与规划', 'c7.p': '跨会话记忆、任务清单与计划追踪，长任务不再断片。',
-    'c8.t': '任意服务商', 'c8.p': '四种原生协议直连；每家可配密钥池，限额自动轮换。',
-    'c9.t': '连接器', 'c9.p': 'Notion 等远程数据源一键 OAuth 直连，本地保管令牌。',
-    'c10.t': '划词翻译', 'c10.p': '全局热键，流式出译文，提交即回填原应用。',
-    'c11.t': 'Lens 取景问答', 'c11.p': '圈选屏幕任意区域或窗口，画面直接进入视觉对话。',
-    'c12.t': '三引擎 OCR', 'c12.p': 'Apple Vision、Windows OCR、离线 RapidOCR，任何环境可用。',
+    'feat.sub': '从本地多 CLI 编排、纯 Rust 智能体内核到跨设备零信任协同；屏幕级轻工具依旧安静地守在热键之后。',
+    'c1.t': '本地多 CLI 编排', 'c1.p': '调度 Claude Code、Codex、Antigravity、Gemini CLI、Pi、OpenCode 等 10+ 代理，隔离环境且不污染原生配置。',
+    'c2.t': '跨代理审查与 Worktree', 'c2.p': '经 Kivio-server 本机 MCP 跨代理派工审查，绑定独立 Git Worktree、文件树、行级 Diff 与原生 PTY 终端。',
+    'c3.t': '纯 Rust Agent 引擎', 'c3.p': '内置 kivio-agent-sdk，进程内支持最高 32 路并发子代理与毫秒级热态调度，完整安装包约 33 MiB。',
+    'c4.t': 'Bot 数字员工', 'c4.p': '独立家目录承载 SOUL.md、受守卫长期记忆 MEMORY.md、专属技能与交付事项看板，底层运行时可自由切换。',
+    'c5.t': '13 大消息渠道', 'c5.p': '免公网 IP 纯出站直连飞书、企微、微信、QQ、Telegram、Slack、Discord 等 13 平台，支持流式气泡与远程审批。',
+    'c6.t': 'Kivio Link 零信任协同', 'c6.p': 'kivio up 无头守护，ES256 DPoP 密钥绑定，局域网自动无感热切，支持携带未提交脏工作区跨机代码接力。',
+    'c7.t': '画布自动化与定时任务', 'c7.p': '可视化 DAG 流程串联多代理与分支；定时任务支持原生文件监听、Webhook 事件过滤与前置 Shell 预检。',
+    'c8.t': 'MCP、Skills 与页面回复', 'c8.p': '接入任意 MCP 服务器、Markdown 技能包与插件清单，内置沙箱 HTML 页面回复与 MCP Apps 交互视图。',
+    'c9.t': '本地知识库 RAG', 'c9.p': '向量与全文混合检索，RRF 融合与可选重排，回答内联段落溯源引用，索引全程保存在本机。',
+    'c10.t': '四重划词与替换翻译', 'c10.p': '全局热键呼出快速翻译、跨应用选中回填、截图 OCR 翻译，以及原位排版绘制的画面替换翻译。',
+    'c11.t': 'Lens 屏幕取景问答', 'c11.p': '冻结屏幕框选任意区域或窗口，内置箭头、矩形与马赛克标注，多轮视觉追问后一键交接回主窗口。',
+    'c12.t': '三引擎 OCR 与多协议', 'c12.p': '原生调用 Apple Vision、Windows OCR 与离线 RapidOCR；四种模型协议直连，支持密钥池限额自动轮换。',
     'close.title': '探索屏幕，<br />创造可能。',
-    'close.sub': 'Kivio Desktop 在公开中生长 —— 一个以智能体为核心的桌面工作台，全部以 GPL-3.0 开源。你的密钥、你的数据、你的机器。',
+    'close.sub': 'Kivio Desktop 在公开中生长 —— 一个连接本机 CLI、纯 Rust 智能体与多设备协同的桌面工作台，全部以 GPL-3.0 开源。你的密钥、你的数据、你的机器。',
     'close.cta': '下载 Kivio Desktop',
     'foot.lic': '© 2026 ZM — GPL-3.0 开源',
     'foot.home': '首页', 'foot.product': '产品', 'foot.docs': '文档',
@@ -479,41 +494,44 @@ const I18N = {
   en: {
     'nav.product': 'Product', 'nav.features': 'Features', 'nav.docs': 'Docs', 'nav.releases': 'Releases', 'nav.download': 'Download',
     'hero.tagline': 'Your screen, intelligent.',
-    'hero.mission': 'Kivio Desktop is an open-source desktop agentic AI app. Agentic chat, instant translation, and screen capture Q&amp;A — with your choice of model provider and locally stored chats.',
+    'hero.mission': 'Open-source desktop multi-agent workbench. Orchestrate 10+ local coding CLIs alongside a pure Rust built-in agent engine, 13 IM channels, Kivio Link multi-device relay, and screen-level tools — your models, local data.',
     'hero.cta': 'Download Kivio Desktop',
-    'hero.meta': 'macOS · Windows — GPL-3.0',
-    'prod.eyebrow': 'Current product', 'prod.live': 'Under active build',
-    'prod.desc': 'A complete desktop agentic AI workspace. <b>Built around one agent core</b>: tool loops, parallel sub-agents, MCP, Skills, and knowledge retrieval — wrapped in a quiet, restrained GUI. It starts with one conversation, and scales to a fleet.',
+    'hero.meta': 'v4.0 — macOS · Windows · Linux Daemon — ~33 MiB — GPL-3.0',
+    'prod.eyebrow': 'Current product', 'prod.live': 'v4.0 · Active build',
+    'prod.desc': 'A ~33 MiB native desktop agentic workbench. <b>Dual-track runtime orchestration</b>: coordinate 10+ local coding CLIs like Claude Code, Codex, and Antigravity in isolated environments with cross-agent diff review, or run up to 32 concurrent sub-agents, resident Bots, and multi-device handoffs on the pure Rust engine.',
     'prod.dl': 'Download', 'prod.all': 'All releases',
-    'spec.platform': 'Platform', 'spec.protocols': 'Protocols',
-    'spec.protocols.m': '— four native protocols, any provider',
-    'spec.agent': 'Agent', 'spec.agent.d': 'Tool loop · parallel sub-agents · MCP · Skills · auto context compaction',
-    'spec.local': 'Local-first', 'spec.local.d': 'Choose your provider · no Kivio account required · no telemetry · chats & indexes stored locally',
+    'spec.platform': 'Platform', 'spec.platform.m': '— Tauri v2, ~33 MiB native installer',
+    'spec.cli': 'Local CLIs', 'spec.cli.m': '— 10+ isolated envs &amp; native session resume',
+    'spec.agent': 'Rust Engine', 'spec.agent.m': '— up to 32 concurrent sub-agents, ms warm dispatch',
+    'spec.mesh': 'Mesh &amp; IM', 'spec.mesh.d': 'Kivio Link zero-trust mesh (ES256 DPoP · automatic LAN hot-switch) · 13 outbound IM channels',
+    'spec.local': 'Local-first', 'spec.local.d': 'Four native protocols · key-pool failover · no desktop account · chats, indexes &amp; credentials stored locally',
     'spec.license': 'License', 'spec.license.m': '— fully open source, line-by-line auditable',
     'ag.title': 'Agent Runtime',
-    'ag.desc': 'Chat that does more than answer. The agent plans, calls tools, and dispatches parallel sub-agents on its own — and every file read, command run, and knowledge lookup unfolds visibly in the UI: observable, interruptible, traceable.',
-    'ag.docs': 'Learn more',
-    'ag.l1': 'Turn this sales data into charts and summarize three takeaways',
-    'ag.l2': '◆ plan · 3 steps · claude-fable-5',
-    'ag.l5': '× 2 parallel sub-agents · regional analysis',
-    'ag.l6': '✓ charts generated',
+    'ag.desc': 'Powered by the local Kivio-server MCP bus and native kivio-agent-sdk loop. Delegate isolated Git worktree edits and cross-CLI reviews, spawn parallel sub-agents, or relay uncommitted working trees across devices via Kivio Link — every step observable, interruptible, traceable.',
+    'ag.docs': 'Documentation',
+    'ag.l1': 'Refactor auth in an isolated worktree, review with Antigravity, and relay to host',
+    'ag.l2': '◆ worktree · feat/dpop-auth · kivio-agent-sdk',
+    'ag.l3': '× 4 parallel sub-agents · protocol &amp; boundary scan',
+    'ag.l4': 'codex → antigravity · independent line-diff review',
+    'ag.l5': 'dpop+jwt · dirty-worktree relay → studio-linux',
+    'ag.l6': '✓ review passed &amp; relayed',
     'feat.eyebrow': 'Capabilities',
     'feat.title': 'Twelve capabilities, one workspace',
-    'feat.sub': 'Agent-first at the core — chat, tools, and retrieval unfold in layers, while screen-level utilities stay quietly behind a hotkey.',
-    'c1.t': 'Agent Loop', 'c1.p': 'Plan, execute, synthesize. Files, shell, web, and background jobs.',
-    'c2.t': 'Parallel Sub-agents', 'c2.p': 'Dispatch multiple personas in one message, run concurrently.',
-    'c3.t': 'MCP Tools', 'c3.p': 'Plug in any Model Context Protocol server. Tools just appear.',
-    'c4.t': 'Skills', 'c4.p': 'Markdown-defined skills, activated mid-run, optionally scripted.',
-    'c5.t': 'Knowledge RAG', 'c5.p': 'Hybrid vector + full-text retrieval, RRF-fused, optional rerank. All local.',
-    'c6.t': 'Code execution', 'c6.p': 'Use local Node.js or Python to process data and generate files.',
-    'c7.t': 'Memory & Planning', 'c7.p': 'Cross-session memory, todo lists, and plan tracking for long tasks.',
-    'c8.t': 'Any Provider', 'c8.p': 'Four native protocols; key pools per provider with auto rotation.',
-    'c9.t': 'Connectors', 'c9.p': 'One-click OAuth to Notion and more. Tokens stay on your machine.',
-    'c10.t': 'Instant Translate', 'c10.p': 'Global hotkey, streamed results, paste-back on commit.',
-    'c11.t': 'Lens Capture', 'c11.p': 'Select any region or window on screen — straight into a vision chat.',
-    'c12.t': 'Triple-engine OCR', 'c12.p': 'Apple Vision, Windows OCR, and offline RapidOCR. Works anywhere.',
+    'feat.sub': 'From local multi-CLI orchestration and a pure Rust agent core to zero-trust multi-device relay, with screen utilities quietly behind a hotkey.',
+    'c1.t': 'Local CLI Orchestration', 'c1.p': 'Coordinate 10+ local CLIs including Claude Code, Codex, Antigravity, Gemini CLI, Pi, and OpenCode with isolated env overrides.',
+    'c2.t': 'Cross-CLI Review &amp; Worktree', 'c2.p': 'Delegate cross-agent reviews over Kivio-server MCP with isolated Git worktrees, file tree, inline diffs, and native PTY terminal.',
+    'c3.t': 'Pure Rust Agent Engine', 'c3.p': 'Built-in kivio-agent-sdk running up to 32 concurrent in-process sub-agents with millisecond warm dispatch in a ~33 MiB installer.',
+    'c4.t': 'Resident Bots', 'c4.p': 'Isolated home directories with SOUL.md, guarded MEMORY.md, private skills, and deliverable boards across interchangeable runtimes.',
+    'c5.t': '13 IM Channels', 'c5.p': 'Zero-public-IP outbound connections to Feishu, WeCom, WeChat, QQ, Telegram, Slack, Discord, and 6 more platforms with remote approvals.',
+    'c6.t': 'Kivio Link Multi-Device', 'c6.p': 'Headless kivio up daemon, ES256 DPoP key binding, automatic LAN hot-switching, and cross-machine handoff with uncommitted worktrees.',
+    'c7.t': 'Canvas DAG &amp; Schedules', 'c7.p': 'Visual DAG workflows chaining agents and branches, plus scheduled tasks with native file watching, webhook filters, and shell prechecks.',
+    'c8.t': 'MCP, Skills &amp; HTML Views', 'c8.p': 'Plug-and-play MCP servers, Markdown skills, and plugin manifests with sandboxed inline HTML views and MCP Apps rendering.',
+    'c9.t': 'Local Knowledge RAG', 'c9.p': 'Hybrid vector and full-text retrieval with RRF fusion, optional reranking, inline source citations, and strictly local indexes.',
+    'c10.t': 'Four-Mode Translation', 'c10.p': 'Global hotkeys for quick translate, cross-app selection paste-back, screenshot OCR translate, and in-place visual replace translate.',
+    'c11.t': 'Lens Screen Q&amp;A', 'c11.p': 'Freeze screen to capture regions or windows, annotate with arrows or mosaic blur, ask visual questions, and hand off to main chat.',
+    'c12.t': 'Triple OCR &amp; Multi-Protocol', 'c12.p': 'Apple Vision, Windows OCR, and offline RapidOCR alongside four native model protocols with multi-key pool auto-rotation.',
     'close.title': 'Explore the screen.<br />Create possibility.',
-    'close.sub': 'Kivio Desktop grows in the open — an agent-first desktop workspace, all under GPL-3.0. Your keys, your data, your machine.',
+    'close.sub': 'Kivio Desktop grows in the open — a desktop workbench connecting local CLIs, a pure Rust agent core, and multi-device relay, all under GPL-3.0. Your keys, your data, your machine.',
     'close.cta': 'Download Kivio Desktop',
     'foot.lic': '© 2026 ZM — Open source under GPL-3.0',
     'foot.home': 'Home', 'foot.product': 'Product', 'foot.docs': 'Docs',
@@ -529,7 +547,7 @@ function splitLetters(el, text) {
     const s = document.createElement('span')
     s.className = 'ch'
     s.style.setProperty('--i', i)
-    s.textContent = ch === ' ' ? ' ' : ch
+    s.textContent = ch === ' ' ? '\u00a0' : ch
     el.appendChild(s)
   })
 }

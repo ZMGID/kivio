@@ -1368,7 +1368,7 @@ mod tests {
         store.set_require_connect_device_approval(true).unwrap();
         let (cloud_cred, _) = store.issue_cloud_connect_credential(device_b.thumbprint(), now);
         let tunnel_token_url =
-            "https://api.eastforceglobal.com/kivio-link/t/env-1/oauth/token";
+            "https://link.kivio-desktop.xyz/t/env-1/oauth/token";
         let poll1 = device_b
             .sign_proof("POST", tunnel_token_url, now_sec, None, None)
             .unwrap();
@@ -1474,7 +1474,7 @@ mod tests {
                     &device_b
                         .sign_proof(
                             "POST",
-                            "https://api.eastforceglobal.com/kivio-link/t/env-1/api/v1/auth/ws-ticket",
+                            "https://link.kivio-desktop.xyz/t/env-1/api/v1/auth/ws-ticket",
                             now_sec + 10,
                             None,
                             Some(&cloud_tok.access_token),
@@ -1482,7 +1482,7 @@ mod tests {
                         .unwrap(),
                 ),
                 "POST",
-                "https://api.eastforceglobal.com/kivio-link/t/env-1/api/v1/auth/ws-ticket",
+                "https://link.kivio-desktop.xyz/t/env-1/api/v1/auth/ws-ticket",
                 None,
                 now_ms + 10_000,
             )
@@ -1493,7 +1493,7 @@ mod tests {
         let wrong_ws_proof = device_a
             .sign_proof(
                 "GET",
-                "wss://api.eastforceglobal.com/kivio-link/t/env-1/ws/v1",
+                "wss://link.kivio-desktop.xyz/t/env-1/ws/v1",
                 now_sec + 11,
                 None,
                 None,
@@ -1503,7 +1503,7 @@ mod tests {
             .consume_ws_ticket(
                 &ticket,
                 Some(&wrong_ws_proof),
-                "https://api.eastforceglobal.com/kivio-link/t/env-1/ws/v1",
+                "https://link.kivio-desktop.xyz/t/env-1/ws/v1",
                 now_ms + 11_000,
             )
             .is_err());
@@ -1513,7 +1513,7 @@ mod tests {
         let right_ws_proof = device_b
             .sign_proof(
                 "GET",
-                "wss://api.eastforceglobal.com/kivio-link/t/env-1/ws/v1",
+                "wss://link.kivio-desktop.xyz/t/env-1/ws/v1",
                 now_sec + 12,
                 None,
                 None,
@@ -1523,7 +1523,7 @@ mod tests {
             .consume_ws_ticket(
                 &ticket2,
                 Some(&right_ws_proof),
-                "https://api.eastforceglobal.com/kivio-link/t/env-1/ws/v1",
+                "https://link.kivio-desktop.xyz/t/env-1/ws/v1",
                 now_ms + 12_000,
             )
             .unwrap();

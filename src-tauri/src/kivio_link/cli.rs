@@ -1029,18 +1029,19 @@ mod tests {
 
     #[test]
     fn builds_expected_device_login_urls_for_google_github_and_default() {
-        let relay = "https://api.eastforceglobal.com/kivio-link/";
+        assert_eq!(DEFAULT_KIVIO_LINK_URL, "https://link.kivio-desktop.xyz");
+        let relay = "https://link.kivio-desktop.xyz/";
         assert_eq!(
             build_cli_device_login_url(relay, "ABCD-1234", Some(OAuthLoginProvider::Google)),
-            "https://api.eastforceglobal.com/kivio-link/api/v1/auth/google/start?user_code=ABCD-1234"
+            "https://link.kivio-desktop.xyz/api/v1/auth/google/start?user_code=ABCD-1234"
         );
         assert_eq!(
             build_cli_device_login_url(relay, "ABCD-1234", Some(OAuthLoginProvider::Github)),
-            "https://api.eastforceglobal.com/kivio-link/api/v1/auth/github/start?user_code=ABCD-1234"
+            "https://link.kivio-desktop.xyz/api/v1/auth/github/start?user_code=ABCD-1234"
         );
         assert_eq!(
             build_cli_device_login_url(relay, "ABCD-1234", None),
-            "https://api.eastforceglobal.com/kivio-link/device?user_code=ABCD-1234"
+            "https://link.kivio-desktop.xyz/device?user_code=ABCD-1234"
         );
     }
 

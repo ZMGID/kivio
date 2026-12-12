@@ -122,8 +122,8 @@ async fn persistent_multi_route_peer_links_survive_restarts_renew_expiry_and_enf
     assert!(normalize_peer_base_url("http://example.com:8080").is_err());
     assert!(normalize_peer_base_url("http://192.168.1.25:8080").is_err());
     assert_eq!(
-        normalize_peer_base_url("https://api.eastforceglobal.com/kivio-link/t/env-123/").unwrap(),
-        "https://api.eastforceglobal.com/kivio-link/t/env-123"
+        normalize_peer_base_url("https://link.kivio-desktop.xyz/t/env-123/").unwrap(),
+        "https://link.kivio-desktop.xyz/t/env-123"
     );
     assert_eq!(
         normalize_peer_base_url("http://100.88.12.34:4411/").unwrap(),
