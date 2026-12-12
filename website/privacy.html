@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-lang="zh" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Kivio — 隐私政策与服务说明 / Privacy &amp; Terms</title>
+<link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+<link rel="icon" type="image/png" href="assets/favicon.png" sizes="64x64" />
+<script>
+(function () {
+  try {
+    var root = document.documentElement;
+    var savedLang = localStorage.getItem('kivio-lang');
+    var lang = (savedLang === 'zh' || savedLang === 'en')
+      ? savedLang
+      : ((navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en');
+    root.dataset.lang = lang;
+    root.lang = lang === 'zh' ? 'zh-CN' : 'en';
+
+    var savedTheme = localStorage.getItem('kivio-site-theme');
+    var theme = (savedTheme === 'light' || savedTheme === 'dark')
+      ? savedTheme
+      : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    root.dataset.theme = theme;
+  } catch (_) {}
+})();
+</script>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<header class="masthead">
+  <div class="masthead-inner">
+    <a class="brand" href="index.html">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 100 100" fill="currentColor"><path d="M58.95 24.69L55.38 25.45L52.2 26.58L49.0 28.25L46.31 30.16L44.12 32.05L40.08 36.14L31.11 45.61L30.9 45.92L30.96 46.28L32.43 48.05L33.7 48.95L35.33 49.41L37.1 49.14L37.99 48.7L39.05 47.86L44.2 42.7L47.29 40.1L48.96 39.06L50.82 38.22L52.45 37.69L54.27 37.34L56.17 37.26L58.07 37.36L61.26 38.21L64.65 39.95L68.04 42.54L73.43 47.46L76.15 49.62L78.69 51.13L81.22 52.12L82.75 52.47L85.46 52.73L97.65 52.72L98.0 52.58L97.92 52.25L88.95 41.16L83.91 35.35L80.56 31.91L77.41 29.37L75.27 27.98L73.14 26.87L71.02 26.01L68.33 25.2L64.31 24.57L61.87 24.51Z"/><path d="M2.04 46.95L1.94 47.15L2.1 47.45L11.18 59.8L15.38 65.09L18.44 68.27L21.12 70.49L24.78 72.78L28.59 74.37L32.07 75.2L35.84 75.49L39.32 75.19L43.13 74.16L46.83 72.44L49.74 70.48L52.09 68.49L54.91 65.61L62.42 57.4L66.44 53.0L67.04 52.13L65.93 50.62L64.45 49.39L62.95 48.94L61.35 49.04L60.39 49.4L59.43 50.07L52.2 57.49L50.18 59.27L48.27 60.6L45.88 61.76L43.35 62.43L40.99 62.62L38.87 62.45L36.94 61.95L35.41 61.33L32.21 59.4L29.55 57.16L22.92 50.78L21.05 49.4L18.76 48.15L16.57 47.39L13.82 46.93Z"/></svg>
+      </span>
+      <span>Kivio</span>
+    </a>
+    <div class="nav-right">
+      <a class="ctrl-btn" href="index.html"><span data-zh>← 返回首页</span><span data-en>← Home</span></a>
+    </div>
+  </div>
+</header>
+
+<main class="frame" style="padding:56px 36px 80px;min-height:calc(100vh - 130px)">
+  <div style="max-width:680px">
+    <span class="coord"><span class="coord-index">LEGAL</span> / PRIVACY &amp; TERMS</span>
+    <h1 class="act-title" style="margin-top:14px">
+      <span data-zh>隐私政策与服务条款</span>
+      <span data-en>Privacy Policy &amp; Terms of Service</span>
+    </h1>
+    <p class="hero-lead" style="max-width:64ch;margin-top:18px">
+      <span data-zh>Kivio 是基于 GPL-3.0 协议开源的本地优先（Local-First）原生工作台。你的代码、对话、知识库索引与模型密钥默认完全保存在你自己的设备本机目录中，零遥测上报。</span>
+      <span data-en>Kivio is an open-source (GPL-3.0), local-first native workbench. Your code, threads, knowledge indexes, and API keys stay strictly on your own machine with zero telemetry.</span>
+    </p>
+
+    <div style="margin-top:36px;padding-top:28px;border-top:1px solid var(--rule);display:flex;flex-direction:column;gap:24px;color:var(--ink-2)">
+      <div>
+        <h2 style="font-size:17px;color:var(--ink);margin-bottom:6px">
+          <span data-zh>1. 本机数据与密钥主权</span>
+          <span data-en>1. Local Data &amp; Key Sovereignty</span>
+        </h2>
+        <p data-zh>Kivio 桌面端无需注册账号即可完整使用。所有对话历史、SQLite 检索库及第三方 API / OAuth 凭据均以私有权限文件存储在你的本机应用数据目录中，模型请求从你的设备直接发往你所配置的供应商。</p>
+        <p data-en>Kivio Desktop works offline and without an account. Conversation history, SQLite databases, and provider credentials are stored exclusively in your local app data folder with private file permissions.</p>
+      </div>
+
+      <div>
+        <h2 style="font-size:17px;color:var(--ink);margin-bottom:6px">
+          <span data-zh>2. Kivio Link 与第三方登录（Google / GitHub OAuth）</span>
+          <span data-en>2. Kivio Link &amp; OAuth Sign-In (Google / GitHub)</span>
+        </h2>
+        <p data-zh>仅当你主动启用 Kivio Link（<code>link.kivio-desktop.xyz</code>）进行跨设备连接时，Kivio Link 才会通过 Google 或 GitHub OAuth 读取你的基础账号标识（用户 ID、已验证邮箱与显示名称），用于将你自己名下的宿主设备与访问设备配对关联。Kivio Link 中继节点仅转发经 DPoP 设备密钥绑定的多路复用连接，不落盘存储你的代码库或聊天正文。</p>
+        <p data-en>Only when you opt into Kivio Link (<code>link.kivio-desktop.xyz</code>) for multi-device access does Kivio Link request your basic Google or GitHub profile (account ID, verified email, and display name) solely to associate your own host machines with your client devices. Kivio Link never stores your source code or chat transcripts.</p>
+      </div>
+
+      <div>
+        <h2 style="font-size:17px;color:var(--ink);margin-bottom:6px">
+          <span data-zh>3. 开源许可与联系方式</span>
+          <span data-en>3. Open-Source License &amp; Contact</span>
+        </h2>
+        <p data-zh>Kivio 按 GPL-3.0-or-later 许可按“原样（AS IS）”提供，你亦可随时自行部署独立的 Kivio Link 服务端。如有隐私或账号数据删除请求，可通过 GitHub 仓库（<code>github.com/kivio-app/kivio</code>）联系维护者。</p>
+        <p data-en>Kivio is distributed "AS IS" under GPL-3.0-or-later, and Kivio Link can be self-hosted at any time. For privacy inquiries or account deletion requests, please reach out via <code>github.com/kivio-app/kivio</code>.</p>
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer class="band">
+  <div class="frame">
+    <div class="site-footer">
+      <div>© 2026 Kivio · GPL-3.0 Open Source</div>
+      <div class="footer-links">
+        <a href="index.html"><span data-zh>首页</span><span data-en>Home</span></a>
+        <a href="docs/index.html"><span data-zh>文档</span><span data-en>Docs</span></a>
+        <a href="https://github.com/kivio-app/kivio" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </div>
+</footer>
+</body>
+</html>
