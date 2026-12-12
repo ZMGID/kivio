@@ -73,11 +73,14 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningLinkServer, Str
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
     });
 
     Ok(RunningLinkServer {

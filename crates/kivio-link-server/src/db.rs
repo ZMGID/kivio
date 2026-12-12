@@ -157,6 +157,39 @@ pub enum HostRequestCreateOutcome {
     RateLimited,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminUserSummary {
+    pub user_id: String,
+    pub email: String,
+    pub display_name: Option<String>,
+    pub providers: Vec<String>,
+    pub linked_environments: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminEnvironmentSummary {
+    pub environment_id: String,
+    pub label: String,
+    pub owner_email: String,
+    pub ready_at: Option<String>,
+    pub disconnected_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminDatabaseStats {
+    pub total_users: i64,
+    pub active_sessions: i64,
+    pub total_linked_environments: i64,
+    pub pending_host_requests: i64,
+    pub users: Vec<AdminUserSummary>,
+    pub environments: Vec<AdminEnvironmentSummary>,
+}
+
 #[derive(Debug, Clone)]
 pub struct HeldWebhookRow {
     pub seq: i64,
@@ -2443,6 +2476,116 @@ impl LinkDatabase {
             params![now_epoch],
         )
         .map_err(|e| format!("prune expired webhooks: {e}"))
+    }
+
+    pub fn query_admin_stats(&self, now_epoch: i64) -> Result<AdminDatabaseStats, String> {
+        let conn = self.conn.lock();
+        let total_users: i64 = conn
+            .query_row("SELECT COUNT(*) FROM link_users", [], |r| r.get(0))
+            .map_err(|e| format!("count link_users: {e}"))?;
+        let active_sessions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM link_auth_sessions WHERE revoked_at IS NULL AND expires_at_epoch > ?1",
+                params![now_epoch],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count active sessions: {e}"))?;
+        let total_linked_environments: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT environment_id) FROM link_environment_links WHERE revoked_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count linked environments: {e}"))?;
+        let pending_host_requests: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM link_host_requests WHERE status = 'pending' AND expires_at_epoch > ?1",
+                params![now_epoch],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count pending host requests: {e}"))?;
+
+        let mut user_stmt = conn
+            .prepare(
+                "SELECT
+                    u.user_id,
+                    u.email,
+                    u.display_name,
+                    COALESCE((SELECT GROUP_CONCAT(DISTINCT oi.provider) FROM oauth_identities oi WHERE oi.user_id = u.user_id), ''),
+                    (SELECT COUNT(*) FROM link_environment_links el WHERE el.user_id = u.user_id AND el.revoked_at IS NULL),
+                    u.created_at
+                 FROM link_users u
+                 ORDER BY u.created_at DESC
+                 LIMIT 100",
+            )
+            .map_err(|e| format!("prepare admin users query: {e}"))?;
+        let user_rows = user_stmt
+            .query_map([], |r| {
+                let raw_providers: String = r.get(3)?;
+                let providers = raw_providers
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                Ok(AdminUserSummary {
+                    user_id: r.get(0)?,
+                    email: r.get(1)?,
+                    display_name: r.get(2)?,
+                    providers,
+                    linked_environments: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| format!("query admin users: {e}"))?;
+        let mut users = Vec::new();
+        for row in user_rows {
+            users.push(row.map_err(|e| format!("read admin user row: {e}"))?);
+        }
+
+        let mut env_stmt = conn
+            .prepare(
+                "SELECT
+                    el.environment_id,
+                    el.environment_label,
+                    u.email,
+                    ma.ready_at,
+                    ma.disconnected_at,
+                    el.updated_at
+                 FROM link_environment_links el
+                 JOIN link_users u ON u.user_id = el.user_id
+                 LEFT JOIN link_managed_endpoint_allocations ma
+                   ON ma.user_id = el.user_id AND ma.environment_id = el.environment_id
+                 WHERE el.revoked_at IS NULL
+                 ORDER BY el.updated_at DESC
+                 LIMIT 100",
+            )
+            .map_err(|e| format!("prepare admin environments query: {e}"))?;
+        let env_rows = env_stmt
+            .query_map([], |r| {
+                Ok(AdminEnvironmentSummary {
+                    environment_id: r.get(0)?,
+                    label: r.get(1)?,
+                    owner_email: r.get(2)?,
+                    ready_at: r.get(3)?,
+                    disconnected_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| format!("query admin environments: {e}"))?;
+        let mut environments = Vec::new();
+        for row in env_rows {
+            environments.push(row.map_err(|e| format!("read admin env row: {e}"))?);
+        }
+
+        Ok(AdminDatabaseStats {
+            total_users,
+            active_sessions,
+            total_linked_environments,
+            pending_host_requests,
+            users,
+            environments,
+        })
     }
 }
 

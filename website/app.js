@@ -74,29 +74,29 @@
   /* ---------- 2. Act IV Topology Route Data ---------- */
   var TOPO_ROUTES = {
     relay: {
-      leftKicker: { zh: 'CLIENT · 随身设备', en: 'CLIENT · MOBILE OR LAPTOP' },
-      leftTitle: { zh: '手机 / 异地笔记本浏览器', en: 'Phone or Remote Browser' },
+      leftKicker: { zh: 'CLIENT · 随身设备', en: 'CLIENT · SECOND DEVICE' },
+      leftTitle: { zh: '另一台电脑 / 随身设备', en: 'Second Machine or Mobile' },
       leftSub: {
-        zh: 'IndexedDB 不可导出 ES256 私钥 · 逐请求签发 DPoP 证明',
-        en: 'Non-extractable ES256 WebCrypto key · per-request DPoP proof'
+        zh: '在客户端内登录同一账号 · 本机生成不可导出 ES256 设备密钥',
+        en: 'Sign in inside Kivio · device-bound non-extractable ES256 key'
       },
       wire1: 'RFC 9449 DPoP',
-      midKicker: { zh: 'BROKER · KIVIO LINK', en: 'BROKER · KIVIO LINK' },
-      midTitle: { zh: 'link.kivio-desktop.xyz', en: 'link.kivio-desktop.xyz' },
+      midKicker: { zh: 'OFFICIAL RELAY · KIVIO LINK', en: 'OFFICIAL RELAY · KIVIO LINK' },
+      midTitle: { zh: 'Kivio Link 官方加密中继', en: 'Kivio Link Official Relay' },
       midSub: {
         zh: '仅核验 Ed25519 宿主身份并透传多路复用字节流 · 零会话明文',
         en: 'Verifies Ed25519 host identity & multiplexes bytes · zero chat storage'
       },
       wire2: 'Outbound WSS',
       rightKicker: { zh: 'HOST · 你的主力机', en: 'HOST · WORKSTATION' },
-      rightTitle: { zh: 'kivio up 守护宿主', en: 'kivio up Host Daemon' },
+      rightTitle: { zh: '主力机 Kivio / kivio up', en: 'Workstation Kivio / kivio up' },
       rightSub: {
         zh: '无需公网 IP · 独立持有任务时钟 + 三层 ShellStream 断线追平',
         en: 'Zero public IP · host-owned run clock + 3-tier ShellStream catch-up'
       },
       explain: {
-        zh: '出门在外无需配置任何端口映射或 VPN：Google / GitHub 登录后一键换取绑定当前设备硬件密钥的短期票据，直达主力机现场。',
-        en: 'No port forwarding or VPN setup: sign in with Google or GitHub to mint a short-lived bootstrap bound to your device key.'
+        zh: '无需打开任何网页后台、也无需配置端口映射或 VPN：在两台设备的 Kivio 内登录同一 Google / GitHub 账号，即可自动完成零信任配对直连。',
+        en: 'No web console, port forwarding, or VPN: sign in with Google or GitHub inside Kivio on both devices and they pair automatically.'
       }
     },
     lan: {

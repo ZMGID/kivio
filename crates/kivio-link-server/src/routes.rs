@@ -100,12 +100,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let router = if prefix.is_empty() {
         base
     } else {
-        let trailing_root = format!("{prefix}/");
-        base.route(
-            &trailing_root,
-            get(crate::console::handle_console_page).with_state(Arc::clone(&state)),
-        )
-        .nest(&prefix, core_routes(Arc::clone(&state)))
+        base.nest(&prefix, core_routes(Arc::clone(&state)))
     };
 
     let cors = CorsLayer::new()
@@ -125,17 +120,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 fn core_routes(state: Arc<AppState>) -> Router {
     Router::new()
-        // Built-in self-contained Kivio Link Status & Web Console UI
-        .route("/", get(crate::console::handle_console_page))
-        .route("/device", get(crate::console::handle_console_page))
-        .route("/device/", get(crate::console::handle_console_page))
+        // Minimal client device-login confirmation card (zero server metrics, zero public console)
+        .route("/device", get(crate::console::handle_device_auth_page))
+        .route("/device/", get(crate::console::handle_device_auth_page))
         .route(
             "/oauth/device/verify",
-            get(crate::console::handle_console_page),
+            get(crate::console::handle_device_auth_page),
         )
         .route(
             "/oauth/device/verify/",
-            get(crate::console::handle_console_page),
+            get(crate::console::handle_device_auth_page),
+        )
+        // Private loopback-only Operator Admin Dashboard (strictly 404 when reverse-proxied)
+        .route("/admin", get(crate::console::handle_admin_page))
+        .route("/admin/", get(crate::console::handle_admin_page))
+        .route(
+            "/api/v1/admin/overview",
+            get(crate::console::handle_admin_overview),
         )
         .route("/api/v1/health", get(handle_health))
         .route("/api/v1/status", get(handle_status))
@@ -516,13 +517,13 @@ fn redirect_no_store(target_url: &str) -> Result<Response, ApiError> {
     Ok(resp)
 }
 
-fn build_console_oauth_redirect(
+fn build_device_oauth_redirect(
     relay_issuer: &str,
     user_code: Option<&str>,
     fragment_key: &str,
     fragment_val: &str,
 ) -> String {
-    let base = format!("{}/", relay_issuer.trim_end_matches('/'));
+    let base = format!("{}/device", relay_issuer.trim_end_matches('/'));
     let encoded_frag_val: String =
         url::form_urlencoded::byte_serialize(fragment_val.as_bytes()).collect();
     if let Some(code) = crate::db::sanitize_optional_user_code(user_code) {
@@ -650,7 +651,7 @@ async fn handle_google_oauth_callback(
         })?;
 
     if let Some(provider_err) = query.error.as_deref().filter(|s| !s.trim().is_empty()) {
-        let dest = build_console_oauth_redirect(
+        let dest = build_device_oauth_redirect(
             &state.config.public_url.relay_issuer,
             consumed.user_code.as_deref(),
             "oauth_error",
@@ -814,7 +815,7 @@ async fn handle_google_oauth_callback(
         .create_oauth_exchange_code(&user.user_id, "google", OAUTH_EXCHANGE_CODE_TTL_SECS)
         .map_err(ApiError::internal)?;
 
-    let dest = build_console_oauth_redirect(
+    let dest = build_device_oauth_redirect(
         &state.config.public_url.relay_issuer,
         consumed.user_code.as_deref(),
         "oauth_code",
@@ -908,7 +909,7 @@ async fn handle_github_oauth_callback(
         })?;
 
     if let Some(provider_err) = query.error.as_deref().filter(|s| !s.trim().is_empty()) {
-        let dest = build_console_oauth_redirect(
+        let dest = build_device_oauth_redirect(
             &state.config.public_url.relay_issuer,
             consumed.user_code.as_deref(),
             "oauth_error",
@@ -1124,7 +1125,7 @@ async fn handle_github_oauth_callback(
         .create_oauth_exchange_code(&user.user_id, "github", OAUTH_EXCHANGE_CODE_TTL_SECS)
         .map_err(ApiError::internal)?;
 
-    let dest = build_console_oauth_redirect(
+    let dest = build_device_oauth_redirect(
         &state.config.public_url.relay_issuer,
         consumed.user_code.as_deref(),
         "oauth_code",

@@ -490,6 +490,16 @@ impl TunnelHub {
             .count()
     }
 
+    /// Returns the set of environment IDs with an active non-closed reverse tunnel (for private loopback admin view).
+    pub fn active_environment_ids(&self) -> std::collections::HashSet<String> {
+        self.sessions
+            .read()
+            .iter()
+            .filter(|(_, s)| !s.is_closed())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub fn disconnect_environment(&self, environment_id: &str) {
         if let Some(old) = self.sessions.write().remove(environment_id) {
             old.close_all_streams();

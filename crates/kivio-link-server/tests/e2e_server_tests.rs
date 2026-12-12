@@ -1616,7 +1616,9 @@ async fn status_and_web_console_routes_and_zero_pii_invariants() {
         );
     }
 
-    // 3. Verify `GET /`, `GET /kivio-link`, `GET /kivio-link/`, and `/device?user_code=...` HTML console
+    // 3. Verify `GET /` & `GET /kivio-link/` are NOT publicly exposed (404),
+    //    `/device?user_code=...` renders minimal device confirmation card (zero server internals),
+    //    and `/admin` + `/api/v1/admin/overview` work on direct loopback but return 404 when reverse-proxied!
     let dev_grant: DeviceAuthResponse = http
         .post(format!("{sub_base}/oauth/device"))
         .json(&DeviceAuthRequest::default())
@@ -1632,10 +1634,20 @@ async fn status_and_web_console_routes_and_zero_pii_invariants() {
         format!("{sub_base}/device?user_code={}", dev_grant.user_code)
     );
 
-    for html_url in [
+    for root_url in [
         format!("{root_base}/"),
         sub_base.clone(),
         format!("{sub_base}/"),
+    ] {
+        let res = http.get(&root_url).send().await.unwrap();
+        assert_eq!(
+            res.status(),
+            404,
+            "public root {root_url} must not expose console UI"
+        );
+    }
+
+    for html_url in [
         dev_grant.verification_uri.clone(),
         dev_grant.verification_uri_complete.clone(),
         format!(
@@ -1663,18 +1675,61 @@ async fn status_and_web_console_routes_and_zero_pii_invariants() {
         );
         let html = res.text().await.unwrap();
         assert!(html.contains("id=\"kivio-link-boot\""));
-        // Verify exact IndexedDB DPoP schema constants matching `src/environment-runtime/dpop.ts`
-        assert!(html.contains("'kivio:cloud-auth'"));
-        assert!(html.contains("'relay-dpop-proof-key'"));
         assert!(html.contains("id=\"inp-device-code\""));
-        assert!(!html.contains("__KIVIO_LINK_BOOT_JSON__"));
+        assert!(!html.contains("__KIVIO_DEVICE_BOOT_JSON__"));
+        assert!(!html.contains("activeTunnels"));
+        assert!(!html.contains("cloudMintPublicKey"));
         for forbidden in [secret_email, secret_name, secret_env_id, secret_label] {
             assert!(
                 !html.contains(forbidden),
-                "public HTML console at {html_url} must never leak '{forbidden}'"
+                "device auth card at {html_url} must never leak '{forbidden}'"
             );
         }
     }
+
+    // Proxied external requests to `/admin` and `/api/v1/admin/overview` MUST return 404
+    for proxied_header in ["X-Forwarded-For", "X-Real-IP", "Forwarded"] {
+        for admin_url in [
+            format!("{root_base}/admin"),
+            format!("{sub_base}/admin"),
+            format!("{root_base}/api/v1/admin/overview"),
+            format!("{sub_base}/api/v1/admin/overview"),
+        ] {
+            let res = http
+                .get(&admin_url)
+                .header(proxied_header, "203.0.113.42")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                404,
+                "proxied {admin_url} with {proxied_header} must return 404"
+            );
+        }
+    }
+
+    // Direct 127.0.0.1 loopback requests (no proxy headers, e.g. SSH tunnel) succeed with 200
+    let admin_html_res = http.get(format!("{root_base}/admin")).send().await.unwrap();
+    assert_eq!(admin_html_res.status(), 200);
+    assert!(admin_html_res
+        .text()
+        .await
+        .unwrap()
+        .contains("Kivio Link 内部运维管理后台"));
+
+    let admin_overview: serde_json::Value = http
+        .get(format!("{root_base}/api/v1/admin/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(admin_overview["totalUsers"], 1);
+    assert_eq!(admin_overview["totalLinkedEnvironments"], 1);
+    assert_eq!(admin_overview["status"]["activeTunnels"], 1);
+    assert_eq!(admin_overview["environments"][0]["online"], true);
 
     // 4. Disconnect simulated tunnel and confirm `activeTunnels` drops back to 0
     let _ = stop_tunnel.send(()).await;

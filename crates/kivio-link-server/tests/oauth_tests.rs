@@ -352,9 +352,12 @@ async fn password_auth_disabled_by_default_and_provider_discovery_endpoints() {
         assert_eq!(err.code, "oauth_provider_not_configured");
     }
 
-    // 4. Web Console HTML hides password section by default and embeds Google & GitHub OAuth buttons
+    // 4. Public root returns 404 (not exposed), and `/device` renders minimal Google/GitHub device card with zero password form
+    let root_res = http.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(root_res.status(), StatusCode::NOT_FOUND);
+
     let html = http
-        .get(format!("{base}/"))
+        .get(format!("{base}/device"))
         .send()
         .await
         .unwrap()
@@ -363,10 +366,9 @@ async fn password_auth_disabled_by_default_and_provider_discovery_endpoints() {
         .unwrap();
     assert!(html.contains("Continue with Google"));
     assert!(html.contains("Continue with GitHub"));
-    assert!(html.contains("使用 Google 账号继续"));
-    assert!(html.contains("使用 GitHub 账号继续"));
-    assert!(html.contains("id=\"password-auth-section\" hidden"));
-    assert!(html.contains("\"passwordAuthEnabled\":false"));
+    assert!(html.contains("使用 Google 继续"));
+    assert!(html.contains("使用 GitHub 继续"));
+    assert!(!html.contains("type=\"password\""));
 
     server.shutdown().await;
 }
@@ -473,7 +475,7 @@ async fn google_oauth_pkce_exchange_device_user_code_and_unverified_rejection() 
         .unwrap();
     assert!(
         cb_loc.starts_with(&format!(
-            "{base}/?user_code={}#oauth_code=",
+            "{base}/device?user_code={}#oauth_code=",
             device_grant.user_code
         )),
         "unexpected callback redirect: {cb_loc}"
@@ -724,7 +726,7 @@ async fn github_oauth_verified_email_selection_unverified_rejection_and_cross_pr
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(gh_loc.starts_with(&format!("{base}/#oauth_code=")));
+    assert!(gh_loc.starts_with(&format!("{base}/device#oauth_code=")));
     let gh_frag: HashMap<String, String> =
         url::form_urlencoded::parse(Url::parse(gh_loc).unwrap().fragment().unwrap().as_bytes())
             .into_owned()

@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>Kivio Link — 内部运维管理后台 (Loopback Only)</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('kivio-admin-theme');
+        var dark = saved ? saved === 'dark' : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f4f1ea;
+      --sheet: #faf8f4;
+      --elev: #ffffff;
+      --well: #eae5db;
+      --ink: #171614;
+      --ink-2: #524e48;
+      --ink-3: #807c73;
+      --on-ink: #faf8f4;
+      --rule: rgba(23, 22, 20, 0.11);
+      --rule-strong: rgba(23, 22, 20, 0.22);
+      --moss: #1f6e4a;
+      --moss-soft: rgba(31, 110, 74, 0.12);
+      --vermilion: #c84628;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --paper: #131311;
+      --sheet: #1a1917;
+      --elev: #22211e;
+      --well: #262521;
+      --ink: #ece9e1;
+      --ink-2: #aba69c;
+      --ink-3: #78746b;
+      --on-ink: #141311;
+      --rule: rgba(236, 233, 225, 0.10);
+      --rule-strong: rgba(236, 233, 225, 0.20);
+      --moss: #3ca675;
+      --moss-soft: rgba(60, 166, 117, 0.16);
+      --vermilion: #e05d3d;
+    }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 13.5px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    .shell {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .brand { display: flex; align-items: center; gap: 11px; }
+    .mark {
+      width: 26px; height: 26px; border-radius: 5px;
+      background: var(--ink); color: var(--on-ink);
+      display: grid; place-items: center;
+    }
+    .mark svg { width: 15px; height: 15px; }
+    .title { font-size: 16px; font-weight: 650; letter-spacing: -0.02em; }
+    .private-tag {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: var(--moss-soft);
+      color: var(--moss);
+      font-weight: 600;
+    }
+    .actions { display: flex; align-items: center; gap: 8px; }
+    .btn {
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 4px;
+      border: 1px solid var(--rule-strong);
+      background: var(--sheet);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .btn:hover { background: var(--elev); }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      border: 1px solid var(--rule-strong);
+      border-radius: 6px;
+      background: var(--sheet);
+      overflow: hidden;
+    }
+    .metric {
+      padding: 18px 20px;
+      border-right: 1px solid var(--rule);
+    }
+    .metric:last-child { border-right: 0; }
+    .m-label {
+      font-family: var(--mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ink-3);
+      margin-bottom: 6px;
+    }
+    .m-val {
+      font-family: var(--mono);
+      font-size: 24px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+    .m-sub {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--ink-2);
+      font-family: var(--mono);
+    }
+    .meta-bar {
+      padding: 12px 16px;
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      background: var(--well);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-2);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+    .meta-bar strong { color: var(--ink); }
+    .panel {
+      border: 1px solid var(--rule-strong);
+      border-radius: 6px;
+      background: var(--sheet);
+      overflow: hidden;
+    }
+    .panel-head {
+      padding: 12px 18px;
+      background: var(--well);
+      border-bottom: 1px solid var(--rule);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 650;
+      font-size: 13.5px;
+    }
+    .count-chip {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--ink-2);
+      font-weight: 500;
+    }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th {
+      text-align: left;
+      padding: 9px 16px;
+      font-family: var(--mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-3);
+      border-bottom: 1px solid var(--rule);
+    }
+    td {
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--rule);
+      color: var(--ink-2);
+    }
+    tr:last-child td { border-bottom: 0; }
+    .mono { font-family: var(--mono); }
+    .ink { color: var(--ink); font-weight: 550; }
+    .dot-live { color: var(--moss); font-weight: 600; font-family: var(--mono); }
+    .dot-off { color: var(--ink-3); font-family: var(--mono); }
+    .empty { padding: 24px 18px; color: var(--ink-3); text-align: center; }
+    @media (max-width: 820px) {
+      .metrics { grid-template-columns: repeat(2, 1fr); }
+      .metric { border-bottom: 1px solid var(--rule); }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="mark" aria-hidden="true">
+          <svg viewBox="0 0 100 100" fill="currentColor"><path d="M58.95 24.69L55.38 25.45L52.2 26.58L49.0 28.25L46.31 30.16L44.12 32.05L40.08 36.14L31.11 45.61L30.9 45.92L30.96 46.28L32.43 48.05L33.7 48.95L35.33 49.41L37.1 49.14L37.99 48.7L39.05 47.86L44.2 42.7L47.29 40.1L48.96 39.06L50.82 38.22L52.45 37.69L54.27 37.34L56.17 37.26L58.07 37.36L61.26 38.21L64.65 39.95L68.04 42.54L73.43 47.46L76.15 49.62L78.69 51.13L81.22 52.12L82.75 52.47L85.46 52.73L97.65 52.72L98.0 52.58L97.92 52.25L88.95 41.16L83.91 35.35L80.56 31.91L77.41 29.37L75.27 27.98L73.14 26.87L71.02 26.01L68.33 25.2L64.31 24.57L61.87 24.51Z"/><path d="M2.04 46.95L1.94 47.15L2.1 47.45L11.18 59.8L15.38 65.09L18.44 68.27L21.12 70.49L24.78 72.78L28.59 74.37L32.07 75.2L35.84 75.49L39.32 75.19L43.13 74.16L46.83 72.44L49.74 70.48L52.09 68.49L54.91 65.61L62.42 57.4L66.44 53.0L67.04 52.13L65.93 50.62L64.45 49.39L62.95 48.94L61.35 49.04L60.39 49.4L59.43 50.07L52.2 57.49L50.18 59.27L48.27 60.6L45.88 61.76L43.35 62.43L40.99 62.62L38.87 62.45L36.94 61.95L35.41 61.33L32.21 59.4L29.55 57.16L22.92 50.78L21.05 49.4L18.76 48.15L16.57 47.39L13.82 46.93Z"/></svg>
+        </span>
+        <span class="title">Kivio Link 内部运维管理后台</span>
+        <span class="private-tag">127.0.0.1 SSH 私密访问 · 未对外暴露</span>
+      </div>
+      <div class="actions">
+        <span class="mono" style="font-size:11.5px;color:var(--ink-3)" id="last-sync">—</span>
+        <button type="button" class="btn" id="btn-refresh">立即刷新</button>
+        <button type="button" class="btn" id="btn-theme">切换主题</button>
+      </div>
+    </header>
+
+    <section class="metrics">
+      <div class="metric">
+        <div class="m-label">在线宿主隧道 / ACTIVE TUNNELS</div>
+        <div class="m-val" id="m-tunnels">—</div>
+        <div class="m-sub" id="m-envs">已绑定设备总数: —</div>
+      </div>
+      <div class="metric">
+        <div class="m-label">注册用户总数 / TOTAL USERS</div>
+        <div class="m-val" id="m-users">—</div>
+        <div class="m-sub" id="m-sessions">活跃登录会话: —</div>
+      </div>
+      <div class="metric">
+        <div class="m-label">待审批宿主请求 / PENDING</div>
+        <div class="m-val" id="m-pending">—</div>
+        <div class="m-sub">kivio link --for</div>
+      </div>
+      <div class="metric">
+        <div class="m-label">运行时长 / UPTIME</div>
+        <div class="m-val" id="m-uptime">—</div>
+        <div class="m-sub" id="m-version">v—</div>
+      </div>
+    </section>
+
+    <div class="meta-bar">
+      <span>对外协议网关: <strong id="meta-issuer">—</strong></span>
+      <span>登录渠道: <strong id="meta-oauth">—</strong></span>
+      <span>密码注册: <strong id="meta-pwd">—</strong></span>
+      <span>Ed25519 公钥指纹: <strong id="meta-thumb">—</strong></span>
+    </div>
+
+    <section class="panel">
+      <div class="panel-head">
+        <span>已绑定宿主设备与隧道状态</span>
+        <span class="count-chip" id="env-table-count">0 台</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>实时状态</th>
+              <th>设备名称</th>
+              <th>Environment ID</th>
+              <th>所属账号</th>
+              <th>最近上线 / 更新时间</th>
+            </tr>
+          </thead>
+          <tbody id="env-tbody">
+            <tr><td colspan="5" class="empty">正在加载…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <span>注册账号列表</span>
+        <span class="count-chip" id="user-table-count">0 人</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>邮箱</th>
+              <th>显示名称</th>
+              <th>OAuth 渠道</th>
+              <th>绑定设备数</th>
+              <th>注册时间</th>
+            </tr>
+          </thead>
+          <tbody id="user-tbody">
+            <tr><td colspan="5" class="empty">正在加载…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script id="kivio-admin-boot" type="application/json">__KIVIO_ADMIN_BOOT_JSON__</script>
+  <script>
+    (function () {
+      'use strict';
+      var boot = {};
+      try {
+        boot = JSON.parse(document.getElementById('kivio-admin-boot').textContent || '{}');
+      } catch (_) {}
+      var prefix = typeof boot.pathPrefix === 'string' ? boot.pathPrefix : '';
+
+      function fmtUptime(sec) {
+        var s = Number(sec) || 0;
+        var d = Math.floor(s / 86400);
+        var h = Math.floor((s % 86400) / 3600);
+        var m = Math.floor((s % 3600) / 60);
+        if (d > 0) return d + 'd ' + h + 'h ' + m + 'm';
+        if (h > 0) return h + 'h ' + m + 'm';
+        return m + 'm ' + (s % 60) + 's';
+      }
+
+      function clearAndAppendEmpty(tbody, text) {
+        tbody.textContent = '';
+        var tr = document.createElement('tr');
+        var td = document.createElement('td');
+        td.colSpan = 5;
+        td.className = 'empty';
+        td.textContent = text;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      }
+
+      function render(data) {
+        if (!data || !data.status) return;
+        var st = data.status;
+        document.getElementById('m-tunnels').textContent = String(st.activeTunnels || 0);
+        document.getElementById('m-envs').textContent = '已绑定设备总数: ' + String(data.totalLinkedEnvironments || 0);
+        document.getElementById('m-users').textContent = String(data.totalUsers || 0);
+        document.getElementById('m-sessions').textContent = '活跃登录会话: ' + String(data.activeSessions || 0);
+        document.getElementById('m-pending').textContent = String(data.pendingHostRequests || 0);
+        document.getElementById('m-uptime').textContent = fmtUptime(st.uptimeSeconds);
+        document.getElementById('m-version').textContent = 'v' + (st.version || '0.1.0') + ' · 启动于 ' + (st.startedAt || '').slice(0, 19).replace('T', ' ');
+
+        document.getElementById('meta-issuer').textContent = st.relayIssuer || '—';
+        var provs = (st.oauthProviders || []).filter(function (p) { return p.enabled; }).map(function (p) { return p.id; });
+        document.getElementById('meta-oauth').textContent = provs.length ? provs.join(' + ') : '未配置';
+        document.getElementById('meta-pwd').textContent = st.passwordAuthEnabled ? '已启用' : '已禁用';
+        document.getElementById('meta-thumb').textContent = (st.cloudMintKeyThumbprint || '—').slice(0, 20) + '…';
+
+        var envs = Array.isArray(data.environments) ? data.environments : [];
+        document.getElementById('env-table-count').textContent = envs.length + ' 台';
+        var envTbody = document.getElementById('env-tbody');
+        if (!envs.length) {
+          clearAndAppendEmpty(envTbody, '暂无已绑定的宿主设备');
+        } else {
+          envTbody.textContent = '';
+          envs.forEach(function (e) {
+            var tr = document.createElement('tr');
+            var tdSt = document.createElement('td');
+            tdSt.className = e.online ? 'dot-live' : 'dot-off';
+            tdSt.textContent = e.online ? '● 在线隧道' : '○ 离线';
+
+            var tdLabel = document.createElement('td');
+            tdLabel.className = 'ink';
+            tdLabel.textContent = e.label || '—';
+
+            var tdId = document.createElement('td');
+            tdId.className = 'mono';
+            tdId.textContent = e.environmentId || '—';
+
+            var tdOwner = document.createElement('td');
+            tdOwner.className = 'mono';
+            tdOwner.textContent = e.ownerEmail || '—';
+
+            var tdTime = document.createElement('td');
+            tdTime.className = 'mono';
+            tdTime.textContent = ((e.readyAt || e.updatedAt || '') + '').slice(0, 19).replace('T', ' ');
+
+            tr.append(tdSt, tdLabel, tdId, tdOwner, tdTime);
+            envTbody.appendChild(tr);
+          });
+        }
+
+        var users = Array.isArray(data.users) ? data.users : [];
+        document.getElementById('user-table-count').textContent = users.length + ' 人';
+        var userTbody = document.getElementById('user-tbody');
+        if (!users.length) {
+          clearAndAppendEmpty(userTbody, '暂无注册用户');
+        } else {
+          userTbody.textContent = '';
+          users.forEach(function (u) {
+            var tr = document.createElement('tr');
+            var tdEmail = document.createElement('td');
+            tdEmail.className = 'ink mono';
+            tdEmail.textContent = u.email || '—';
+
+            var tdName = document.createElement('td');
+            tdName.textContent = u.displayName || '—';
+
+            var tdProv = document.createElement('td');
+            tdProv.className = 'mono';
+            tdProv.textContent = (u.providers && u.providers.length) ? u.providers.join(', ') : '—';
+
+            var tdCnt = document.createElement('td');
+            tdCnt.className = 'mono';
+            tdCnt.textContent = String(u.linkedEnvironments || 0);
+
+            var tdCreated = document.createElement('td');
+            tdCreated.className = 'mono';
+            tdCreated.textContent = (u.createdAt || '').slice(0, 19).replace('T', ' ');
+
+            tr.append(tdEmail, tdName, tdProv, tdCnt, tdCreated);
+            userTbody.appendChild(tr);
+          });
+        }
+
+        document.getElementById('last-sync').textContent = '刷新于 ' + new Date().toLocaleTimeString();
+      }
+
+      function refresh() {
+        fetch(prefix + '/api/v1/admin/overview', { cache: 'no-store' })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (data) { if (data) render(data); })
+          .catch(function () {});
+      }
+
+      document.getElementById('btn-refresh').addEventListener('click', refresh);
+      document.getElementById('btn-theme').addEventListener('click', function () {
+        var cur = document.documentElement.getAttribute('data-theme');
+        var next = cur === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        try { localStorage.setItem('kivio-admin-theme', next); } catch (_) {}
+      });
+
+      refresh();
+      setInterval(refresh, 5000);
+    })();
+  </script>
+</body>
+</html>

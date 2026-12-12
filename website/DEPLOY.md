@@ -10,7 +10,7 @@
 
 - **`kivio-desktop.xyz`**：Caddy 静态站点，根目录为 `/var/www/kivio-desktop`（`file_server` + `encode zstd gzip`）。
 - **`www.kivio-desktop.xyz`**：`301` / `308` 永久重定向至 `https://kivio-desktop.xyz{uri}`。
-- **`link.kivio-desktop.xyz`**：Caddy 反向代理至本机 `kivio-link.service`（`127.0.0.1:<kivio-link-port>`），承载 `Kivio Link` Web 控制台、Google / GitHub OAuth Device Flow 与多路复用反向隧道（`/api/v1/*`、`/oauth/*`、`/device`、`/t/*`）。
+- **`link.kivio-desktop.xyz`**：Caddy 反向代理至本机 `kivio-link.service`（`127.0.0.1:<kivio-link-port>`），仅对外承载 Kivio 客户端与 CLI 的零信任协同协议与 OAuth 授权流程（`/api/v1/*`、`/oauth/*`、`/device`、`/t/*`）；根路径与内部运维管理后台（`/admin`、`/api/v1/admin/*`）严格禁止对外网暴露，仅允许运维人员通过本机 SSH 端口转发访问 `127.0.0.1:<kivio-link-port>/admin`。
 
 Caddy 配置路径：`/etc/caddy/Caddyfile`。
 

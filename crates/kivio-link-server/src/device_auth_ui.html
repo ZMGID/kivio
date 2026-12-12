@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <title>Kivio — 设备登录确认</title>
+  <script>
+    (function () {
+      try {
+        var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+        var zh = (navigator.language || '').toLowerCase().indexOf('zh') === 0;
+        document.documentElement.setAttribute('lang', zh ? 'zh-CN' : 'en');
+        document.documentElement.setAttribute('data-lang', zh ? 'zh' : 'en');
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f4f1ea;
+      --sheet: #faf8f4;
+      --well: #eae5db;
+      --ink: #171614;
+      --ink-2: #524e48;
+      --ink-3: #807c73;
+      --on-ink: #faf8f4;
+      --rule: rgba(23, 22, 20, 0.12);
+      --rule-strong: rgba(23, 22, 20, 0.24);
+      --moss: #1f6e4a;
+      --moss-soft: rgba(31, 110, 74, 0.12);
+      --err: #b83a1e;
+      --err-soft: rgba(184, 58, 30, 0.11);
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --paper: #131311;
+      --sheet: #1b1a18;
+      --well: #252420;
+      --ink: #ece9e1;
+      --ink-2: #aba69c;
+      --ink-3: #78746b;
+      --on-ink: #141311;
+      --rule: rgba(236, 233, 225, 0.10);
+      --rule-strong: rgba(236, 233, 225, 0.22);
+      --moss: #3ca675;
+      --moss-soft: rgba(60, 166, 117, 0.16);
+      --err: #e05d3d;
+      --err-soft: rgba(224, 93, 61, 0.15);
+    }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.6;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      -webkit-font-smoothing: antialiased;
+    }
+    html[data-lang="zh"] [data-en] { display: none !important; }
+    html[data-lang="en"] [data-zh] { display: none !important; }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--sheet);
+      border: 1px solid var(--rule-strong);
+      border-radius: 8px;
+      padding: 28px 26px;
+      box-shadow: 0 20px 44px -26px rgba(0, 0, 0, 0.2);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 18px;
+      font-weight: 650;
+      font-size: 15px;
+    }
+    .mark {
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      background: var(--ink);
+      color: var(--on-ink);
+      display: grid;
+      place-items: center;
+    }
+    .mark svg { width: 14px; height: 14px; }
+    h1 {
+      font-size: 19px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      margin-bottom: 6px;
+    }
+    p.sub {
+      color: var(--ink-2);
+      font-size: 13.5px;
+      margin-bottom: 18px;
+    }
+    .code-field {
+      width: 100%;
+      height: 44px;
+      padding: 0 14px;
+      border-radius: 5px;
+      border: 1px solid var(--rule-strong);
+      background: var(--well);
+      color: var(--ink);
+      font-family: var(--mono);
+      font-size: 17px;
+      font-weight: 650;
+      letter-spacing: 0.12em;
+      text-align: center;
+      text-transform: uppercase;
+      margin-bottom: 14px;
+    }
+    .code-field:focus {
+      outline: 1.5px solid var(--ink);
+      outline-offset: 2px;
+    }
+    .stack { display: flex; flex-direction: column; gap: 10px; }
+    .btn {
+      width: 100%;
+      height: 40px;
+      padding: 0 14px;
+      border-radius: 5px;
+      border: 1px solid var(--rule-strong);
+      background: var(--sheet);
+      color: var(--ink);
+      font: inherit;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      transition: opacity 0.15s ease, background 0.15s ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--well); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-ink {
+      background: var(--ink);
+      color: var(--on-ink);
+      border-color: var(--ink);
+    }
+    .btn-ink:hover:not(:disabled) { background: var(--ink); opacity: 0.88; }
+    .account-pill {
+      padding: 8px 12px;
+      border-radius: 5px;
+      background: var(--well);
+      border: 1px solid var(--rule);
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--ink-2);
+      margin-bottom: 14px;
+      word-break: break-all;
+    }
+    .notice {
+      padding: 11px 13px;
+      border-radius: 5px;
+      font-size: 13px;
+      margin-bottom: 14px;
+    }
+    .notice-ok {
+      background: var(--moss-soft);
+      color: var(--moss);
+      font-weight: 550;
+    }
+    .notice-err {
+      background: var(--err-soft);
+      color: var(--err);
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <script id="kivio-link-boot" type="application/json">__KIVIO_DEVICE_BOOT_JSON__</script>
+
+  <main class="card">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">
+        <svg viewBox="0 0 100 100" fill="currentColor"><path d="M58.95 24.69L55.38 25.45L52.2 26.58L49.0 28.25L46.31 30.16L44.12 32.05L40.08 36.14L31.11 45.61L30.9 45.92L30.96 46.28L32.43 48.05L33.7 48.95L35.33 49.41L37.1 49.14L37.99 48.7L39.05 47.86L44.2 42.7L47.29 40.1L48.96 39.06L50.82 38.22L52.45 37.69L54.27 37.34L56.17 37.26L58.07 37.36L61.26 38.21L64.65 39.95L68.04 42.54L73.43 47.46L76.15 49.62L78.69 51.13L81.22 52.12L82.75 52.47L85.46 52.73L97.65 52.72L98.0 52.58L97.92 52.25L88.95 41.16L83.91 35.35L80.56 31.91L77.41 29.37L75.27 27.98L73.14 26.87L71.02 26.01L68.33 25.2L64.31 24.57L61.87 24.51Z"/><path d="M2.04 46.95L1.94 47.15L2.1 47.45L11.18 59.8L15.38 65.09L18.44 68.27L21.12 70.49L24.78 72.78L28.59 74.37L32.07 75.2L35.84 75.49L39.32 75.19L43.13 74.16L46.83 72.44L49.74 70.48L52.09 68.49L54.91 65.61L62.42 57.4L66.44 53.0L67.04 52.13L65.93 50.62L64.45 49.39L62.95 48.94L61.35 49.04L60.39 49.4L59.43 50.07L52.2 57.49L50.18 59.27L48.27 60.6L45.88 61.76L43.35 62.43L40.99 62.62L38.87 62.45L36.94 61.95L35.41 61.33L32.21 59.4L29.55 57.16L22.92 50.78L21.05 49.4L18.76 48.15L16.57 47.39L13.82 46.93Z"/></svg>
+      </span>
+      <span>Kivio</span>
+    </div>
+
+    <div id="err-box" class="notice notice-err" hidden></div>
+
+    <!-- Step A: Choose OAuth provider if not yet authenticated -->
+    <section id="step-signin">
+      <h1>
+        <span data-zh>授权设备登录 Kivio</span>
+        <span data-en>Authorize Kivio Device</span>
+      </h1>
+      <p class="sub">
+        <span data-zh>核对客户端上显示的 8 位设备验证码，并选择账号完成登录。</span>
+        <span data-en>Confirm the 8-character code shown in Kivio, then continue with your account.</span>
+      </p>
+
+      <input
+        id="inp-device-code"
+        class="code-field"
+        type="text"
+        placeholder="XXXX-XXXX"
+        maxlength="12"
+        autocomplete="off"
+        spellcheck="false"
+      />
+
+      <div class="stack">
+        <button type="button" class="btn" id="btn-google">
+          <span data-zh>使用 Google 继续</span>
+          <span data-en>Continue with Google</span>
+        </button>
+        <button type="button" class="btn" id="btn-github">
+          <span data-zh>使用 GitHub 继续</span>
+          <span data-en>Continue with GitHub</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Step B: Confirm device code after OAuth callback -->
+    <section id="step-approve" hidden>
+      <h1>
+        <span data-zh>确认登录此设备</span>
+        <span data-en>Confirm Device Sign-In</span>
+      </h1>
+      <p class="sub">
+        <span data-zh>请确认下方验证码与你正在登录的 Kivio 客户端一致：</span>
+        <span data-en>Make sure this verification code matches your Kivio app:</span>
+      </p>
+
+      <div class="account-pill" id="signed-account"></div>
+
+      <form id="form-approve" class="stack">
+        <input
+          id="inp-approve-code"
+          class="code-field"
+          type="text"
+          placeholder="XXXX-XXXX"
+          maxlength="12"
+          autocomplete="off"
+          spellcheck="false"
+          required
+        />
+        <button type="submit" class="btn btn-ink" id="btn-approve">
+          <span data-zh>确认登录 Kivio 设备</span>
+          <span data-en>Approve Device Sign-In</span>
+        </button>
+      </form>
+    </section>
+
+    <!-- Step C: Done — return to Kivio -->
+    <section id="step-done" hidden>
+      <div class="notice notice-ok" style="margin-bottom:10px">
+        <span data-zh>✓ 设备已完成登录</span>
+        <span data-en>✓ Device signed in</span>
+      </div>
+      <p class="sub" style="margin-bottom:0">
+        <span data-zh>现在可以关闭此浏览器标签页，直接回到 Kivio 客户端继续使用。</span>
+        <span data-en>You may now close this browser tab and return to Kivio.</span>
+      </p>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      'use strict';
+      var boot = {};
+      try {
+        boot = JSON.parse(document.getElementById('kivio-link-boot').textContent || '{}');
+      } catch (_) {}
+      var prefix = typeof boot.pathPrefix === 'string' ? boot.pathPrefix : '';
+      var zh = document.documentElement.getAttribute('data-lang') === 'zh';
+
+      function apiUrl(p) {
+        return prefix + p;
+      }
+
+      function normalizeCode(raw) {
+        var c = String(raw || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8);
+        return c.length === 8 ? c.slice(0, 4) + '-' + c.slice(4) : c;
+      }
+
+      function showErr(msg) {
+        var box = document.getElementById('err-box');
+        box.textContent = msg;
+        box.hidden = !msg;
+      }
+
+      // Immediately scrub OAuth fragment from URL history
+      var rawHash = (location.hash || '').replace(/^#/, '');
+      var hashParams = new URLSearchParams(rawHash);
+      var oauthCode = hashParams.get('oauth_code') || '';
+      var oauthErr = hashParams.get('oauth_error') || '';
+      if (oauthCode || oauthErr) {
+        try {
+          history.replaceState(null, '', location.pathname + location.search);
+        } catch (_) {}
+      }
+
+      var searchParams = new URLSearchParams(location.search || '');
+      var initialUserCode = normalizeCode(searchParams.get('user_code') || '');
+      var inpSign = document.getElementById('inp-device-code');
+      var inpApprove = document.getElementById('inp-approve-code');
+      if (initialUserCode) {
+        inpSign.value = initialUserCode;
+        inpApprove.value = initialUserCode;
+      }
+
+      var providers = Array.isArray(boot.oauthProviders) ? boot.oauthProviders : [];
+      var googleOn = providers.some(function (p) { return p.id === 'google' && p.enabled; });
+      var githubOn = providers.some(function (p) { return p.id === 'github' && p.enabled; });
+      document.getElementById('btn-google').disabled = !googleOn;
+      document.getElementById('btn-github').disabled = !githubOn;
+
+      function startOAuth(provider) {
+        showErr('');
+        var code = normalizeCode(inpSign.value);
+        var target = apiUrl('/api/v1/auth/' + provider + '/start');
+        if (code) target += '?user_code=' + encodeURIComponent(code);
+        location.assign(target);
+      }
+
+      document.getElementById('btn-google').addEventListener('click', function () { startOAuth('google'); });
+      document.getElementById('btn-github').addEventListener('click', function () { startOAuth('github'); });
+
+      if (oauthErr) {
+        showErr(zh ? ('第三方登录未完成：' + oauthErr) : ('Sign-in was not completed: ' + oauthErr));
+      }
+
+      var accessToken = '';
+
+      if (oauthCode) {
+        document.getElementById('step-signin').hidden = true;
+        fetch(apiUrl('/api/v1/auth/exchange'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: oauthCode })
+        })
+          .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+          .then(function (res) {
+            if (!res.ok || !res.body || !res.body.accessToken) {
+              document.getElementById('step-signin').hidden = false;
+              showErr(zh ? '登录凭证已过期，请重新点击登录。' : 'Sign-in code expired. Please try again.');
+              return;
+            }
+            accessToken = res.body.accessToken;
+            var email = (res.body.user && res.body.user.email) ? res.body.user.email : '';
+            document.getElementById('signed-account').textContent = email;
+            document.getElementById('step-approve').hidden = false;
+          })
+          .catch(function () {
+            document.getElementById('step-signin').hidden = false;
+            showErr(zh ? '网络请求失败，请重试。' : 'Network error. Please retry.');
+          });
+      }
+
+      document.getElementById('form-approve').addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        showErr('');
+        var code = normalizeCode(inpApprove.value);
+        if (!code || !accessToken) return;
+        var btn = document.getElementById('btn-approve');
+        btn.disabled = true;
+        fetch(apiUrl('/oauth/device/approve'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + accessToken
+          },
+          body: JSON.stringify({ user_code: code })
+        })
+          .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+          .then(function (res) {
+            btn.disabled = false;
+            if (!res.ok) {
+              var msg = (res.body && res.body.error && res.body.error.message)
+                ? res.body.error.message
+                : (zh ? '验证码无效或已过期，请在客户端重新发起登录。' : 'Invalid or expired device code.');
+              showErr(msg);
+              return;
+            }
+            accessToken = '';
+            document.getElementById('step-approve').hidden = true;
+            document.getElementById('step-done').hidden = false;
+            setTimeout(function () {
+              try { window.close(); } catch (_) {}
+            }, 1200);
+          })
+          .catch(function () {
+            btn.disabled = false;
+            showErr(zh ? '提交失败，请重试。' : 'Approval failed. Please retry.');
+          });
+      });
+    })();
+  </script>
+</body>
+</html>

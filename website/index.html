@@ -57,11 +57,6 @@
     </nav>
 
     <div class="nav-right">
-      <a class="link-status-pill" href="https://link.kivio-desktop.xyz" target="_blank" rel="noopener">
-        <span class="signal-dot" aria-hidden="true"></span>
-        <span>Kivio Link</span>
-        <span class="hide-sm" aria-hidden="true">↗</span>
-      </a>
       <button class="ctrl-btn" id="themeToggle" type="button" aria-label="Toggle theme">
         <span data-zh id="themeLabelZh">夜读</span>
         <span data-en id="themeLabelEn">Dark</span>
@@ -310,7 +305,7 @@
                     <div class="relay-step">
                       <div class="relay-step-head">
                         <span class="actor-tag"><i class="actor-dot"></i>Kivio Link · ES256 DPoP</span>
-                        <span class="step-meta">link.kivio-desktop.xyz</span>
+                        <span class="step-meta">official zero-trust relay</span>
                       </div>
                       <div class="relay-step-body">
                         <span data-zh>异地手机以不可导出设备密钥完成零信任换票，经 <code>ShellStream</code> 增量追平离线期间产生的 14 条工具输出。</span>
@@ -658,19 +653,18 @@
             </button>
           </div>
 
-          <a class="btn-sheet" href="https://link.kivio-desktop.xyz" target="_blank" rel="noopener">
+          <span class="coord">
             <span class="signal-dot" aria-hidden="true"></span>
-            <span data-zh>打开 Kivio Link 控制台</span>
-            <span data-en>Open Kivio Link Console</span>
-            <span aria-hidden="true">↗</span>
-          </a>
+            <span data-zh>双端登录同一账号即自动配对 · 无需任何网页后台</span>
+            <span data-en>SIGN IN ON BOTH DEVICES · ZERO WEB CONSOLE NEEDED</span>
+          </span>
         </div>
 
         <div class="topo-diagram" aria-live="polite">
           <div class="topo-node">
             <div class="topo-node-kicker" id="topoLeftKicker">CLIENT · 随身设备</div>
-            <div class="topo-node-title" id="topoLeftTitle">手机 / 异地笔记本浏览器</div>
-            <div class="topo-node-sub" id="topoLeftSub">IndexedDB 不可导出 ES256 私钥 · 逐请求签发 DPoP 证明</div>
+            <div class="topo-node-title" id="topoLeftTitle">另一台电脑 / 随身设备</div>
+            <div class="topo-node-sub" id="topoLeftSub">在客户端内登录同一账号 · 本机生成不可导出 ES256 设备密钥</div>
           </div>
 
           <div class="topo-wire">
@@ -679,8 +673,8 @@
           </div>
 
           <div class="topo-node topo-node--center">
-            <div class="topo-node-kicker" id="topoMidKicker">BROKER · KIVIO LINK</div>
-            <div class="topo-node-title" id="topoMidTitle">link.kivio-desktop.xyz</div>
+            <div class="topo-node-kicker" id="topoMidKicker">OFFICIAL RELAY · KIVIO LINK</div>
+            <div class="topo-node-title" id="topoMidTitle">Kivio Link 官方加密中继</div>
             <div class="topo-node-sub" id="topoMidSub">仅核验 Ed25519 宿主身份并透传多路复用字节流 · 零会话明文</div>
           </div>
 
@@ -826,9 +820,6 @@
               <a class="dl-card-action" href="https://github.com/kivio-app/kivio/releases" target="_blank" rel="noopener">
                 <span>GitHub Releases</span><span aria-hidden="true">↗</span>
               </a>
-              <a class="dl-card-action" href="https://link.kivio-desktop.xyz" target="_blank" rel="noopener">
-                <span>Kivio Link</span><span aria-hidden="true">↗</span>
-              </a>
             </div>
           </div>
         </div>
@@ -845,7 +836,6 @@
       <div class="footer-links">
         <a href="https://github.com/kivio-app/kivio" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/kivio-app/kivio/releases" target="_blank" rel="noopener">Releases</a>
-        <a href="https://link.kivio-desktop.xyz" target="_blank" rel="noopener">Kivio Link</a>
         <a href="docs/index.html"><span data-zh>插件文档</span><span data-en>Docs</span></a>
         <a href="privacy.html"><span data-zh>隐私与条款</span><span data-en>Privacy</span></a>
         <button type="button" id="openQqModal">QQ 群 1104450740</button>
